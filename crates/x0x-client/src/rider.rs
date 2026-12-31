@@ -399,6 +399,7 @@ impl RiderClient {
         base_url: &str,
         label: &str,
     ) -> Result<reqwest::StatusCode> {
+        validate_label(label)?;
         let token = load_rider_token(data_dir, label)?;
         let timeout = Duration::from_secs(10);
         let http = build_http_client(base_url, reqwest::Client::builder().timeout(timeout))?;
@@ -417,6 +418,7 @@ impl RiderClient {
             .await
             .map_err(|err| match err {
                 TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => anyhow::Error::new(re),
                 other => anyhow::Error::new(other),
             })?;
         Ok(resp.status())
@@ -424,10 +426,6 @@ impl RiderClient {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
-    }
-
-    pub fn daemon_dir(&self) -> Option<&Path> {
-        self.daemon_dir.as_deref()
     }
 
     pub fn base_url(&self) -> &str {
@@ -557,6 +555,9 @@ impl RiderClient {
             .await
             .map_err(|err| match err {
                 TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => {
+                    anyhow::Error::new(re).context("POST /rider/refresh failed")
+                }
                 other => anyhow::Error::new(other).context("POST /rider/refresh failed"),
             });
         let resp = match resp {
@@ -629,6 +630,7 @@ impl RiderClient {
             .await
             .map_err(|err| match err {
                 TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => anyhow::Error::new(re),
                 other => anyhow::Error::new(other),
             })?;
         let status = resp.status();
@@ -660,6 +662,7 @@ impl RiderClient {
             .await
             .map_err(|err| match err {
                 TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => anyhow::Error::new(re),
                 other => anyhow::Error::new(other),
             })?;
         let status = resp.status();
@@ -732,6 +735,9 @@ impl RiderClient {
             .await
             .map_err(|err| match err {
                 TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => {
+                    anyhow::Error::new(re).context("GET /rider/events failed")
+                }
                 other => anyhow::Error::new(other).context("GET /rider/events failed"),
             })?;
         if !resp.status().is_success() {

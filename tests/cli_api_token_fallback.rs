@@ -174,6 +174,9 @@ struct UnixMock {
 
 impl UnixMock {
     fn start(instance_dir: &Path, require_auth: bool) -> Self {
+        std::fs::create_dir_all(instance_dir).expect("mkdir instance");
+        std::fs::set_permissions(instance_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 instance");
         let sock = instance_dir.join("api.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).expect("bind unix mock");
@@ -219,6 +222,8 @@ impl Scratch {
         for (name, secret) in [("x0x", LOCAL_SECRET), ("x0x-alice", NAMED_SECRET)] {
             let d = data_base.join(name);
             std::fs::create_dir_all(&d).expect("mkdir instance");
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 instance");
             std::fs::write(d.join("api-token"), format!("{secret}\n")).expect("write token");
             std::fs::write(d.join("api.port"), format!("{local_port_target}\n"))
                 .expect("write port");

@@ -488,6 +488,7 @@ impl DaemonClient {
             .await
             .map_err(|err| match err {
                 TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                TransportError::Reqwest(re) => anyhow::Error::new(re).context(context_msg),
                 other => anyhow::Error::new(other).context(context_msg),
             })
     }
@@ -703,6 +704,7 @@ impl DaemonClient {
                 .await
                 .map_err(|err| match err {
                     TransportError::LocalSocket(lse) => anyhow::Error::new(lse),
+                    TransportError::Reqwest(re) => anyhow::Error::new(re).context("request failed"),
                     other => anyhow::Error::new(other).context("request failed"),
                 })?
         } else {

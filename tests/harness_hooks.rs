@@ -84,6 +84,8 @@ impl Computer {
             self.home.join("Library/Application Support/x0x"),
         ] {
             std::fs::create_dir_all(&root).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(root.join("api.port"), format!("{addr}\n")).unwrap();
             #[cfg(unix)]
             {
@@ -164,7 +166,6 @@ fn hook_mode_inbox_exits_zero_without_contacting_the_daemon() {
     assert_success(&computer.x0x(&["harness", "inbox", "--as", "gemini", "--mode", "gemini"]));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn plain_inbox_still_reads_and_acknowledges() {
     use std::sync::{Arc, Mutex};
@@ -201,34 +202,103 @@ async fn plain_inbox_still_reads_and_acknowledges() {
     let computer = Computer::new();
     let sockets = computer.enrol("claude", &listener);
     let mut servers = Vec::new();
-    for guard in sockets {
+    #[cfg(unix)]
+    {
+        for guard in sockets {
+            let app_clone = app.clone();
+            let tokio_unix = tokio::net::UnixListener::from_std(guard.0).unwrap();
+            servers.push(tokio::spawn(async move {
+                while let Ok((stream, _)) = tokio_unix.accept().await {
+                    let svc = hyper_util::service::TowerToHyperService::new(app_clone.clone());
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            }));
+        }
+    }
+    #[cfg(windows)]
+    let win_data_dir = {
+        let _ = sockets;
+        let dir = computer.xdg_data.join("x0x");
+        let Ok(x0x_api::local_endpoint::LocalEndpoint::Pipe(pipe_name)) =
+            x0x_api::local_endpoint::local_api_endpoint(&dir)
+        else {
+            panic!("expected Windows pipe endpoint");
+        };
         let app_clone = app.clone();
-        let tokio_unix = tokio::net::UnixListener::from_std(guard.0).unwrap();
+        let mut server = x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(&pipe_name, sa)
+        })
+        .expect("create windows mock pipe");
         servers.push(tokio::spawn(async move {
-            while let Ok((stream, _)) = tokio_unix.accept().await {
+            loop {
+                if server.connect().await.is_err() {
+                    break;
+                }
+                let connected = server;
+                server =
+                    match x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+                        tokio::net::windows::named_pipe::ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create_with_security_attributes_raw(&pipe_name, sa)
+                    }) {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    };
                 let svc = hyper_util::service::TowerToHyperService::new(app_clone.clone());
                 tokio::spawn(async move {
                     let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .serve_connection(hyper_util::rt::TokioIo::new(connected), svc)
                         .await;
                 });
             }
         }));
-    }
+        dir
+    };
 
     tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
         let peek = computer.x0x(&["harness", "inbox", "--as", "claude", "--peek"]);
+        #[cfg(windows)]
+        let peek = {
+            let dir_str = win_data_dir.to_string_lossy().into_owned();
+            computer.x0x(&[
+                "--data-dir",
+                &dir_str,
+                "harness",
+                "inbox",
+                "--as",
+                "claude",
+                "--peek",
+            ])
+        };
         assert_success(&peek);
         assert!(String::from_utf8_lossy(&peek.stdout).contains("hello inbox"));
         assert!(acks.lock().unwrap().is_empty());
 
+        #[cfg(unix)]
         let read = computer.x0x(&["harness", "inbox", "--as", "claude"]);
+        #[cfg(windows)]
+        let read = {
+            let dir_str = win_data_dir.to_string_lossy().into_owned();
+            computer.x0x(&["--data-dir", &dir_str, "harness", "inbox", "--as", "claude"])
+        };
         assert_success(&read);
         assert!(String::from_utf8_lossy(&read.stdout).contains("hello inbox"));
         assert_eq!(*acks.lock().unwrap(), [json!({"up_to_id": 7})]);
     })
     .await
     .unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "plain inbox must use local socket/pipe, not TCP"
+    );
     for s in servers {
         s.abort();
     }

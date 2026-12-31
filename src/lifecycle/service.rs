@@ -568,23 +568,20 @@ pub(crate) fn resolve_start_config_handover(
     }
 }
 
-/// Check whether the daemon's local socket / named pipe is ready in `instance_dir`
-/// and return a user-facing warning when it is missing, too long, or unusable.
-pub(crate) fn local_endpoint_warning(
-    instance_dir: &Path,
-    name: Option<&str>,
-    older_x0xd_version: Option<&str>,
-) -> Option<String> {
+async fn warn_if_local_endpoint_unavailable(instance_dir: &Path, name: Option<&str>) {
     use x0x_api::local_endpoint::{local_api_endpoint, LocalEndpoint, LocalSocketError};
 
-    let fix_hint = if let Some(old_ver) = older_x0xd_version {
-        format!("Install a matching x0xd (found x0xd {old_ver}) and restart it")
-    } else if let Some(n) = name {
-        format!("Restart with: x0x --name {n} restart")
-    } else {
-        "Restart with: x0x restart".to_string()
+    let format_fix_hint = |older_x0xd_version: Option<&str>| -> String {
+        if let Some(old_ver) = older_x0xd_version {
+            format!("Install a matching x0xd (found x0xd {old_ver}) and restart it")
+        } else if let Some(n) = name {
+            format!("Restart with: x0x --name {n} restart")
+        } else {
+            "Restart with: x0x restart".to_string()
+        }
     };
-    match local_api_endpoint(instance_dir) {
+
+    let warning = match local_api_endpoint(instance_dir) {
         Err(LocalSocketError::PathTooLong { path }) => Some(format!(
             "warning: {} is too long for a Unix socket; local CLI commands will refuse it. \
              Use a shorter data directory or instance name, or --api with X0X_API_TOKEN \
@@ -606,30 +603,38 @@ pub(crate) fn local_endpoint_warning(
                             if let Err(err) =
                                 x0x_api::local_endpoint::verify_client_socket_dir(parent)
                             {
-                                return Some(format!(
+                                Some(format!(
                                     "warning: local API directory check failed ({err}); see x0xd.log in {}",
                                     instance_dir.display()
-                                ));
+                                ))
+                            } else {
+                                None
                             }
+                        } else {
+                            None
                         }
-                        None
                     }
                     Ok(_) => Some(format!(
                         "warning: local API path {} is not a socket; see x0xd.log in {}",
                         sock.display(),
                         instance_dir.display()
                     )),
-                    Err(_) => Some(format!(
-                        "warning: no local API at {} (an older x0xd may be running, or x0xd could not create it). \
-                         {fix_hint}, or see x0xd.log in {}",
-                        sock.display(),
-                        instance_dir.display()
-                    )),
+                    Err(_) => {
+                        let older =
+                            crate::cli::commands::lifecycle::older_installed_x0xd_version().await;
+                        let fix_hint = format_fix_hint(older.as_deref());
+                        Some(format!(
+                            "warning: no local API at {} (an older x0xd may be running, or x0xd could not create it). \
+                             {fix_hint}, or see x0xd.log in {}",
+                            sock.display(),
+                            instance_dir.display()
+                        ))
+                    }
                 }
             }
             #[cfg(not(unix))]
             {
-                let _ = (sock, fix_hint);
+                let _ = (sock, &format_fix_hint);
                 None
             }
         }
@@ -650,6 +655,9 @@ pub(crate) fn local_endpoint_warning(
                         if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
                             || e.kind() == std::io::ErrorKind::NotFound =>
                     {
+                        let older =
+                            crate::cli::commands::lifecycle::older_installed_x0xd_version().await;
+                        let fix_hint = format_fix_hint(older.as_deref());
                         Some(format!(
                             "warning: no local API at {pipe_name} (an older x0xd may be running, or x0xd could not create it). \
                              {fix_hint}, or see x0xd.log in {}",
@@ -664,19 +672,13 @@ pub(crate) fn local_endpoint_warning(
             }
             #[cfg(not(windows))]
             {
-                let _ = (pipe_name, fix_hint);
+                let _ = (pipe_name, &format_fix_hint);
                 None
             }
         }
-    }
-}
-
-async fn warn_if_local_endpoint_unavailable(instance_dir: &Path, name: Option<&str>) {
-    if local_endpoint_warning(instance_dir, name, None).is_some() {
-        let older = crate::cli::commands::lifecycle::older_installed_x0xd_version().await;
-        if let Some(warning) = local_endpoint_warning(instance_dir, name, older.as_deref()) {
-            eprintln!("{warning}");
-        }
+    };
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
     }
 }
 
@@ -2843,6 +2845,13 @@ async fn check_local_api_finding(
     let dir = instance_dir?;
     if let Err(err) = health {
         if let Some(lse) = x0x_client::local_socket_error_in(err) {
+            let port_present = dir.join("api.port").is_file();
+            if matches!(lse, x0x_client::LocalSocketError::Missing { .. })
+                && !port_present
+                && !matches!(crate::server::InstanceLock::is_held(dir), Ok(true))
+            {
+                return None;
+            }
             let instance = dir
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2856,11 +2865,11 @@ async fn check_local_api_finding(
             } else {
                 None
             };
-            let port_present = dir.join("api.port").is_file();
+            let endpoint_kind = if cfg!(windows) { "pipe" } else { "socket" };
             let summary = match lse {
                 x0x_client::LocalSocketError::Missing { endpoint, .. } if port_present => {
                     let hint = lse.format_for_cli(name, used_data_dir, older_ver.as_deref());
-                    format!("api.port present, socket absent ({endpoint}): {hint}")
+                    format!("api.port present, {endpoint_kind} absent ({endpoint}): {hint}")
                 }
                 _ => lse.format_for_cli(name, used_data_dir, older_ver.as_deref()),
             };

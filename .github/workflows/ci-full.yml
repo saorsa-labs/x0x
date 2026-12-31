@@ -1508,10 +1508,11 @@ jobs:
       - name: Run the Windows flush-owner suite
         run: cargo test --lib windows_exec_regressions
 
-      - name: Run the Windows local API named-pipe suite
-        run: |
-          cargo test --lib local_api
-          cargo test -p x0x-client --all-features local_transport
+      - name: Run the Windows local API daemon named-pipe tests
+        run: cargo test --lib local_api
+
+      - name: Run the Windows local API client named-pipe tests
+        run: cargo test -p x0x-client --all-features local_transport
 
       - name: Run the upgrade journal integration tests
         run: cargo test --test upgrade_journal

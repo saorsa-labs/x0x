@@ -51,13 +51,16 @@ pub(crate) enum TransportError {
     Busy(String),
     Reqwest(reqwest::Error),
     Http(String),
+    InvalidRequest(String),
 }
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::LocalSocket(err) => err.fmt(f),
-            Self::Connect(msg) | Self::Busy(msg) | Self::Http(msg) => f.write_str(msg),
+            Self::Connect(msg) | Self::Busy(msg) | Self::Http(msg) | Self::InvalidRequest(msg) => {
+                f.write_str(msg)
+            }
             Self::Timeout => f.write_str("request timed out"),
             Self::Reqwest(err) => err.fmt(f),
         }
@@ -68,7 +71,7 @@ impl std::error::Error for TransportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::LocalSocket(err) => Some(err),
-            Self::Reqwest(err) => Some(err),
+            Self::Reqwest(err) => err.source(),
             _ => None,
         }
     }
@@ -79,8 +82,9 @@ impl std::error::Error for TransportError {
 /// missing local socket).
 ///
 /// Returns `false` for permanent [`LocalSocketError`] security or path refusals
-/// (`PathTooLong`, `PermissionDenied`, `Refused`) so callers such as `x0x_status`
-/// surface those errors instead of misreporting the daemon as stopped.
+/// (`PathTooLong`, `PermissionDenied`, `Refused`) and local request construction
+/// errors so callers such as `x0x_status` surface those errors instead of
+/// misreporting the daemon as stopped.
 #[cfg(any(feature = "cli", feature = "rider"))]
 pub fn is_transport_unreachable(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
@@ -94,6 +98,7 @@ pub fn is_transport_unreachable(err: &anyhow::Error) -> bool {
                 | TransportError::Timeout
                 | TransportError::Busy(_)
                 | TransportError::Http(_) => true,
+                TransportError::InvalidRequest(_) => false,
                 TransportError::Reqwest(re) => {
                     re.is_connect() || re.is_timeout() || re.is_request()
                 }
@@ -160,10 +165,23 @@ impl LocalConnector {
         let endpoint =
             local_api_endpoint(&self.instance_dir).map_err(TransportError::LocalSocket)?;
         let LocalEndpoint::Unix(socket_path) = endpoint else {
-            unreachable!("unix endpoint must be LocalEndpoint::Unix");
+            return Err(TransportError::LocalSocket(LocalSocketError::Refused {
+                path: self.instance_dir.clone(),
+                reason: "unexpected non-Unix local endpoint".to_string(),
+            }));
         };
 
-        // 1. lstat the socket path itself (never follow symlinks).
+        // Check parent directory owner and mode before inspecting `api.sock`, so an
+        // unsafe directory where `x0xd` refused to bind surfaces as `Refused`, not `Missing`.
+        let canonical_dir = socket_path.parent().ok_or_else(|| {
+            TransportError::LocalSocket(LocalSocketError::Refused {
+                path: socket_path.clone(),
+                reason: "socket path has no parent directory".to_string(),
+            })
+        })?;
+        let dir_uid =
+            verify_client_socket_dir(canonical_dir).map_err(TransportError::LocalSocket)?;
+
         let meta = std::fs::symlink_metadata(&socket_path).map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 TransportError::LocalSocket(LocalSocketError::Missing {
@@ -188,17 +206,6 @@ impl LocalConnector {
             }));
         }
 
-        // 2. Check the canonical parent directory's owner and mode.
-        let canonical_dir = socket_path.parent().ok_or_else(|| {
-            TransportError::LocalSocket(LocalSocketError::Refused {
-                path: socket_path.clone(),
-                reason: "socket path has no parent directory".to_string(),
-            })
-        })?;
-        let dir_uid =
-            verify_client_socket_dir(canonical_dir).map_err(TransportError::LocalSocket)?;
-
-        // 3. Connect within the remaining timeout budget.
         let budget = effective_budget(self.connect_timeout, deadline)?;
         let stream =
             match tokio::time::timeout(budget, tokio::net::UnixStream::connect(&socket_path)).await
@@ -266,7 +273,10 @@ impl LocalConnector {
         let endpoint =
             local_api_endpoint(&self.instance_dir).map_err(TransportError::LocalSocket)?;
         let LocalEndpoint::Pipe(pipe_name) = endpoint else {
-            unreachable!("windows endpoint must be LocalEndpoint::Pipe");
+            return Err(TransportError::LocalSocket(LocalSocketError::Refused {
+                path: self.instance_dir.clone(),
+                reason: "unexpected non-pipe local endpoint".to_string(),
+            }));
         };
 
         let expected_sid = current_user_sid().map_err(|err| {
@@ -382,14 +392,20 @@ struct TimedResponseStream {
     _sender: http1::SendRequest<reqwest::Body>,
     _conn_guard: AbortOnDrop,
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    timed_out: bool,
 }
 
 impl Stream for TimedResponseStream {
     type Item = Result<Bytes, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.timed_out {
+            return Poll::Ready(None);
+        }
         if let Some(ref mut sleep) = self.deadline {
             if sleep.as_mut().poll(cx).is_ready() {
+                self.timed_out = true;
+                self.deadline = None;
                 return Poll::Ready(Some(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "request timed out",
@@ -557,17 +573,19 @@ impl Transport {
 }
 
 fn host_header_from_base_url(base_url: &str) -> Result<http::HeaderValue, TransportError> {
-    let parsed = reqwest::Url::parse(base_url)
-        .map_err(|err| TransportError::Http(format!("invalid base URL {base_url:?}: {err}")))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| TransportError::Http(format!("base URL missing host: {base_url:?}")))?;
+    let parsed = reqwest::Url::parse(base_url).map_err(|err| {
+        TransportError::InvalidRequest(format!("invalid base URL {base_url:?}: {err}"))
+    })?;
+    let host = parsed.host_str().ok_or_else(|| {
+        TransportError::InvalidRequest(format!("base URL missing host: {base_url:?}"))
+    })?;
     let value = match parsed.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     };
-    http::HeaderValue::from_str(&value)
-        .map_err(|err| TransportError::Http(format!("invalid Host header {value:?}: {err}")))
+    http::HeaderValue::from_str(&value).map_err(|err| {
+        TransportError::InvalidRequest(format!("invalid Host header {value:?}: {err}"))
+    })
 }
 
 async fn send_over_stream<S>(
@@ -596,17 +614,31 @@ where
         .method(req.method().clone())
         .uri(&path_and_query);
     if let Some(headers) = builder.headers_mut() {
+        let mut has_upgrade = false;
+        let mut has_connection = false;
         for (name, value) in req.headers() {
-            if name != http::header::HOST {
-                headers.append(name, value.clone());
+            if name == http::header::HOST {
+                continue;
             }
+            if name == http::header::UPGRADE {
+                has_upgrade = true;
+            } else if name == http::header::CONNECTION {
+                has_connection = true;
+            }
+            headers.append(name, value.clone());
         }
         headers.insert(http::header::HOST, host_header);
+        if !has_upgrade && !has_connection {
+            headers.insert(
+                http::header::CONNECTION,
+                http::HeaderValue::from_static("close"),
+            );
+        }
     }
     let body = req.body_mut().take().unwrap_or_default();
-    let hyper_req = builder
-        .body(body)
-        .map_err(|err| TransportError::Http(format!("failed to build HTTP request: {err}")))?;
+    let hyper_req = builder.body(body).map_err(|err| {
+        TransportError::InvalidRequest(format!("failed to build HTTP request: {err}"))
+    })?;
 
     let handshake_fut = http1::handshake(TokioIo::new(stream));
     let (mut sender, conn) = match head_deadline {
@@ -650,6 +682,7 @@ where
         _sender: sender,
         _conn_guard: conn_guard,
         deadline: body_deadline.map(|dl| Box::pin(tokio::time::sleep_until(dl))),
+        timed_out: false,
     };
 
     let mut resp_builder = http::Response::builder()
@@ -661,7 +694,9 @@ where
     }
     let http_resp = resp_builder
         .body(reqwest::Body::wrap_stream(timed_stream))
-        .map_err(|err| TransportError::Http(format!("failed to build HTTP response: {err}")))?;
+        .map_err(|err| {
+            TransportError::InvalidRequest(format!("failed to build HTTP response: {err}"))
+        })?;
 
     Ok(reqwest::Response::from(http_resp))
 }
@@ -675,10 +710,13 @@ mod tests {
     use tokio::net::{TcpListener, UnixListener};
 
     fn short_tempdir() -> tempfile::TempDir {
-        tempfile::Builder::new()
+        let dir = tempfile::Builder::new()
             .prefix("x0x")
             .tempdir_in("/tmp")
-            .unwrap_or_else(|_| tempfile::tempdir().expect("tempdir"))
+            .unwrap_or_else(|_| tempfile::tempdir().expect("tempdir"));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 tempdir");
+        dir
     }
 
     struct Trap {
@@ -905,7 +943,33 @@ mod tests {
         ));
         trap.assert_untouched("unsafe dir");
 
-        // 6. canonicalize error (non-existent directory)
+        // Unsafe directory (0777) WITHOUT a socket inside must still return Refused (not Missing).
+        let unsafe_empty_dir = short_tempdir();
+        std::fs::set_permissions(
+            unsafe_empty_dir.path(),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .expect("chmod 0777");
+        let t_unsafe_empty = Transport::local(
+            http.clone(),
+            unsafe_empty_dir.path().to_path_buf(),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
+        );
+        let req = t_unsafe_empty
+            .http()
+            .get(format!("{}/status", LOCAL_PLACEHOLDER_BASE_URL));
+        let err = t_unsafe_empty
+            .send(&trap.url(), req)
+            .await
+            .expect_err("unsafe empty dir");
+        assert!(matches!(
+            err,
+            TransportError::LocalSocket(LocalSocketError::Refused { .. })
+        ));
+        trap.assert_untouched("unsafe empty dir");
+
+        // Non-existent directory: canonicalize NotFound maps to retryable Missing, never TCP.
         let missing_dir = dir.path().join("does-not-exist");
         let t_missing = Transport::local(
             http.clone(),
@@ -919,12 +983,12 @@ mod tests {
         let err = t_missing
             .send(&trap.url(), req)
             .await
-            .expect_err("canonicalize error");
+            .expect_err("missing dir");
         assert!(matches!(
             err,
-            TransportError::LocalSocket(LocalSocketError::Refused { .. })
+            TransportError::LocalSocket(LocalSocketError::Missing { .. })
         ));
-        trap.assert_untouched("canonicalize error");
+        trap.assert_untouched("missing dir");
     }
 
     #[tokio::test]
@@ -1113,6 +1177,10 @@ mod tests {
 
         let connect: anyhow::Error = TransportError::Connect("refused".to_string()).into();
         assert!(is_transport_unreachable(&connect));
+
+        let invalid_req: anyhow::Error =
+            TransportError::InvalidRequest("invalid base URL".to_string()).into();
+        assert!(!is_transport_unreachable(&invalid_req));
     }
 }
 
@@ -1235,14 +1303,20 @@ mod windows_tests {
 
     #[tokio::test]
     async fn windows_pipe_serves_large_body_and_sse() {
+        use tokio::sync::Notify;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let canonical = std::fs::canonicalize(dir.path()).expect("canon");
         let pipe_name = windows_api_pipe_name(&canonical);
-        let server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&pipe_name)
-            .expect("create pipe");
+
+        // 1. Large 128 KiB body.
+        let server = x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(&pipe_name, sa)
+        })
+        .expect("create pipe");
         let server_task = tokio::spawn(async move {
             let mut s = server;
             if s.connect().await.is_ok() {
@@ -1269,5 +1343,52 @@ mod windows_tests {
         let resp = t.send("http://127.0.0.1:12700", req).await.expect("resp");
         assert_eq!(resp.bytes().await.expect("bytes").len(), 128 * 1024);
         let _ = server_task.await;
+
+        // 2. SSE streaming and drop cancellation over the named pipe.
+        let sse_closed = Arc::new(Notify::new());
+        let sse_closed_bg = Arc::clone(&sse_closed);
+        let sse_server = x0x_api::local_endpoint::with_api_pipe_security_attributes(|sa| unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(&pipe_name, sa)
+        })
+        .expect("create sse pipe");
+        let sse_task = tokio::spawn(async move {
+            let mut s = sse_server;
+            if s.connect().await.is_ok() {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: kv:changed\ndata: {\"key\":\"win\"}\n\n",
+                    )
+                    .await;
+                let _ = s.flush().await;
+                let mut eof = [0u8; 16];
+                let _ = s.read(&mut eof).await;
+                sse_closed_bg.notify_one();
+            }
+        });
+        let req = t.http().get(format!("{LOCAL_PLACEHOLDER_BASE_URL}/events"));
+        let mut resp = t
+            .send_head_timeout("http://127.0.0.1:12700", req, Some(Duration::from_secs(5)))
+            .await
+            .expect("sse resp");
+        let first = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+            .await
+            .expect("sse chunk timeout")
+            .expect("sse ok")
+            .expect("sse chunk");
+        assert!(
+            String::from_utf8_lossy(&first).contains("event: kv:changed"),
+            "unexpected SSE chunk: {:?}",
+            String::from_utf8_lossy(&first)
+        );
+        drop(resp);
+        tokio::time::timeout(Duration::from_secs(5), sse_closed.notified())
+            .await
+            .expect("dropping SSE stream must close the pipe");
+        let _ = sse_task.await;
     }
 }

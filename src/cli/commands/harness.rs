@@ -6492,13 +6492,12 @@ pub async fn who(
     format: OutputFormat,
 ) -> Result<()> {
     let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
-    let daemon_dir = x0x_client::resolve_daemon_dir_with(data_dir_override, instance).ok();
-    let report = who_in_dir_with_daemon_dir(
-        &data_dir,
-        daemon_dir.as_deref(),
-        who_base_url(data_dir_override, instance, api_override),
-    )
-    .await;
+    let base_url = who_base_url(data_dir_override, instance, api_override);
+    let daemon_dir = x0x_client::resolve_daemon_dir_with(data_dir_override, instance);
+    let report = match daemon_dir {
+        Ok(dir) => who_in_dir_with_daemon_dir(&data_dir, Some(&dir), base_url).await,
+        Err(err) => who_in_dir_with_daemon_dir(&data_dir, None, base_url.and(Err(err))).await,
+    };
     println!("{}", render_who(&report, format)?);
     Ok(())
 }

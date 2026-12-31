@@ -246,6 +246,27 @@ async fn finish_startup_error_inner(
 /// companion flag reports whether every HTTP producer finished on its own;
 /// an abort does not join request-owned blocking writes (ADR 0094 §4), so
 /// only the acknowledged-flush receipt consumes the flag, never the exit.
+/// Drain the TCP HTTP server and the local API listener in parallel.
+///
+/// The combined flag is `true` only when BOTH listeners finished cleanly
+/// within their drain budgets without aborting lingering connections.
+pub(crate) async fn drain_tcp_and_local_http<F>(
+    drain_tcp: F,
+    local_api: Option<&mut local_api::LocalApi>,
+) -> (anyhow::Result<()>, bool)
+where
+    F: std::future::Future<Output = (anyhow::Result<()>, bool)>,
+{
+    let drain_local = async move {
+        match local_api {
+            Some(api) => api.drain().await,
+            None => true,
+        }
+    };
+    let ((server_result, tcp_drained), local_drained) = tokio::join!(drain_tcp, drain_local);
+    (server_result, tcp_drained && local_drained)
+}
+
 async fn drain_http_server(
     mut server: tokio::task::JoinHandle<std::io::Result<()>>,
 ) -> (anyhow::Result<()>, bool) {
@@ -4894,14 +4915,6 @@ async fn serve_with_options_inner(
         _identity_lock: Option<instance_lock::InstanceLock>,
         _instance_lock: instance_lock::InstanceLock,
     }
-    impl InstanceGuards {
-        async fn drain_local_api(&mut self) -> bool {
-            match self.local_api.as_mut() {
-                Some(api) => api.drain().await,
-                None => true,
-            }
-        }
-    }
     let mut guards = InstanceGuards {
         local_api,
         _identity_lock: identity_lock,
@@ -4968,9 +4981,8 @@ async fn serve_with_options_inner(
                 None => drain_http_server(server).await,
             }
         };
-        let ((server_result, tcp_drained), local_drained) =
-            tokio::join!(drain_tcp, guards.drain_local_api());
-        let _http_drained = tcp_drained && local_drained;
+        let (server_result, _http_drained) =
+            drain_tcp_and_local_http(drain_tcp, guards.local_api.as_mut()).await;
 
         // Fix C (Issue #110 Phase 2 + 2b): tear down the server-owned tasks, the
         // ExecService loops, the Agent listeners, and the QUIC node so that when

@@ -525,6 +525,7 @@ impl Client {
                 message,
             },
             TransportError::Busy(msg) | TransportError::Http(msg) => Error::Transport(msg),
+            TransportError::InvalidRequest(msg) => Error::InvalidInput(msg),
             TransportError::Reqwest(e) => self.map_reqwest_error(e),
         }
     }

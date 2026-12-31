@@ -42,7 +42,10 @@ pub use x0x_api::harness::{RIDER_INBOX_DEFAULT_LIMIT, RIDER_INBOX_MAX_LIMIT};
 pub use x0x_api::local_endpoint::{LocalEndpoint, LocalSocketError};
 
 #[cfg(any(feature = "cli", feature = "rider"))]
-pub use local_transport::{is_transport_unreachable, local_socket_error_in};
+pub use local_transport::is_transport_unreachable;
+#[cfg(any(feature = "cli", feature = "rider"))]
+#[doc(hidden)]
+pub use local_transport::local_socket_error_in;
 
 #[cfg(any(feature = "cli", feature = "rider"))]
 pub use events::{

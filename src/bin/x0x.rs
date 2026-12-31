@@ -4187,10 +4187,13 @@ async fn run_cli() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let msg = if let Some(lse) = x0x_client::local_socket_error_in(&e) {
-                let older_ver = if matches!(lse, x0x_client::LocalSocketError::Missing { .. }) {
-                    commands::lifecycle::older_installed_x0xd_version().await
-                } else {
-                    None
+                let older_ver = match lse {
+                    x0x_client::LocalSocketError::Missing { data_dir, .. }
+                        if data_dir.join("api.port").is_file() =>
+                    {
+                        commands::lifecycle::older_installed_x0xd_version().await
+                    }
+                    _ => None,
                 };
                 lse.format_for_cli(
                     cli.instance.as_deref(),

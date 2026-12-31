@@ -15,6 +15,7 @@ pub const LOCAL_API_PIPE_PREFIX: &str = r"\\.\pipe\x0x-api-";
 /// Win32 `SECURITY_ANONYMOUS` QoS flag for named-pipe clients so the server
 /// cannot impersonate the client beyond anonymous identity.
 #[cfg(windows)]
+#[doc(hidden)]
 pub const WINDOWS_PIPE_SECURITY_ANONYMOUS: u32 =
     windows_sys::Win32::Storage::FileSystem::SECURITY_ANONYMOUS;
 
@@ -148,6 +149,7 @@ impl std::error::Error for LocalSocketError {}
 ///
 /// Windows paths are case-insensitive, so the canonical path is lowercased
 /// before hashing, matching `upgrade_flush::pipe_name` with a distinct prefix.
+#[doc(hidden)]
 pub fn windows_api_pipe_name(canonical_root: &Path) -> String {
     let digest = Sha256::digest(canonical_root.to_string_lossy().to_lowercase().as_bytes());
     let hex = hex::encode(&digest[..16]);
@@ -160,11 +162,26 @@ pub fn windows_api_pipe_name(canonical_root: &Path) -> String {
 /// `<canonical>/api.sock` fits in the platform's `sockaddr_un.sun_path` using
 /// `std::os::unix::net::SocketAddr::from_pathname`.
 pub fn local_api_endpoint(instance_dir: &Path) -> Result<LocalEndpoint, LocalSocketError> {
-    let canonical =
-        std::fs::canonicalize(instance_dir).map_err(|err| LocalSocketError::Refused {
+    let canonical = std::fs::canonicalize(instance_dir).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => LocalSocketError::Missing {
+            endpoint: if cfg!(windows) {
+                windows_api_pipe_name(instance_dir)
+            } else {
+                instance_dir
+                    .join(LOCAL_API_SOCKET_NAME)
+                    .display()
+                    .to_string()
+            },
+            data_dir: instance_dir.to_path_buf(),
+        },
+        std::io::ErrorKind::PermissionDenied => LocalSocketError::PermissionDenied {
+            endpoint: instance_dir.display().to_string(),
+        },
+        _ => LocalSocketError::Refused {
             path: instance_dir.to_path_buf(),
             reason: format!("cannot resolve directory: {err}"),
-        })?;
+        },
+    })?;
 
     #[cfg(unix)]
     {
@@ -191,21 +208,15 @@ pub fn local_api_endpoint(instance_dir: &Path) -> Result<LocalEndpoint, LocalSoc
 
 /// Return the current process's effective UID.
 #[cfg(unix)]
+#[doc(hidden)]
 pub fn current_euid() -> u32 {
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
 }
 
-/// Check socket directory owner and mode under the client policy:
-/// owner must be `euid` or root (or any owner when the client is root),
-/// and group/other write bits (`0o022`) must be clear.
-#[cfg(unix)]
-pub fn check_socket_dir(dir_uid: u32, mode: u32, euid: u32) -> Result<(), LocalSocketError> {
-    check_client_socket_dir(Path::new(""), dir_uid, mode, euid)
-}
-
 /// Check socket directory owner and mode for a client connecting to `dir`.
 #[cfg(unix)]
+#[doc(hidden)]
 pub fn check_client_socket_dir(
     dir: &Path,
     dir_uid: u32,
@@ -232,6 +243,7 @@ pub fn check_client_socket_dir(
 /// The daemon requires the canonical directory to be owned by its own effective UID
 /// and not writable by group or others (`mode & 0o022 == 0`).
 #[cfg(unix)]
+#[doc(hidden)]
 pub fn check_daemon_socket_dir(
     dir: &Path,
     dir_uid: u32,
@@ -255,6 +267,7 @@ pub fn check_daemon_socket_dir(
 
 /// Inspect a canonical directory on disk using the daemon's socket-directory policy.
 #[cfg(unix)]
+#[doc(hidden)]
 pub fn verify_daemon_socket_dir(canonical_dir: &Path) -> Result<u32, LocalSocketError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = std::fs::metadata(canonical_dir).map_err(|err| LocalSocketError::Refused {
@@ -278,6 +291,7 @@ pub fn verify_daemon_socket_dir(canonical_dir: &Path) -> Result<u32, LocalSocket
 /// Returns the directory's owning UID on success so the caller can pass it to
 /// [`peer_is_trusted`] after connecting.
 #[cfg(unix)]
+#[doc(hidden)]
 pub fn verify_client_socket_dir(canonical_dir: &Path) -> Result<u32, LocalSocketError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = std::fs::metadata(canonical_dir).map_err(|err| {
@@ -312,6 +326,7 @@ pub fn verify_client_socket_dir(canonical_dir: &Path) -> Result<u32, LocalSocket
 /// - For the daemon, `dir_uid == euid`, so this trusts only the daemon's own
 ///   effective UID or root (`0`).
 #[cfg(unix)]
+#[doc(hidden)]
 pub fn peer_is_trusted(peer_uid: u32, euid: u32, dir_uid: u32) -> bool {
     peer_uid == euid || peer_uid == 0 || (euid == 0 && peer_uid == dir_uid)
 }
@@ -326,7 +341,8 @@ mod windows_sid {
         CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SE_KERNEL_OBJECT,
     };
     use windows_sys::Win32::Security::{
         CopySid, EqualSid, GetLengthSid, GetTokenInformation, TokenUser,
@@ -334,10 +350,10 @@ mod windows_sid {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    /// Owned binary Windows SID copied from `TokenUser`.
+    /// Owned binary Windows SID copied from `TokenUser` (4-byte aligned for Win32 `SID`).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct UserSid {
-        bytes: Vec<u8>,
+        words: Vec<u32>,
     }
 
     struct HandleGuard(HANDLE);
@@ -364,9 +380,9 @@ mod windows_sid {
         /// Convert this SID to its canonical SDDL string form (for example `"S-1-5-21-..."`).
         pub fn to_sddl_string(&self) -> io::Result<String> {
             let mut wide_ptr: *mut u16 = std::ptr::null_mut();
-            // SAFETY: `self.bytes` holds a valid copied SID; `ConvertSidToStringSidW`
+            // SAFETY: `self.words` holds a valid 4-byte-aligned copied SID; `ConvertSidToStringSidW`
             // writes a LocalAlloc-owned NUL-terminated UTF-16 string to `wide_ptr`.
-            let ok = unsafe { ConvertSidToStringSidW(self.bytes.as_ptr() as PSID, &mut wide_ptr) };
+            let ok = unsafe { ConvertSidToStringSidW(self.as_psid(), &mut wide_ptr) };
             if ok == 0 || wide_ptr.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -383,7 +399,7 @@ mod windows_sid {
         }
 
         fn as_psid(&self) -> PSID {
-            self.bytes.as_ptr() as PSID
+            self.words.as_ptr() as PSID
         }
     }
 
@@ -412,6 +428,11 @@ mod windows_sid {
         if last.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
             return Err(last);
         }
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(io::Error::other(
+                "GetTokenInformation returned buffer smaller than TOKEN_USER",
+            ));
+        }
 
         // 8-byte aligned buffer for `TOKEN_USER`.
         let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
@@ -429,8 +450,13 @@ mod windows_sid {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err(io::Error::other(
+                "GetTokenInformation wrote fewer bytes than TOKEN_USER",
+            ));
+        }
 
-        // SAFETY: `GetTokenInformation(TokenUser)` populated a `TOKEN_USER` at `buf`.
+        // SAFETY: `GetTokenInformation(TokenUser)` populated at least `size_of::<TOKEN_USER>()` bytes at `buf`.
         let psid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
         if psid.is_null() {
             return Err(io::Error::other("TokenUser returned null SID"));
@@ -441,13 +467,15 @@ mod windows_sid {
         if sid_len == 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut sid_bytes = vec![0u8; sid_len as usize];
-        // SAFETY: `sid_bytes` has length `sid_len` returned by `GetLengthSid`.
-        let copied = unsafe { CopySid(sid_len, sid_bytes.as_mut_ptr().cast(), psid) };
+        let word_count = (sid_len as usize).div_ceil(std::mem::size_of::<u32>());
+        let mut sid_words = vec![0u32; word_count];
+        let dest_len = (word_count * std::mem::size_of::<u32>()) as u32;
+        // SAFETY: `sid_words` is 4-byte aligned and at least `sid_len` bytes long.
+        let copied = unsafe { CopySid(dest_len, sid_words.as_mut_ptr().cast(), psid) };
         if copied == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(UserSid { bytes: sid_bytes })
+        Ok(UserSid { words: sid_words })
     }
 
     /// Verify that the kernel object behind `handle` (an open named pipe handle)
@@ -455,8 +483,8 @@ mod windows_sid {
     pub fn pipe_owner_is(handle: BorrowedHandle<'_>, sid: &UserSid) -> io::Result<bool> {
         let mut owner_psid: PSID = std::ptr::null_mut();
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: `handle` is borrowed alive for this call; `GetSecurityInfo`
-        // allocates `sd` via LocalAlloc which `_sd_guard` frees with `LocalFree`.
+        // SAFETY: `handle` is borrowed alive for this call; on ERROR_SUCCESS,
+        // `GetSecurityInfo` allocates `sd` via LocalAlloc which `_sd_guard` frees.
         let status = unsafe {
             GetSecurityInfo(
                 handle.as_raw_handle() as HANDLE,
@@ -469,10 +497,10 @@ mod windows_sid {
                 &mut sd,
             )
         };
-        let _sd_guard = LocalAllocGuard(sd);
         if status != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
+        let _sd_guard = LocalAllocGuard(sd);
         if owner_psid.is_null() {
             return Ok(false);
         }
@@ -486,10 +514,57 @@ mod windows_sid {
     pub fn api_pipe_sddl(sid: &UserSid) -> io::Result<String> {
         Ok(format!("O:{}D:P(A;;GA;;;OW)", sid.to_sddl_string()?))
     }
+
+    /// Invoke `f` with a `SECURITY_ATTRIBUTES` pointer configured with the
+    /// current user's `TokenUser` owner SDDL (`api_pipe_sddl`), freeing the
+    /// descriptor after `f` returns.
+    pub fn with_api_pipe_security_attributes<T>(
+        f: impl FnOnce(*mut c_void) -> io::Result<T>,
+    ) -> io::Result<T> {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[repr(C)]
+        struct SecurityAttributes {
+            length: u32,
+            descriptor: PSECURITY_DESCRIPTOR,
+            inherit: i32,
+        }
+
+        let sid = current_user_sid()?;
+        let sddl = api_pipe_sddl(&sid)?;
+        let sddl_wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `sddl_wide` is NUL-terminated UTF-16; on non-zero return `sd`
+        // is allocated via LocalAlloc and freed by `_sd_guard`.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _sd_guard = LocalAllocGuard(sd);
+        let mut sa = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            descriptor: sd,
+            inherit: 0,
+        };
+        f((&mut sa as *mut SecurityAttributes).cast())
+    }
 }
 
 #[cfg(windows)]
-pub use windows_sid::{api_pipe_sddl, current_user_sid, pipe_owner_is, UserSid};
+#[doc(hidden)]
+pub use windows_sid::{
+    api_pipe_sddl, current_user_sid, pipe_owner_is, with_api_pipe_security_attributes, UserSid,
+};
 
 #[cfg(test)]
 mod tests {

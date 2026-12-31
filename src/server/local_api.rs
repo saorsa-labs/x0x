@@ -158,7 +158,10 @@ impl LocalApi {
         {
             use std::os::unix::fs::{FileTypeExt, PermissionsExt};
             let LocalEndpoint::Unix(socket_path) = &endpoint else {
-                unreachable!("unix endpoint must be LocalEndpoint::Unix");
+                return Err(LocalSocketError::Refused {
+                    path: data_dir.to_path_buf(),
+                    reason: "unexpected non-Unix local endpoint".to_string(),
+                });
             };
             let canonical_dir = socket_path
                 .parent()
@@ -233,7 +236,10 @@ impl LocalApi {
         #[cfg(windows)]
         {
             let LocalEndpoint::Pipe(pipe_name) = &endpoint else {
-                unreachable!("windows endpoint must be LocalEndpoint::Pipe");
+                return Err(LocalSocketError::Refused {
+                    path: data_dir.to_path_buf(),
+                    reason: "unexpected non-pipe local endpoint".to_string(),
+                });
             };
             let sid = x0x_api::local_endpoint::current_user_sid().map_err(|err| {
                 LocalSocketError::Refused {
@@ -446,14 +452,56 @@ async fn drain_join_set(conns: &mut JoinSet<()>, budget: Duration) -> bool {
 }
 
 #[cfg(unix)]
+trait UnixAccept: Send + 'static {
+    fn accept_next(
+        &self,
+    ) -> impl std::future::Future<Output = io::Result<tokio::net::UnixStream>> + Send;
+}
+
+#[cfg(unix)]
+impl UnixAccept for tokio::net::UnixListener {
+    async fn accept_next(&self) -> io::Result<tokio::net::UnixStream> {
+        let (stream, _addr) = self.accept().await?;
+        Ok(stream)
+    }
+}
+
+#[cfg(unix)]
 async fn run_unix_accept_loop(
     listener: tokio::net::UnixListener,
+    daemon_euid: u32,
+    router_rx: watch::Receiver<Option<Router>>,
+    shutdown_rx: watch::Receiver<bool>,
+    local_stop_rx: watch::Receiver<bool>,
+    unlink_path: Arc<Mutex<Option<PathBuf>>>,
+    drain_timeout: Duration,
+) -> bool {
+    run_unix_accept_loop_with(
+        listener,
+        daemon_euid,
+        router_rx,
+        shutdown_rx,
+        local_stop_rx,
+        unlink_path,
+        drain_timeout,
+        ACCEPT_RETRIES,
+        ACCEPT_BACKOFF,
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn run_unix_accept_loop_with<A: UnixAccept>(
+    listener: A,
     daemon_euid: u32,
     router_rx: watch::Receiver<Option<Router>>,
     mut shutdown_rx: watch::Receiver<bool>,
     mut local_stop_rx: watch::Receiver<bool>,
     unlink_path: Arc<Mutex<Option<PathBuf>>>,
     drain_timeout: Duration,
+    max_retries: u32,
+    retry_backoff: Duration,
 ) -> bool {
     let mut conns: JoinSet<()> = JoinSet::new();
     let mut accept_failures = 0_u32;
@@ -467,12 +515,12 @@ async fn run_unix_accept_loop(
                 break;
             }
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
-            accepted = listener.accept() => {
+            accepted = listener.accept_next() => {
                 match accepted {
-                    Ok((stream, _addr)) => {
+                    Ok(stream) => {
                         accept_failures = 0;
-                        // Check peer credentials immediately before waiting for the router,
-                        // so unauthorized peers cannot hold open waiting tasks during startup.
+                        // Check peer credentials before waiting for the router so
+                        // unauthorized peers cannot hold open waiting tasks.
                         let trusted = match stream.peer_cred() {
                             Ok(cred) => peer_is_trusted(cred.uid(), daemon_euid, daemon_euid),
                             Err(err) => {
@@ -497,9 +545,18 @@ async fn run_unix_accept_loop(
                             local_stop_rx.clone(),
                         ));
                     }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        tracing::debug!(%err, "transient peer disconnect before local API accept");
+                        continue;
+                    }
                     Err(err) => {
                         accept_failures += 1;
-                        if accept_failures >= ACCEPT_RETRIES {
+                        if accept_failures >= max_retries {
                             tracing::error!(%err, "local API accept keeps failing; stopping");
                             fatal_accept_exit = true;
                             break;
@@ -508,7 +565,7 @@ async fn run_unix_accept_loop(
                         tokio::select! {
                             biased;
                             () = wait_shutdown(&mut shutdown_rx, &mut local_stop_rx) => break,
-                            () = tokio::time::sleep(ACCEPT_BACKOFF) => {}
+                            () = tokio::time::sleep(retry_backoff) => {}
                         }
                     }
                 }
@@ -649,6 +706,8 @@ mod windows_tests {
             .security_qos_flags(WINDOWS_PIPE_SECURITY_ANONYMOUS)
             .open(&flush_name)
             .expect("open flush pipe");
+        // Flush pipe keeps `D:P(A;;GA;;;OW)` without `O:<TokenUser>`, so under an
+        // elevated token its owner may be Administrators rather than TokenUser.
         assert!(pipe_owner_is(flush_client.as_handle(), &sid).is_ok());
         drop(flush_client);
         drop(flush_listener);
@@ -680,7 +739,13 @@ mod windows_tests {
         let shutdown_tx = tx.clone();
         api.publish_router(
             Router::new()
-                .route("/large", get(|| async { "x".repeat(256 * 1024) }))
+                .route(
+                    "/large",
+                    get(|| async {
+                        let payload = "x".repeat(256 * 1024);
+                        format!(r#"{{"ok":true,"payload":"{payload}"}}"#)
+                    }),
+                )
                 .route(
                     "/shutdown",
                     post(move || {
@@ -701,6 +766,12 @@ mod windows_tests {
             x0x_client::OutputFormat::Json,
         )
         .expect("client");
+        let large = client.get("/large").await.expect("large reply");
+        assert_eq!(
+            large["payload"].as_str().map(str::len),
+            Some(256 * 1024),
+            "256 KiB payload must arrive intact across pipe buffers"
+        );
         let reply = client
             .post_empty("/shutdown")
             .await
@@ -722,10 +793,13 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     fn short_tempdir() -> tempfile::TempDir {
-        tempfile::Builder::new()
+        let dir = tempfile::Builder::new()
             .prefix("x0x")
             .tempdir_in("/tmp")
-            .unwrap_or_else(|_| tempfile::tempdir().expect("tempdir"))
+            .unwrap_or_else(|_| tempfile::tempdir().expect("tempdir"));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 tempdir");
+        dir
     }
 
     async fn read_http_response<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> (u16, String) {
@@ -845,35 +919,57 @@ mod tests {
             .is_symlink());
     }
 
+    const CHILD_UMASK_ENV: &str = "X0X_TEST_BIND_UMASK_000_DIR";
+
+    /// Child-process entry point invoked by [`socket_is_0600_under_umask_000_in_child`]
+    /// so `libc::umask(0)` never mutates the parent test-runner process and
+    /// `LocalApi::bind` itself runs under `umask 000`.
     #[tokio::test]
-    async fn socket_is_0600_under_umask_000_in_child() {
-        let dir = short_tempdir();
-        let sock = dir.path().join(LOCAL_API_SOCKET_NAME);
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("umask 000 && exec python3 -c \"import os, socket, sys; p=sys.argv[1]; s=socket.socket(socket.AF_UNIX); s.bind(p); os.chmod(p, 0o600)\" \"$1\"")
-            .arg("sh")
-            .arg(&sock)
-            .status()
-            .expect("child");
-        assert!(status.success());
-        let mode = std::fs::symlink_metadata(&sock)
-            .expect("stat")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-        // Also verify LocalApi::bind itself produces 0600 replacing the stale socket.
+    async fn socket_is_0600_under_umask_000_child_entry() {
+        let Ok(dir) = std::env::var(CHILD_UMASK_ENV) else {
+            return;
+        };
+        let dir_path = PathBuf::from(dir);
+        let sock = dir_path.join(LOCAL_API_SOCKET_NAME);
+        // SAFETY: runs only in the dedicated single-purpose child process spawned
+        // by `socket_is_0600_under_umask_000_in_child`.
+        unsafe {
+            libc::umask(0);
+        }
         let (tx, rx) = watch::channel(false);
-        let mut api = LocalApi::bind(dir.path(), rx).expect("bind");
+        let mut api = LocalApi::bind(&dir_path, rx).expect("LocalApi::bind under umask 000");
         let mode = std::fs::symlink_metadata(&sock)
-            .expect("stat")
+            .expect("stat api.sock")
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_eq!(
+            mode, 0o600,
+            "LocalApi::bind must enforce 0600 under umask 000"
+        );
         let _ = tx.send(true);
         assert!(api.drain().await);
+    }
+
+    #[test]
+    fn socket_is_0600_under_umask_000_in_child() {
+        let dir = short_tempdir();
+        let exe = std::env::current_exe().expect("current test binary");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "server::local_api::tests::socket_is_0600_under_umask_000_child_entry",
+                "--nocapture",
+            ])
+            .env(CHILD_UMASK_ENV, dir.path())
+            .output()
+            .expect("spawn child test binary");
+        assert!(
+            out.status.success(),
+            "child LocalApi::bind under umask 000 failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[tokio::test]
@@ -912,23 +1008,24 @@ mod tests {
         // Build nested directories so `<canon>/api.sock` hits exact `max_usable` and `max_usable + 1`.
         let suffix_len = 1 + LOCAL_API_SOCKET_NAME.len(); // "/api.sock"
         let base_len = base_canon.as_os_str().len();
-        let needed = max_usable - base_len - suffix_len;
+        let mut rem = max_usable - base_len - suffix_len;
         let mut at_limit = base_canon.clone();
-        let mut rem = needed;
         while rem > 0 {
-            let chunk = rem.saturating_sub(1).clamp(1, 20);
-            at_limit.push("a".repeat(chunk));
-            rem = rem.saturating_sub(chunk + 1);
-        }
-        // Adjust final component so total socket path length is exactly `max_usable`.
-        let cur_sock_len = at_limit.join(LOCAL_API_SOCKET_NAME).as_os_str().len();
-        if cur_sock_len < max_usable {
-            let extra = max_usable - cur_sock_len;
-            let parent = at_limit.parent().expect("parent").to_path_buf();
-            let last = at_limit.file_name().expect("name").to_string_lossy();
-            at_limit = parent.join(format!("{last}{}", "b".repeat(extra)));
+            if rem == 1 {
+                // Append 1 byte to the last component instead of pushing a 2-byte "/a".
+                let parent = at_limit.parent().expect("parent").to_path_buf();
+                let last = at_limit.file_name().expect("name").to_string_lossy();
+                at_limit = parent.join(format!("{last}b"));
+                rem = 0;
+            } else {
+                let seg_len = (rem - 1).min(20);
+                at_limit.push("a".repeat(seg_len));
+                rem -= seg_len + 1;
+            }
         }
         std::fs::create_dir_all(&at_limit).expect("mkdir at_limit");
+        std::fs::set_permissions(&at_limit, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod at_limit");
         let at_limit_sock = at_limit.join(LOCAL_API_SOCKET_NAME);
         assert_eq!(at_limit_sock.as_os_str().len(), max_usable);
         assert!(local_api_endpoint(&at_limit).is_ok());
@@ -1125,55 +1222,386 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn accept_loop_exit_unlinks_and_still_drains_open_connections() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailAfterFirstAccept {
+            inner: tokio::net::UnixListener,
+            accepted_once: AtomicBool,
+            failed_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        }
+
+        impl UnixAccept for FailAfterFirstAccept {
+            async fn accept_next(&self) -> io::Result<tokio::net::UnixStream> {
+                if !self.accepted_once.swap(true, Ordering::SeqCst) {
+                    let (stream, _) = self.inner.accept().await?;
+                    return Ok(stream);
+                }
+                if let Some(tx) = self.failed_tx.lock().expect("lock").take() {
+                    let _ = tx.send(());
+                }
+                Err(io::Error::other("injected fatal accept error"))
+            }
+        }
+
         let dir = short_tempdir();
         let sock = dir.path().join(LOCAL_API_SOCKET_NAME);
-        std::fs::write(&sock, b"placeholder").expect("placeholder");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind unix");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        let (router_tx, router_rx) = watch::channel(None);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_local_tx, local_stop_rx) = watch::channel(false);
         let unlink_path = Arc::new(Mutex::new(Some(sock.clone())));
 
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let (_local_tx, mut local_stop_rx) = watch::channel(false);
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-
-        let task_unlink = Arc::clone(&unlink_path);
-        let handle = tokio::spawn(async move {
-            let mut conns: JoinSet<()> = JoinSet::new();
-            conns.spawn(async move {
-                let _ = started_tx.send(());
-                let _ = done_rx.await;
-            });
-            // Simulate fatal accept error exit: unlink immediately, then hold
-            // `conns` until shutdown fires and drain it.
-            unlink_once(&task_unlink);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = wait_shutdown(&mut shutdown_rx, &mut local_stop_rx) => break,
-                    Some(_) = conns.join_next(), if !conns.is_empty() => {}
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_route = Arc::clone(&entered);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_route = Arc::clone(&release);
+        let _ = router_tx.send(Some(Router::new().route(
+            "/hold",
+            get(move || {
+                let entered = Arc::clone(&entered_route);
+                let release = Arc::clone(&release_route);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    "done"
                 }
-            }
-            drain_join_set(&mut conns, DRAIN_TIMEOUT).await
-        });
+            }),
+        )));
 
-        started_rx.await.expect("conn started");
+        let (failed_tx, failed_rx) = tokio::sync::oneshot::channel();
+        let adapter = FailAfterFirstAccept {
+            inner: listener,
+            accepted_once: AtomicBool::new(false),
+            failed_tx: Mutex::new(Some(failed_tx)),
+        };
+
+        let loop_handle = tokio::spawn(run_unix_accept_loop_with(
+            adapter,
+            current_euid(),
+            router_rx,
+            shutdown_rx,
+            local_stop_rx,
+            Arc::clone(&unlink_path),
+            DRAIN_TIMEOUT,
+            2,
+            Duration::from_millis(5),
+        ));
+
+        // Open a real HTTP request that stays in flight while accept starts failing.
+        let sock_client = sock.clone();
+        let client_task = tokio::spawn(async move { send_get(&sock_client, "/hold").await });
+        entered.notified().await;
+        failed_rx.await.expect("accept loop hit injected error");
+
+        // Advance paused time past the retry backoff so the fatal-accept branch
+        // drops the listener and unlinks api.sock.
+        for _ in 0..10 {
+            if !sock.exists() {
+                break;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
         assert!(
             !sock.exists(),
-            "socket must be unlinked on accept-loop exit"
+            "production accept loop must unlink api.sock on fatal accept exit"
         );
-        let _ = done_tx.send(());
+
+        // Release the in-flight handler and signal shutdown; open connection drains cleanly.
+        release.notify_one();
+        let (status, body) = client_task.await.expect("client task");
+        assert_eq!(status, 200);
+        assert_eq!(body, "done");
         let _ = shutdown_tx.send(true);
-        assert!(handle.await.expect("join"), "open conn must drain cleanly");
+        assert!(
+            loop_handle.await.expect("accept loop join"),
+            "open connection must drain cleanly after fatal accept exit"
+        );
     }
 
-    #[test]
-    fn drained_needs_both_tcp_and_local() {
-        fn combine(tcp_drained: bool, local_drained: bool) -> bool {
-            tcp_drained && local_drained
+    #[tokio::test(start_paused = true)]
+    async fn drained_needs_both_tcp_and_local() {
+        // Exercise the production `drain_tcp_and_local_http` helper across all
+        // four combinations of (tcp_drained, local_drained) using real `LocalApi`.
+        async fn make_local(stuck: bool) -> (tempfile::TempDir, watch::Sender<bool>, LocalApi) {
+            let dir = short_tempdir();
+            let (tx, rx) = watch::channel(false);
+            let api = LocalApi::bind(dir.path(), rx).expect("bind");
+            let LocalEndpoint::Unix(sock) = api.endpoint().clone() else {
+                panic!("expected unix");
+            };
+            if stuck {
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let entered_bg = Arc::clone(&entered);
+                api.publish_router(Router::new().route(
+                    "/stuck",
+                    get(move || {
+                        let n = Arc::clone(&entered_bg);
+                        async move {
+                            n.notify_one();
+                            std::future::pending::<()>().await;
+                            "never"
+                        }
+                    }),
+                ));
+                let mut s = tokio::net::UnixStream::connect(&sock)
+                    .await
+                    .expect("connect");
+                s.write_all(b"GET /stuck HTTP/1.1\r\nHost: 127.0.0.1:12700\r\n\r\n")
+                    .await
+                    .expect("write");
+                entered.notified().await;
+                std::mem::forget(s);
+            } else {
+                api.publish_router(Router::new().route("/ok", get(|| async { "ok" })));
+            }
+            (dir, tx, api)
         }
-        assert!(combine(true, true));
-        assert!(!combine(true, false));
-        assert!(!combine(false, true));
-        assert!(!combine(false, false));
+
+        // (true, true) => true
+        let (_d1, tx1, mut api1) = make_local(false).await;
+        let _ = tx1.send(true);
+        let (res, drained) =
+            crate::server::drain_tcp_and_local_http(async { (Ok(()), true) }, Some(&mut api1))
+                .await;
+        assert!(res.is_ok());
+        assert!(drained, "both clean must yield true");
+
+        // (true, false) => false
+        let (_d2, tx2, mut api2) = make_local(true).await;
+        let _ = tx2.send(true);
+        let (res, drained) =
+            crate::server::drain_tcp_and_local_http(async { (Ok(()), true) }, Some(&mut api2))
+                .await;
+        assert!(res.is_ok());
+        assert!(!drained, "local abort must yield false");
+
+        // (false, true) => false
+        let (_d3, tx3, mut api3) = make_local(false).await;
+        let _ = tx3.send(true);
+        let (res, drained) =
+            crate::server::drain_tcp_and_local_http(async { (Ok(()), false) }, Some(&mut api3))
+                .await;
+        assert!(res.is_ok());
+        assert!(!drained, "tcp abort must yield false");
+
+        // (false, false) => false
+        let (_d4, tx4, mut api4) = make_local(true).await;
+        let _ = tx4.send(true);
+        let (res, drained) =
+            crate::server::drain_tcp_and_local_http(async { (Ok(()), false) }, Some(&mut api4))
+                .await;
+        assert!(res.is_ok());
+        assert!(!drained, "both aborted must yield false");
+    }
+
+    fn hermetic_local_serve_config(data_dir: &Path, plane: &str) -> crate::server::DaemonConfig {
+        let mut config = crate::server::DaemonConfig {
+            data_dir: data_dir.to_path_buf(),
+            identity_dir: Some(data_dir.join("id")),
+            api_address: "127.0.0.1:0".parse().expect("loopback api address"),
+            bind_address: "127.0.0.1:0".parse().expect("loopback quic address"),
+            bootstrap_peers: Some(Vec::new()),
+            network_id: Some(plane.to_string()),
+            mdns_enabled: false,
+            ..crate::server::DaemonConfig::default()
+        };
+        config.history.enabled = false;
+        config
+    }
+
+    fn hermetic_local_serve_options() -> crate::server::ServeOptions {
+        crate::server::ServeOptions {
+            skip_update_check: true,
+            cli_no_port_mapping: true,
+            cli_disable_peer_cache: true,
+            ..crate::server::ServeOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn hermetic_serve_local_socket_auth_health_shutdown_and_cleanup() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let dir = short_tempdir();
+        let sock = dir.path().join(LOCAL_API_SOCKET_NAME);
+        let port_file = dir.path().join("api.port");
+
+        // Plant stale api.port and stale api.sock before starting the real daemon.
+        std::fs::write(&port_file, "127.0.0.1:9\n").expect("stale port");
+        {
+            let _stale = std::os::unix::net::UnixListener::bind(&sock).expect("stale sock");
+        }
+
+        let config = hermetic_local_serve_config(dir.path(), "local-api.hermetic-serve");
+        let handle = crate::server::serve_with_options(config, hermetic_local_serve_options())
+            .await
+            .expect("hermetic serve");
+
+        // 1. Live socket is 0600 and api.port has the live TCP address.
+        let sock_meta = std::fs::symlink_metadata(&sock).expect("api.sock exists");
+        assert!(
+            sock_meta.file_type().is_socket(),
+            "api.sock must be a socket"
+        );
+        assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+        let live_port = std::fs::read_to_string(&port_file)
+            .expect("api.port")
+            .trim()
+            .to_string();
+        assert_eq!(live_port, handle.local_addr().to_string());
+
+        // 2. Real auth middleware on api.sock: 401 without token, 200 with durable token.
+        let (status_no_tok, _) = send_get(&sock, "/status").await;
+        assert_eq!(status_no_tok, 401, "/status without token must return 401");
+
+        let client = x0x_client::DaemonClient::new_in_instance_dir(
+            None,
+            None,
+            None,
+            dir.path(),
+            x0x_client::OutputFormat::Json,
+        )
+        .expect("local DaemonClient");
+        let status_json = client.get("/status").await.expect("authenticated /status");
+        assert_eq!(status_json["ok"], true, "{status_json}");
+
+        // 3. Unauthenticated /health over api.sock receives full loopback detail
+        // (directory_card_refusals is only emitted for DetailAccess::Full).
+        let (health_status, health_body) = send_get(&sock, "/health").await;
+        assert_eq!(health_status, 200);
+        let health_json: serde_json::Value =
+            serde_json::from_str(&health_body).expect("health json");
+        assert_eq!(health_json["ok"], true);
+        assert!(
+            health_json.get("directory_card_refusals").is_some(),
+            "unauthenticated /health over api.sock must include full loopback detail: {health_json}"
+        );
+
+        // 4. POST /shutdown over api.sock returns a reply and cleanly tears down both files.
+        let shutdown_reply = client
+            .post_empty("/shutdown")
+            .await
+            .expect("POST /shutdown over api.sock");
+        assert_eq!(shutdown_reply["ok"], true, "{shutdown_reply}");
+        handle.wait().await.expect("daemon exited cleanly");
+
+        assert!(!port_file.exists(), "api.port must be removed on shutdown");
+        assert!(!sock.exists(), "api.sock must be removed on shutdown");
+        assert!(
+            !crate::server::InstanceLock::is_held(dir.path()).expect("lock check"),
+            "instance lock must be released after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn hermetic_serve_stale_files_cleared_after_lock_before_fallible_loader() {
+        let dir = short_tempdir();
+        let identity_dir = dir.path().join("id");
+        std::fs::create_dir_all(&identity_dir).expect("mkdir id");
+        // Hold the identity-dir lock so serve_with_options acquires data_dir's
+        // instance lock, clears stale api.port + api.sock, and then fails before
+        // binding listeners.
+        let _id_lock = crate::server::InstanceLock::acquire(&identity_dir).expect("id lock");
+        let port_file = dir.path().join("api.port");
+        let sock = dir.path().join(LOCAL_API_SOCKET_NAME);
+        std::fs::write(&port_file, "127.0.0.1:9\n").expect("stale port");
+        {
+            let _stale = std::os::unix::net::UnixListener::bind(&sock).expect("stale sock");
+        }
+
+        let config = hermetic_local_serve_config(dir.path(), "local-api.stale-clear");
+        let err =
+            match crate::server::serve_with_options(config, hermetic_local_serve_options()).await {
+                Err(err) => err,
+                Ok(handle) => {
+                    let _ = handle.shutdown_and_wait().await;
+                    panic!("serve_with_options must fail when identity_dir lock is held");
+                }
+            };
+        assert!(
+            err.to_string().contains("owns identity dir"),
+            "expected identity lock refusal: {err}"
+        );
+        assert!(
+            !port_file.exists(),
+            "stale api.port must be cleared immediately after taking data_dir lock"
+        );
+        assert!(
+            !sock.exists(),
+            "stale api.sock must be cleared immediately after taking data_dir lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn hermetic_serve_bind_failure_keeps_tcp_serving() {
+        let dir = short_tempdir();
+        let sock = dir.path().join(LOCAL_API_SOCKET_NAME);
+        // Plant a regular file at api.sock so LocalApi::bind fails without deleting it.
+        std::fs::write(&sock, b"keep-regular-file").expect("regular file at api.sock");
+
+        let config = hermetic_local_serve_config(dir.path(), "local-api.bind-failure-tcp");
+        let handle = crate::server::serve_with_options(config, hermetic_local_serve_options())
+            .await
+            .expect("daemon must still serve TCP when local socket bind fails");
+
+        assert_eq!(
+            std::fs::read(&sock).expect("regular file preserved"),
+            b"keep-regular-file"
+        );
+
+        // Local socket client refuses the non-socket file.
+        let local_client = x0x_client::DaemonClient::new_in_instance_dir(
+            None,
+            None,
+            None,
+            dir.path(),
+            x0x_client::OutputFormat::Json,
+        )
+        .expect("local client");
+        let err = local_client
+            .get("/status")
+            .await
+            .expect_err("non-socket must be refused");
+        assert!(
+            matches!(
+                x0x_client::local_socket_error_in(&err),
+                Some(LocalSocketError::Refused { .. })
+            ),
+            "expected Refused, got: {err:#}"
+        );
+
+        // Loopback TCP (`--api` with explicit token) still serves /health and /status.
+        let token = std::fs::read_to_string(dir.path().join("api-token"))
+            .expect("api-token")
+            .trim()
+            .to_string();
+        let tcp_url = format!("http://{}", handle.local_addr());
+        let tcp_client = x0x_client::DaemonClient::new_in_instance_dir(
+            None,
+            Some(&tcp_url),
+            Some(&token),
+            dir.path(),
+            x0x_client::OutputFormat::Json,
+        )
+        .expect("tcp client");
+        assert_eq!(
+            tcp_client.get("/health").await.expect("tcp health")["ok"],
+            true
+        );
+        assert_eq!(
+            tcp_client.get("/status").await.expect("tcp status")["ok"],
+            true
+        );
+
+        handle.shutdown_and_wait().await.expect("clean shutdown");
+        assert!(!dir.path().join("api.port").exists());
+        assert_eq!(
+            std::fs::read(&sock).expect("regular file still preserved after shutdown"),
+            b"keep-regular-file"
+        );
     }
 
     #[tokio::test]

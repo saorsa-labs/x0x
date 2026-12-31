@@ -242,9 +242,13 @@ enabled = false
     $facts.pipe_hash_input = $canonical
     $facts.pipe_expected = $expectedPipe
     $facts.api_pipe_expected = $expectedApiPipe
-    # The owner starts before api.port is written, so the pipe should already
-    # exist. Retry for 30 s anyway, so a slow start reads as slow, not absent.
-    [void](Wait-Until { @(Get-PipeNames | Where-Object { $_.StartsWith($PipePrefix) }).Count -gt 0 } 30)
+    # The flush owner and local API pipe both bind before api.port is written.
+    # Wait for both pipes so a slow runner never races the second bind.
+    [void](Wait-Until {
+        $pipes = @(Get-PipeNames)
+        (@($pipes | Where-Object { $_.StartsWith($PipePrefix) }).Count -gt 0) -and
+        (@($pipes | Where-Object { $_.StartsWith($ApiPipePrefix) }).Count -gt 0)
+    } 30)
     $flushPipes = @(Get-PipeNames | Where-Object { $_.StartsWith($PipePrefix) })
     $apiPipes = @(Get-PipeNames | Where-Object { $_.StartsWith($ApiPipePrefix) })
     $facts.flush_pipes = $flushPipes

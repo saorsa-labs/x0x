@@ -307,10 +307,14 @@ pub async fn stop_instance_dir(instance_dir: &Path) -> Result<()> {
         super::user_id::registered_daemon_probes(),
         "stop x0xd",
     )?;
+    #[cfg(target_os = "linux")]
+    let wait_timeout = LINUX_STOP_WAIT_TIMEOUT;
+    #[cfg(not(target_os = "linux"))]
+    let wait_timeout = Duration::from_secs(15);
     match (probes.request_stop)(instance_dir).await? {
         super::user_id::StopOutcome::NotRunning => Ok(()),
         super::user_id::StopOutcome::Asked(asked) => {
-            (probes.wait_stopped)(instance_dir, &asked, Duration::from_secs(15)).await
+            (probes.wait_stopped)(instance_dir, &asked, wait_timeout).await
         }
     }
 }
@@ -361,12 +365,15 @@ pub async fn stop_local(
     format: OutputFormat,
     for_good: bool,
 ) -> Result<()> {
-    if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(dir) = data_dir_override {
         if for_good {
             anyhow::bail!(
                 "x0x stop --for-good does not manage a daemon specified with --data-dir; it unloads a \
                  supervisor on this machine. Drop --data-dir, or drop --for-good"
             );
+        }
+        if dir.as_os_str().is_empty() {
+            anyhow::bail!("--data-dir cannot be empty");
         }
         return stop_local_dir_strict(dir, name, format).await;
     }
@@ -714,6 +721,7 @@ fn older_x0xd_warning(x0xd: &Path, x0xd_version: &str) -> Option<String> {
 /// If an installed sibling `x0xd` binary is older than this CLI, return its
 /// version string so socket-absent messages can advise installing a matching
 /// `x0xd` instead of suggesting `x0x restart`.
+#[doc(hidden)]
 pub async fn older_installed_x0xd_version() -> Option<String> {
     let x0xd = find_x0xd().ok()?;
     let x0xd_version = probe_x0xd(&x0xd).await.ok()?;

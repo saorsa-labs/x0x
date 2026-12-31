@@ -56,7 +56,7 @@ API=$(cat "$DATA_DIR/api.port")
 TOKEN=$(cat "$DATA_DIR/api-token")
 
 # Preferred on Unix: talk over the 0600 Unix socket (token still required)
-curl --unix-socket "$DATA_DIR/api.sock" -H "Authorization: Bearer $TOKEN" http://localhost/agent
+curl --unix-socket "$DATA_DIR/api.sock" -H "Authorization: Bearer $TOKEN" http://127.0.0.1/agent
 
 # Loopback TCP remains supported for browsers and scripts
 curl http://$API/health

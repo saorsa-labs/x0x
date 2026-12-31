@@ -59,15 +59,6 @@ impl Error {
         matches!(self, Self::NotRunning { .. })
     }
 
-    /// Returns the underlying [`LocalSocketError`] if this failure came from the
-    /// local Unix-socket / Windows-named-pipe transport.
-    pub fn local_socket_error(&self) -> Option<&LocalSocketError> {
-        match self {
-            Self::LocalSocket(err) => Some(err),
-            _ => None,
-        }
-    }
-
     /// Returns `true` if the daemon returned HTTP 401 Unauthorized.
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Unauthorized { .. })

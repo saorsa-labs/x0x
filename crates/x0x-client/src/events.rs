@@ -519,10 +519,16 @@ impl DaemonSource {
                 return Err(Refused(anyhow::Error::new(lse)).into());
             }
             Err(TransportError::LocalSocket(lse)) => return Err(anyhow::Error::new(lse)),
+            Err(TransportError::InvalidRequest(msg)) => {
+                return Err(Refused(anyhow::anyhow!("{msg}")).into());
+            }
             Err(TransportError::Timeout) => {
                 return Err(anyhow::anyhow!(
                     "the daemon did not answer the stream request"
                 ));
+            }
+            Err(TransportError::Reqwest(re)) => {
+                return Err(anyhow::Error::new(re).context("request failed"));
             }
             Err(err) => return Err(anyhow::Error::new(err).context("request failed")),
         };

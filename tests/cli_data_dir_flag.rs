@@ -48,6 +48,9 @@ impl Mock {
         tag: &'static str,
         lock_holder: Option<Arc<Mutex<Option<std::fs::File>>>>,
     ) {
+        std::fs::create_dir_all(instance_dir).expect("mkdir instance");
+        std::fs::set_permissions(instance_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 instance");
         let sock = instance_dir.join("api.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).expect("bind mock api.sock");
@@ -167,6 +170,8 @@ impl Scratch {
         };
         let default_instance = data_base.join("x0x");
         std::fs::create_dir_all(&default_instance).expect("mkdir default");
+        std::fs::set_permissions(&default_instance, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 default");
         std::fs::write(
             default_instance.join("api.port"),
             format!("{default_addr}\n"),
@@ -180,9 +185,13 @@ impl Scratch {
 
         let x0x_home = dir.path().join("x0x-home-env");
         std::fs::create_dir_all(&x0x_home).expect("mkdir x0x_home");
+        std::fs::set_permissions(&x0x_home, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 x0x_home");
 
         let custom_data_dir = dir.path().join("node-custom-data");
         std::fs::create_dir_all(&custom_data_dir).expect("mkdir custom");
+        std::fs::set_permissions(&custom_data_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 custom");
         std::fs::write(custom_data_dir.join("api.port"), format!("{custom_addr}\n"))
             .expect("write custom port");
         std::fs::write(
@@ -643,6 +652,8 @@ fn data_dir_refused_by_service_subcommands_without_mutating_instances() {
         .expect("x0x_home parent")
         .join(".x0x-alice");
     std::fs::create_dir_all(&named_dir).expect("mkdir named instance dir");
+    std::fs::set_permissions(&named_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 named instance dir");
     let named_reg = named_dir.join("mcp-services.json");
     let named_body = serde_json::json!({
         "services": [{

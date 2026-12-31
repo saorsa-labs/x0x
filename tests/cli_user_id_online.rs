@@ -3,27 +3,35 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 fn short_home() -> tempfile::TempDir {
-    #[cfg(unix)]
-    {
-        tempfile::Builder::new()
-            .prefix("x0x")
-            .tempdir_in("/tmp")
-            .unwrap_or_else(|_| tempfile::tempdir().expect("home"))
-    }
-    #[cfg(not(unix))]
-    {
-        tempfile::tempdir().expect("home")
-    }
+    let dir = tempfile::Builder::new()
+        .prefix("x0x")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|_| tempfile::tempdir().expect("home"));
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 home");
+    dir
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(path: &Path) {
+    std::fs::create_dir_all(path).expect("data dir");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 data dir");
 }
 
 fn run_x0x(home: &Path, args: &[&str]) -> std::process::Output {
@@ -41,6 +49,7 @@ fn run_x0x(home: &Path, args: &[&str]) -> std::process::Output {
 }
 
 /// Data dirs the CLI may use for the default instance on this platform.
+#[cfg(unix)]
 fn candidate_data_dirs(home: &Path) -> Vec<PathBuf> {
     let mut v = vec![
         home.join("Library/Application Support/x0x"),
@@ -76,7 +85,7 @@ fn serve_unix_mock(
     hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
     for d in candidate_data_dirs(home) {
-        std::fs::create_dir_all(&d).expect("data dir");
+        ensure_private_dir(&d);
         let sock = d.join("api.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).expect("bind unix mock");
@@ -101,37 +110,12 @@ fn serve_unix_mock(
     }
 }
 
-/// Serve one canned response per connection and record request lines.
-#[cfg(not(unix))]
-fn serve_mock(
-    listener: TcpListener,
-    status_line: &'static str,
-    body: &'static str,
-    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            if req.starts_with("POST /agent/user-id") {
-                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            let resp = format!(
-                "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    })
-}
-
+#[cfg(unix)]
 fn install_port_file(home: &Path, addr: std::net::SocketAddr) -> bool {
     // Find where the CLI looks by checking candidates; write to all so the
     // platform-specific one is covered.
     for d in candidate_data_dirs(home) {
-        std::fs::create_dir_all(&d).expect("data dir");
+        ensure_private_dir(&d);
         std::fs::write(d.join("api.port"), format!("{addr}\n")).expect("port file");
         std::fs::write(d.join("api-token"), "test-token\n").expect("token");
     }
@@ -225,7 +209,7 @@ fn issue2416_cli_online_daemon_refusal_is_reported_not_written_locally() {
 #[cfg(unix)]
 fn serve_unix_closing(home: &Path) {
     for d in candidate_data_dirs(home) {
-        std::fs::create_dir_all(&d).expect("data dir");
+        ensure_private_dir(&d);
         let sock = d.join("api.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).expect("bind unix closing");
@@ -329,7 +313,7 @@ fn serve_unix_mock_recording(
     bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     for d in candidate_data_dirs(home) {
-        std::fs::create_dir_all(&d).expect("data dir");
+        ensure_private_dir(&d);
         let sock = d.join("api.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).expect("bind unix recording");
@@ -377,6 +361,7 @@ fn serve_unix_mock_recording(
     }
 }
 
+#[cfg(unix)]
 fn run_x0x_with_stdin(home: &Path, args: &[&str], stdin_text: &str) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_x0x"))
         .args(args)

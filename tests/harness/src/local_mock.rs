@@ -1,4 +1,4 @@
-//! Shared local Unix-socket HTTP mock daemon for integration tests (#2437 X9b).
+//! Shared local Unix-socket HTTP mock daemon for integration tests.
 //!
 //! Uses short `/tmp` tempdirs on Unix so macOS `sun_path` (103-byte limit) is
 //! never exceeded even when tests create `Library/Application Support/x0x-*`.
@@ -10,17 +10,29 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// Create a short temporary directory under `/tmp` so `<dir>/.../api.sock`
+/// Ensure `path` exists with mode `0o700` so local-socket directory checks
+/// succeed regardless of the ambient process `umask` (for example `0002`).
+pub fn ensure_private_test_dir(path: &Path) {
+    std::fs::create_dir_all(path).expect("mkdir private test dir");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 private test dir");
+}
+
+/// Create a short `0700` temporary directory under `/tmp` so `<dir>/.../api.sock`
 /// stays well below macOS's 103-byte `sun_path` limit.
 pub fn short_tempdir(prefix: &str) -> tempfile::TempDir {
-    tempfile::Builder::new()
+    let dir = tempfile::Builder::new()
         .prefix(prefix)
         .tempdir_in("/tmp")
-        .unwrap_or_else(|_| tempfile::tempdir().expect("tempdir"))
+        .unwrap_or_else(|_| tempfile::tempdir().expect("tempdir"));
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 tempdir");
+    dir
 }
 
 /// Recorded HTTP request received on a [`LocalSocketMock`].
@@ -37,15 +49,18 @@ pub struct RecordedRequest {
 pub struct LocalSocketMock {
     socket_path: PathBuf,
     seen: Arc<Mutex<Vec<RecordedRequest>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl LocalSocketMock {
-    /// Bind `<instance_dir>/api.sock` (mode `0600`) and respond to every
-    /// HTTP/1.1 request using `handler(req) -> (status_line, json_body)`.
+    /// Tighten `instance_dir` to `0700`, bind `<instance_dir>/api.sock` (`0600`),
+    /// and respond to every HTTP/1.1 request using `handler(req) -> (status_line, json_body)`.
     pub fn start<F>(instance_dir: &Path, handler: F) -> Self
     where
         F: Fn(&RecordedRequest) -> (&'static str, String) + Send + Sync + 'static,
     {
+        ensure_private_test_dir(instance_dir);
         let socket_path = instance_dir.join("api.sock");
         let _ = std::fs::remove_file(&socket_path);
         let listener = UnixListener::bind(&socket_path).expect("bind mock api.sock");
@@ -53,14 +68,24 @@ impl LocalSocketMock {
             .expect("chmod 0600 api.sock");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
         let handler = Arc::new(handler);
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
                 let Ok(stream) = stream else { break };
                 serve_one(stream, &sink, &*handler);
             }
         });
-        Self { socket_path, seen }
+        Self {
+            socket_path,
+            seen,
+            stop,
+            handle: Some(handle),
+        }
     }
 
     /// Return all recorded requests received so far.
@@ -76,7 +101,12 @@ impl LocalSocketMock {
 
 impl Drop for LocalSocketMock {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.socket_path);
         let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 

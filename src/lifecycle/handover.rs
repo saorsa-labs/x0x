@@ -1,27 +1,19 @@
-//! Local daemon handover (`request_stop` + `wait_stopped`) for #2437 X9b (D5a).
+//! Local daemon handover (`request_stop` and `wait_stopped`).
 //!
-//! Replaces every local "ask x0xd to stop" path with one directory-based entry
-//! point (honouring configured `data_dir`):
-//!
-//! 1. Check `InstanceLock::is_held(instance_dir)`. Lock free => `StopOutcome::NotRunning`.
-//! 2. Try `POST /shutdown` over the per-instance Unix socket or Windows named pipe.
-//! 3. If that fails:
-//!    - **Unix:** send `SIGTERM` only when `InstanceLock::is_held` is `Ok(true)` AND
-//!      `live_instance_x0xd_pid` is `Some`. Never sends a token over TCP.
-//!    - **Windows:** six-gated TCP `POST /shutdown` for stopping a pre-socket daemon
-//!      (pipe missing with `ERROR_FILE_NOT_FOUND`, lock held, loopback non-symlink
-//!      `api.port`, `api.port` mtime >= `instance.lock` mtime, tokenless `GET /health`
-//!      200 with no proxy/redirects, lock still held and `api.port` unchanged).
-//! 4. `wait_stopped` waits on the recorded pid exiting first (so lock probes never
-//!    collide with a respawn), then confirms the lock is free or held by a new pid.
+//! Stops a local `x0xd` by its instance directory (honouring configured `data_dir`):
+//! tries `POST /shutdown` over the per-instance Unix socket or Windows named pipe
+//! first, then falls back to verified-lock `SIGTERM` on Unix (never sending a token
+//! over TCP) or a six-gated loopback TCP `POST /shutdown` handover on Windows for
+//! pre-socket daemons.
 
 use std::future::Future;
+use std::io::Read;
 use std::path::Path;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use x0x_client::LocalSocketError;
 use x0x_client::{DaemonClient, OutputFormat};
 
@@ -32,6 +24,9 @@ use crate::lifecycle::service::pid_is_live_x0xd;
 use crate::server::InstanceLock;
 
 const WAIT_STOPPED_POLL: Duration = Duration::from_millis(100);
+const MAX_LOCK_FILE_BYTES: u64 = 64;
+#[cfg(any(windows, test))]
+const MAX_PORT_FILE_BYTES: u64 = 256;
 
 /// Boxed-future adapter for [`crate::cli::commands::user_id::DaemonProbes`].
 pub(crate) fn request_stop_boxed<'a>(
@@ -49,10 +44,31 @@ pub(crate) fn wait_stopped_boxed<'a>(
     Box::pin(wait_stopped(instance_dir, asked, timeout))
 }
 
+/// Read a small regular (non-symlink) file up to `max_bytes`.
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
 /// Read the best-effort holder pid stored in `<instance_dir>/instance.lock`.
 /// Works on both Unix and Windows (Windows lock opens with `FILE_SHARE_READ`).
 pub(crate) fn read_lock_holder_pid(instance_dir: &Path) -> Option<u32> {
-    std::fs::read_to_string(instance_dir.join("instance.lock"))
+    read_bounded_regular_file(&instance_dir.join("instance.lock"), MAX_LOCK_FILE_BYTES)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&pid| pid > 0)
@@ -60,60 +76,203 @@ pub(crate) fn read_lock_holder_pid(instance_dir: &Path) -> Option<u32> {
 
 /// Ask a local `x0xd` owning `instance_dir` to stop.
 pub(crate) async fn request_stop(instance_dir: &Path) -> Result<StopOutcome> {
-    let lock_held = InstanceLock::is_held(instance_dir)
-        .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
-    if !lock_held {
-        return Ok(StopOutcome::NotRunning);
-    }
-    let initial_pid = read_lock_holder_pid(instance_dir);
-
-    // Step 2: try POST /shutdown over the local socket / named pipe.
-    let env_token = std::env::var("X0X_API_TOKEN").ok();
-    let local_err = match DaemonClient::new_in_instance_dir(
-        None,
-        None,
-        env_token.as_deref(),
-        instance_dir,
-        OutputFormat::Text,
-    ) {
-        Ok(client) => match client.post_empty("/shutdown").await {
-            Ok(_) => {
-                return Ok(StopOutcome::Asked(StopAsked {
-                    initial_pid,
-                    method: StopMethod::LocalApi,
-                }));
-            }
-            Err(err) => Some(err),
-        },
-        Err(err) => Some(err),
-    };
-
-    // Step 3: platform fallback when the local socket/pipe shutdown failed.
     #[cfg(unix)]
     {
-        let _ = local_err;
-        unix_handover(
+        request_stop_unix_with(
             instance_dir,
-            initial_pid,
             InstanceLock::is_held,
             live_instance_x0xd_pid,
+            read_lock_holder_pid,
             send_sigterm,
         )
+        .await
     }
 
     #[cfg(windows)]
     {
-        windows_handover(instance_dir, initial_pid, local_err.as_ref()).await
+        let lock_held = InstanceLock::is_held(instance_dir).with_context(|| {
+            format!("cannot inspect instance lock in {}", instance_dir.display())
+        })?;
+        if !lock_held {
+            return Ok(StopOutcome::NotRunning);
+        }
+        let initial_pid = read_lock_holder_pid(instance_dir);
+        let env_token = std::env::var("X0X_API_TOKEN").ok();
+        let local_err = try_local_api_shutdown(instance_dir, env_token.as_deref()).await;
+        match local_err {
+            Ok(()) => Ok(StopOutcome::Asked(StopAsked {
+                initial_pid,
+                method: StopMethod::LocalApi,
+            })),
+            Err(err) => {
+                windows_handover_with(
+                    instance_dir,
+                    initial_pid,
+                    Some(&err),
+                    env_token.as_deref(),
+                    InstanceLock::is_held,
+                    read_lock_holder_pid,
+                )
+                .await
+            }
+        }
     }
 
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = local_err;
+        let lock_held = InstanceLock::is_held(instance_dir).with_context(|| {
+            format!("cannot inspect instance lock in {}", instance_dir.display())
+        })?;
+        if !lock_held {
+            return Ok(StopOutcome::NotRunning);
+        }
+        let initial_pid = read_lock_holder_pid(instance_dir);
+        let env_token = std::env::var("X0X_API_TOKEN").ok();
+        if try_local_api_shutdown(instance_dir, env_token.as_deref())
+            .await
+            .is_ok()
+        {
+            return Ok(StopOutcome::Asked(StopAsked {
+                initial_pid,
+                method: StopMethod::LocalApi,
+            }));
+        }
         bail!(
             "x0xd holds {} but local shutdown failed and handover is unsupported on this platform; stop the process manually",
             instance_dir.join("instance.lock").display()
         )
     }
+}
+
+async fn try_local_api_shutdown(instance_dir: &Path, env_token: Option<&str>) -> Result<()> {
+    let client =
+        DaemonClient::new_in_instance_dir(None, None, env_token, instance_dir, OutputFormat::Text)?;
+    client.post_empty("/shutdown").await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn local_err_allows_unix_handover(err: &anyhow::Error) -> bool {
+    if let Some(lse) = x0x_client::local_socket_error_in(err) {
+        return match lse {
+            x0x_client::LocalSocketError::Missing { .. }
+            | x0x_client::LocalSocketError::PathTooLong { .. } => true,
+            // A non-socket file at `api.sock` causes `x0xd` to serve TCP-only,
+            // so allow verified-lock SIGTERM when the directory itself is safe.
+            x0x_client::LocalSocketError::Refused { reason, .. } => reason == "not a socket",
+            x0x_client::LocalSocketError::PermissionDenied { .. } => false,
+            _ => false,
+        };
+    }
+    // Reject explicit HTTP 401/403 refusals from a live socket-speaking daemon so
+    // handover does not bypass auth checks.
+    if !x0x_client::is_transport_unreachable(err) {
+        let msg = format!("{err:#}");
+        if msg.contains("401")
+            || msg.contains("403")
+            || msg.contains("Unauthorized")
+            || msg.contains("Forbidden")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+async fn request_stop_unix_with<L, P, R, K>(
+    instance_dir: &Path,
+    is_lock_held: L,
+    find_live_x0xd_pid: P,
+    read_holder_pid: R,
+    kill_pid: K,
+) -> Result<StopOutcome>
+where
+    L: Fn(&Path) -> std::io::Result<bool>,
+    P: Fn(&Path) -> Option<u32>,
+    R: Fn(&Path) -> Option<u32>,
+    K: Fn(u32) -> std::io::Result<()>,
+{
+    let lock_held = is_lock_held(instance_dir)
+        .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
+    if !lock_held {
+        return Ok(StopOutcome::NotRunning);
+    }
+    let initial_pid = read_holder_pid(instance_dir);
+
+    let env_token = std::env::var("X0X_API_TOKEN").ok();
+    let local_err = match try_local_api_shutdown(instance_dir, env_token.as_deref()).await {
+        Ok(()) => {
+            return Ok(StopOutcome::Asked(StopAsked {
+                initial_pid,
+                method: StopMethod::LocalApi,
+            }));
+        }
+        Err(err) => err,
+    };
+
+    // If the daemon already released the lock after receiving `/shutdown`,
+    // treat the stop as done without falling through to SIGTERM.
+    let still_held = is_lock_held(instance_dir)
+        .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
+    if !still_held {
+        return Ok(StopOutcome::Asked(StopAsked {
+            initial_pid,
+            method: StopMethod::LocalApi,
+        }));
+    }
+
+    if !local_err_allows_unix_handover(&local_err) {
+        return Err(local_err);
+    }
+
+    unix_handover(
+        instance_dir,
+        initial_pid,
+        is_lock_held,
+        find_live_x0xd_pid,
+        read_holder_pid,
+        kill_pid,
+    )
+}
+
+#[cfg(unix)]
+fn verify_unix_handover_dir_and_lock(instance_dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use x0x_api::local_endpoint::{current_euid, verify_client_socket_dir};
+
+    let canonical_dir = std::fs::canonicalize(instance_dir).with_context(|| {
+        format!(
+            "cannot resolve instance directory {}",
+            instance_dir.display()
+        )
+    })?;
+    let dir_uid = verify_client_socket_dir(&canonical_dir).map_err(anyhow::Error::new)?;
+
+    let lock_path = canonical_dir.join("instance.lock");
+    let lock_meta = std::fs::symlink_metadata(&lock_path)
+        .with_context(|| format!("cannot inspect {}", lock_path.display()))?;
+    if lock_meta.file_type().is_symlink() || !lock_meta.file_type().is_file() {
+        bail!(
+            "refusing {}: instance lock is not a regular file",
+            lock_path.display()
+        );
+    }
+    let euid = current_euid();
+    let lock_uid = lock_meta.uid();
+    if euid != 0 && lock_uid != euid {
+        bail!(
+            "refusing {}: instance lock is owned by uid {lock_uid}",
+            lock_path.display()
+        );
+    }
+    if euid == 0 && lock_uid != 0 && lock_uid != dir_uid {
+        bail!(
+            "refusing {}: instance lock owner uid {lock_uid} does not match directory owner uid {dir_uid}",
+            lock_path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -129,29 +288,31 @@ fn send_sigterm(pid: u32) -> std::io::Result<()> {
     }
     let err = std::io::Error::last_os_error();
     if err.raw_os_error() == Some(libc::ESRCH) {
-        // Process exited right before kill(2).
         return Ok(());
     }
     Err(err)
 }
 
 #[cfg(unix)]
-fn unix_handover<L, P, K>(
+fn unix_handover<L, P, R, K>(
     instance_dir: &Path,
     initial_pid: Option<u32>,
     is_lock_held: L,
     find_live_x0xd_pid: P,
+    read_holder_pid: R,
     kill_pid: K,
 ) -> Result<StopOutcome>
 where
     L: Fn(&Path) -> std::io::Result<bool>,
     P: Fn(&Path) -> Option<u32>,
+    R: Fn(&Path) -> Option<u32>,
     K: Fn(u32) -> std::io::Result<()>,
 {
+    verify_unix_handover_dir_and_lock(instance_dir)?;
+
     let still_held = is_lock_held(instance_dir)
         .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
     if !still_held {
-        // Daemon already exited after the socket attempt.
         return Ok(StopOutcome::Asked(StopAsked {
             initial_pid,
             method: StopMethod::LocalApi,
@@ -159,6 +320,35 @@ where
     }
 
     if let Some(pid) = find_live_x0xd_pid(instance_dir) {
+        // If a different pid now holds the lock than when we started, the
+        // original daemon already exited (for example a supervisor respawned it);
+        // never signal the replacement process.
+        if let Some(orig) = initial_pid {
+            if pid != orig {
+                return Ok(StopOutcome::Asked(StopAsked {
+                    initial_pid: Some(orig),
+                    method: StopMethod::LocalApi,
+                }));
+            }
+        }
+        // Re-check lock and recorded pid immediately before signalling.
+        let held_now = is_lock_held(instance_dir).with_context(|| {
+            format!("cannot inspect instance lock in {}", instance_dir.display())
+        })?;
+        if !held_now {
+            return Ok(StopOutcome::Asked(StopAsked {
+                initial_pid: initial_pid.or(Some(pid)),
+                method: StopMethod::LocalApi,
+            }));
+        }
+        if let Some(current_pid) = read_holder_pid(instance_dir) {
+            if current_pid != pid {
+                return Ok(StopOutcome::Asked(StopAsked {
+                    initial_pid: initial_pid.or(Some(pid)),
+                    method: StopMethod::LocalApi,
+                }));
+            }
+        }
         kill_pid(pid).with_context(|| format!("failed to send SIGTERM to x0xd (pid {pid})"))?;
         return Ok(StopOutcome::Asked(StopAsked {
             initial_pid: Some(pid),
@@ -167,7 +357,7 @@ where
     }
 
     let lock_path = instance_dir.join("instance.lock");
-    match initial_pid.or_else(|| read_lock_holder_pid(instance_dir)) {
+    match initial_pid.or_else(|| read_holder_pid(instance_dir)) {
         Some(pid) => bail!(
             "cannot stop daemon holding {} (recorded pid {pid} is not a live x0xd process on this host, or is an embedded daemon); stop that process manually",
             lock_path.display()
@@ -192,6 +382,9 @@ pub(crate) struct WindowsHandoverGateInput {
     pub(crate) lock_mtime: Option<SystemTime>,
     pub(crate) health_status: Option<u16>,
     pub(crate) lock_held_after: bool,
+    pub(crate) port_is_symlink_after: bool,
+    pub(crate) port_mtime_after: Option<SystemTime>,
+    pub(crate) lock_mtime_after: Option<SystemTime>,
     pub(crate) port_raw_after: Option<String>,
 }
 
@@ -203,15 +396,12 @@ pub(crate) struct WindowsHandoverGateInput {
 pub(crate) fn evaluate_windows_handover_gates(
     input: &WindowsHandoverGateInput,
 ) -> std::result::Result<std::net::SocketAddr, &'static str> {
-    // Gate 1: pipe must be absent (ERROR_FILE_NOT_FOUND); busy/denied/refused stops here.
     if !input.pipe_missing_only {
         return Err("local API pipe check did not fail with missing pipe");
     }
-    // Gate 2: instance lock must be held by a live process.
     if !input.lock_held_before {
         return Err("instance lock is not held");
     }
-    // Gate 3: api.port must not be a symlink and must parse as a loopback address.
     if input.port_is_symlink {
         return Err("api.port is a symlink");
     }
@@ -224,18 +414,22 @@ pub(crate) fn evaluate_windows_handover_gates(
         return Err("api.port is missing or empty");
     };
     let addr = parse_loopback_socket_addr(raw).ok_or("api.port is not a loopback address")?;
-    // Gate 4: api.port must not be older than instance.lock.
     match (input.port_mtime, input.lock_mtime) {
         (Some(port_t), Some(lock_t)) if port_t >= lock_t => {}
         _ => return Err("api.port is older than instance.lock"),
     }
-    // Gate 5: tokenless GET /health must return 200 OK.
     if input.health_status != Some(200) {
         return Err("tokenless GET /health did not return 200");
     }
-    // Gate 6: re-verify lock still held and api.port unchanged right before sending token.
     if !input.lock_held_after {
         return Err("instance lock was released before shutdown");
+    }
+    if input.port_is_symlink_after {
+        return Err("api.port became a symlink before shutdown");
+    }
+    match (input.port_mtime_after, input.lock_mtime_after) {
+        (Some(port_t), Some(lock_t)) if port_t >= lock_t => {}
+        _ => return Err("api.port became older than instance.lock before shutdown"),
     }
     if input.port_raw_after.as_deref().map(str::trim) != Some(raw) {
         return Err("api.port changed before shutdown");
@@ -253,16 +447,23 @@ fn parse_loopback_socket_addr(raw: &str) -> Option<std::net::SocketAddr> {
     addr.ip().is_loopback().then_some(addr)
 }
 
-#[cfg(windows)]
-async fn windows_handover(
+#[cfg(any(windows, test))]
+async fn windows_handover_with<L, R>(
     instance_dir: &Path,
     initial_pid: Option<u32>,
     local_err: Option<&anyhow::Error>,
-) -> Result<StopOutcome> {
+    env_token: Option<&str>,
+    is_lock_held: L,
+    read_holder_pid: R,
+) -> Result<StopOutcome>
+where
+    L: Fn(&Path) -> std::io::Result<bool>,
+    R: Fn(&Path) -> Option<u32>,
+{
     let lock_path = instance_dir.join("instance.lock");
     let port_path = instance_dir.join("api.port");
     let fail_with_pid = |why: &str| -> anyhow::Error {
-        match initial_pid.or_else(|| read_lock_holder_pid(instance_dir)) {
+        match initial_pid.or_else(|| read_holder_pid(instance_dir)) {
             Some(pid) => anyhow::anyhow!(
                 "cannot stop daemon holding {} (pid {pid}): {why}. End process {pid} manually",
                 lock_path.display()
@@ -274,7 +475,27 @@ async fn windows_handover(
         }
     };
 
-    // Gate 1: step 2 must have failed specifically because the pipe does not exist.
+    // Check lock state first so an unknown lock error fails closed and a daemon
+    // that already exited mid-reply over a live pipe reports Asked instead of
+    // tripping the non-missing pipe gate.
+    let lock_held_before = is_lock_held(instance_dir)
+        .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
+    if !lock_held_before {
+        return Ok(StopOutcome::Asked(StopAsked {
+            initial_pid,
+            method: StopMethod::LocalApi,
+        }));
+    }
+
+    if let (Some(orig), Some(cur)) = (initial_pid, read_holder_pid(instance_dir)) {
+        if cur != orig {
+            return Ok(StopOutcome::Asked(StopAsked {
+                initial_pid: Some(orig),
+                method: StopMethod::LocalApi,
+            }));
+        }
+    }
+
     let pipe_missing_only = local_err.is_some_and(|err| {
         matches!(
             x0x_client::local_socket_error_in(err),
@@ -287,25 +508,20 @@ async fn windows_handover(
         ));
     }
 
-    // Gate 2: instance lock held.
-    let lock_held_before = matches!(InstanceLock::is_held(instance_dir), Ok(true));
-    if !lock_held_before {
-        return Ok(StopOutcome::Asked(StopAsked {
-            initial_pid,
-            method: StopMethod::LocalApi,
-        }));
-    }
-
-    // Gate 3 & 4: inspect api.port (must not be a symlink) and compare mtimes.
     let port_meta = std::fs::symlink_metadata(&port_path).ok();
     let port_is_symlink = port_meta
         .as_ref()
-        .is_some_and(|m| m.file_type().is_symlink());
+        .is_some_and(|m| m.file_type().is_symlink() || !m.file_type().is_file());
     let port_mtime = port_meta.as_ref().and_then(|m| m.modified().ok());
-    let lock_mtime = std::fs::metadata(&lock_path)
+    let lock_mtime = std::fs::symlink_metadata(&lock_path)
         .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
         .and_then(|m| m.modified().ok());
-    let port_raw = std::fs::read_to_string(&port_path).ok();
+    let port_raw = if port_is_symlink {
+        None
+    } else {
+        read_bounded_regular_file(&port_path, MAX_PORT_FILE_BYTES).ok()
+    };
 
     let pre_addr = match port_raw
         .as_deref()
@@ -320,8 +536,12 @@ async fn windows_handover(
         }
     };
 
-    // No-proxy, no-redirect client used ONLY for Gate 5 tokenless /health and
-    // the single gated POST /shutdown.
+    // Short-circuit stale api.port before even probing /health.
+    match (port_mtime, lock_mtime) {
+        (Some(port_t), Some(lock_t)) if port_t >= lock_t => {}
+        _ => return Err(fail_with_pid("api.port is older than instance.lock")),
+    }
+
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -330,7 +550,6 @@ async fn windows_handover(
         .build()
         .context("failed to build Windows handover HTTP client")?;
 
-    // Gate 5: tokenless GET /health returns 200.
     let health_status = http
         .get(format!("http://{pre_addr}/health"))
         .send()
@@ -338,9 +557,37 @@ async fn windows_handover(
         .ok()
         .map(|r| r.status().as_u16());
 
-    // Gate 6: re-verify lock still held and api.port unchanged immediately before sending token.
-    let lock_held_after = matches!(InstanceLock::is_held(instance_dir), Ok(true));
-    let port_raw_after = std::fs::read_to_string(&port_path).ok();
+    let lock_held_after = is_lock_held(instance_dir)
+        .with_context(|| format!("cannot inspect instance lock in {}", instance_dir.display()))?;
+    if !lock_held_after {
+        return Ok(StopOutcome::Asked(StopAsked {
+            initial_pid,
+            method: StopMethod::LocalApi,
+        }));
+    }
+    if let (Some(orig), Some(cur)) = (initial_pid, read_holder_pid(instance_dir)) {
+        if cur != orig {
+            return Ok(StopOutcome::Asked(StopAsked {
+                initial_pid: Some(orig),
+                method: StopMethod::LocalApi,
+            }));
+        }
+    }
+
+    let port_meta_after = std::fs::symlink_metadata(&port_path).ok();
+    let port_is_symlink_after = port_meta_after
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink() || !m.file_type().is_file());
+    let port_mtime_after = port_meta_after.as_ref().and_then(|m| m.modified().ok());
+    let lock_mtime_after = std::fs::symlink_metadata(&lock_path)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .and_then(|m| m.modified().ok());
+    let port_raw_after = if port_is_symlink_after {
+        None
+    } else {
+        read_bounded_regular_file(&port_path, MAX_PORT_FILE_BYTES).ok()
+    };
 
     let input = WindowsHandoverGateInput {
         pipe_missing_only,
@@ -351,6 +598,9 @@ async fn windows_handover(
         lock_mtime,
         health_status,
         lock_held_after,
+        port_is_symlink_after,
+        port_mtime_after,
+        lock_mtime_after,
         port_raw_after,
     };
     let addr = match evaluate_windows_handover_gates(&input) {
@@ -358,8 +608,19 @@ async fn windows_handover(
         Err(why) => return Err(fail_with_pid(why)),
     };
 
-    let env_token = std::env::var("X0X_API_TOKEN").ok();
-    let token = DaemonClient::resolve_api_token_in(None, env_token.as_deref(), instance_dir);
+    let token = match env_token.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tok) => Some(tok.to_string()),
+        None => {
+            let token_path = instance_dir.join("api-token");
+            match std::fs::symlink_metadata(&token_path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    return Err(fail_with_pid("api-token is not a regular file"));
+                }
+                _ => DaemonClient::resolve_api_token_in(None, None, instance_dir),
+            }
+        }
+    };
+
     let mut req = http.post(format!("http://{addr}/shutdown"));
     if let Some(tok) = token {
         req = req.bearer_auth(tok);
@@ -373,25 +634,28 @@ async fn windows_handover(
             "TCP /shutdown handover returned HTTP {}",
             resp.status()
         ))),
-        Err(err) if !err.is_connect() => {
-            // Connection closed after request was sent (daemon exited while replying).
-            Ok(StopOutcome::Asked(StopAsked {
-                initial_pid,
-                method: StopMethod::WindowsTcpHandover,
-            }))
+        Err(err) if !err.is_connect() && !err.is_timeout() => Ok(StopOutcome::Asked(StopAsked {
+            initial_pid,
+            method: StopMethod::WindowsTcpHandover,
+        })),
+        Err(err) => {
+            if matches!(is_lock_held(instance_dir), Ok(false)) {
+                return Ok(StopOutcome::Asked(StopAsked {
+                    initial_pid,
+                    method: StopMethod::WindowsTcpHandover,
+                }));
+            }
+            Err(fail_with_pid(&format!(
+                "TCP /shutdown handover failed: {err}"
+            )))
         }
-        Err(err) => Err(fail_with_pid(&format!(
-            "TCP /shutdown handover failed: {err}"
-        ))),
     }
 }
 
 /// Wait until the daemon owning `instance_dir` has stopped:
-/// - First waits for `asked.initial_pid` (when known) to exit, avoiding lock
-///   probes while the process is still live so a supervisor respawn does not
-///   collide with a probe.
-/// - Then checks `InstanceLock::is_held`: done when free, or when a different
-///   pid now holds the lock.
+/// waits for `asked.initial_pid` (when known) to exit first so lock probes do
+/// not collide with a supervisor respawn, then confirms the lock is free or held
+/// by a different pid.
 pub(crate) async fn wait_stopped(
     instance_dir: &Path,
     asked: &StopAsked,
@@ -449,8 +713,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[cfg(unix)]
+    fn private_tempdir() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("x0x")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempfile::tempdir().expect("tempdir"));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        dir
+    }
+
+    #[cfg(not(unix))]
+    fn private_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("tempdir")
+    }
 
     #[test]
     fn windows_handover_gates_fail_individually_and_pass_together() {
@@ -465,6 +749,9 @@ mod tests {
             lock_mtime: Some(t0),
             health_status: Some(200),
             lock_held_after: true,
+            port_is_symlink_after: false,
+            port_mtime_after: Some(t1),
+            lock_mtime_after: Some(t0),
             port_raw_after: Some("127.0.0.1:12700\n".to_string()),
         };
 
@@ -473,61 +760,321 @@ mod tests {
             "127.0.0.1:12700".parse().unwrap()
         );
 
-        // Gate 1: pipe error is not Missing
         let mut g = base.clone();
         g.pipe_missing_only = false;
         assert!(evaluate_windows_handover_gates(&g).is_err());
 
-        // Gate 2: lock not held
         let mut g = base.clone();
         g.lock_held_before = false;
         assert!(evaluate_windows_handover_gates(&g).is_err());
 
-        // Gate 3a: symlink api.port
         let mut g = base.clone();
         g.port_is_symlink = true;
         assert!(evaluate_windows_handover_gates(&g).is_err());
 
-        // Gate 3b: non-loopback api.port
         let mut g = base.clone();
         g.port_raw = Some("10.0.0.5:12700".to_string());
         g.port_raw_after = g.port_raw.clone();
         assert!(evaluate_windows_handover_gates(&g).is_err());
 
-        // Gate 4: api.port older than instance.lock
         let mut g = base.clone();
         g.port_mtime = Some(t0);
         g.lock_mtime = Some(t1);
         assert!(evaluate_windows_handover_gates(&g).is_err());
 
-        // Gate 5: tokenless /health != 200
         let mut g = base.clone();
         g.health_status = Some(503);
         assert!(evaluate_windows_handover_gates(&g).is_err());
 
-        // Gate 6a: lock released before shutdown
         let mut g = base.clone();
         g.lock_held_after = false;
         assert!(evaluate_windows_handover_gates(&g).is_err());
 
-        // Gate 6b: api.port changed before shutdown
+        let mut g = base.clone();
+        g.port_is_symlink_after = true;
+        assert!(evaluate_windows_handover_gates(&g).is_err());
+
+        let mut g = base.clone();
+        g.port_mtime_after = Some(t0);
+        g.lock_mtime_after = Some(t1);
+        assert!(evaluate_windows_handover_gates(&g).is_err());
+
         let mut g = base.clone();
         g.port_raw_after = Some("127.0.0.1:12701".to_string());
         assert!(evaluate_windows_handover_gates(&g).is_err());
     }
 
+    #[tokio::test]
+    async fn windows_handover_io_enforces_gates_and_sends_token_only_on_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = private_tempdir();
+        let lock_path = dir.path().join("instance.lock");
+        let port_path = dir.path().join("api.port");
+        let token_path = dir.path().join("api-token");
+        std::fs::write(&lock_path, "4242\n").expect("lock");
+        std::fs::write(&token_path, "win-handover-secret\n").expect("token");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        std::fs::write(&port_path, format!("{addr}\n")).expect("port");
+        let t_lock = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t_port = t_lock + Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock")
+            .set_modified(t_lock)
+            .expect("set lock mtime");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&port_path)
+            .expect("open port")
+            .set_modified(t_port)
+            .expect("set port mtime");
+
+        let health_code = Arc::new(AtomicU32::new(200));
+        let recorded: Arc<Mutex<Vec<(String, String, Option<String>)>>> = Arc::default();
+        let health_code_bg = Arc::clone(&health_code);
+        let recorded_bg = Arc::clone(&recorded);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut lines = text.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut auth = None;
+                for line in lines.take_while(|l| !l.is_empty()) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                recorded_bg
+                    .lock()
+                    .unwrap()
+                    .push((method, path.clone(), auth));
+                let (status, body) = if path == "/health" {
+                    let code = health_code_bg.load(Ordering::SeqCst);
+                    if code == 200 {
+                        ("200 OK", r#"{"ok":true}"#)
+                    } else {
+                        ("503 Service Unavailable", r#"{"ok":false}"#)
+                    }
+                } else {
+                    ("200 OK", r#"{"ok":true,"status":"shutting_down"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let missing_err: anyhow::Error = LocalSocketError::Missing {
+            endpoint: r"\\.\pipe\x0x-api-test".to_string(),
+            data_dir: dir.path().to_path_buf(),
+        }
+        .into();
+        let refused_err: anyhow::Error = LocalSocketError::Refused {
+            path: PathBuf::from(r"\\.\pipe\x0x-api-test"),
+            reason: "it belongs to another user".to_string(),
+        }
+        .into();
+
+        // Unknown lock state MUST be an error and touch nothing on TCP.
+        let err = windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&missing_err),
+            None,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            },
+            |_| Some(4242),
+        )
+        .await
+        .expect_err("unknown lock state must fail closed");
+        assert!(err.to_string().contains("instance lock"), "{err}");
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // Non-Missing pipe error with lock already released => Asked (shutdown race), zero TCP.
+        let race_ok = windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&refused_err),
+            None,
+            |_| Ok(false),
+            |_| Some(4242),
+        )
+        .await
+        .expect("already stopped after pipe error");
+        assert_eq!(
+            race_ok,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(4242),
+                method: StopMethod::LocalApi,
+            })
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // Non-Missing pipe error with lock still held => refused, zero TCP.
+        assert!(windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&refused_err),
+            None,
+            |_| Ok(true),
+            |_| Some(4242),
+        )
+        .await
+        .is_err());
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // Stale api.port older than instance.lock => refused before touching TCP.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&port_path)
+            .expect("open port")
+            .set_modified(t_lock - Duration::from_secs(5))
+            .expect("set older port mtime");
+        assert!(windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&missing_err),
+            None,
+            |_| Ok(true),
+            |_| Some(4242),
+        )
+        .await
+        .is_err());
+        assert!(recorded.lock().unwrap().is_empty());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&port_path)
+            .expect("open port")
+            .set_modified(t_port)
+            .expect("restore port mtime");
+
+        // /health returning 503 => sends tokenless /health only, NEVER sends /shutdown or token.
+        health_code.store(503, Ordering::SeqCst);
+        assert!(windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&missing_err),
+            None,
+            |_| Ok(true),
+            |_| Some(4242),
+        )
+        .await
+        .is_err());
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0], ("GET".into(), "/health".into(), None));
+        }
+        recorded.lock().unwrap().clear();
+        health_code.store(200, Ordering::SeqCst);
+
+        // Lock holder pid changes during /health => stops without sending token over TCP.
+        let pid_calls = Arc::new(AtomicUsize::new(0));
+        let pc = Arc::clone(&pid_calls);
+        let replaced = windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&missing_err),
+            None,
+            |_| Ok(true),
+            move |_| {
+                if pc.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(4242)
+                } else {
+                    Some(9999)
+                }
+            },
+        )
+        .await
+        .expect("replacement pid counts as old daemon gone");
+        assert_eq!(
+            replaced,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(4242),
+                method: StopMethod::LocalApi,
+            })
+        );
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0], ("GET".into(), "/health".into(), None));
+        }
+        recorded.lock().unwrap().clear();
+
+        // All gates pass => exact sequence: tokenless GET /health, then POST /shutdown with token.
+        let outcome = windows_handover_with(
+            dir.path(),
+            Some(4242),
+            Some(&missing_err),
+            None,
+            |_| Ok(true),
+            |_| Some(4242),
+        )
+        .await
+        .expect("all gates pass");
+        assert_eq!(
+            outcome,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(4242),
+                method: StopMethod::WindowsTcpHandover,
+            })
+        );
+        {
+            let calls = recorded.lock().unwrap();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert_eq!(calls[0], ("GET".into(), "/health".into(), None));
+            assert_eq!(
+                calls[1],
+                (
+                    "POST".into(),
+                    "/shutdown".into(),
+                    Some("Bearer win-handover-secret".into()),
+                )
+            );
+        }
+
+        server.abort();
+    }
+
     #[cfg(unix)]
     #[test]
     fn unix_handover_signals_lock_holder_and_needs_lock() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
+        std::fs::write(dir.path().join("instance.lock"), "4242\n").expect("lock file");
         let signalled = Arc::new(AtomicU32::new(0));
         let s = Arc::clone(&signalled);
 
-        // Lock held + live pid => signals holder.
         let outcome = unix_handover(
             dir.path(),
             Some(4242),
             |_| Ok(true),
+            |_| Some(4242),
             |_| Some(4242),
             move |pid| {
                 s.store(pid, Ordering::SeqCst);
@@ -552,6 +1099,7 @@ mod tests {
             Some(4242),
             |_| Ok(false),
             |_| Some(4242),
+            |_| Some(4242),
             move |pid| {
                 s2.store(pid, Ordering::SeqCst);
                 Ok(())
@@ -561,12 +1109,31 @@ mod tests {
         assert_eq!(signalled2.load(Ordering::SeqCst), 0);
         assert!(matches!(outcome, StopOutcome::Asked(_)));
 
+        // Lock held by a different pid than initial_pid => NEVER signal the new process.
+        let outcome = unix_handover(
+            dir.path(),
+            Some(4242),
+            |_| Ok(true),
+            |_| Some(7777),
+            |_| Some(7777),
+            |_| panic!("must not signal replacement process"),
+        )
+        .expect("replacement process counts as original daemon gone");
+        assert_eq!(
+            outcome,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(4242),
+                method: StopMethod::LocalApi,
+            })
+        );
+
         // Lock held, no live x0xd pid => error naming instance.lock.
         let err = unix_handover(
             dir.path(),
             Some(9999),
             |_| Ok(true),
             |_| None,
+            |_| Some(9999),
             |_| panic!("must not signal"),
         )
         .expect_err("must fail without live x0xd pid");
@@ -574,77 +1141,165 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn unix_handover_refuses_unsafe_dir_and_symlink_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Unsafe group/world-writable directory refused before signalling.
+        let dir = private_tempdir();
+        std::fs::write(dir.path().join("instance.lock"), "4242\n").expect("lock");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
+            .expect("chmod 0777");
+        let err = unix_handover(
+            dir.path(),
+            Some(4242),
+            |_| Ok(true),
+            |_| Some(4242),
+            |_| Some(4242),
+            |_| panic!("must not signal from unsafe dir"),
+        )
+        .expect_err("unsafe dir must be refused");
+        assert!(
+            err.to_string().contains("other users can write to it"),
+            "{err}"
+        );
+
+        // Symlink instance.lock refused before signalling.
+        let dir2 = private_tempdir();
+        let target = dir2.path().join("other.lock");
+        std::fs::write(&target, "4242\n").expect("target");
+        std::os::unix::fs::symlink(&target, dir2.path().join("instance.lock"))
+            .expect("symlink lock");
+        let err = unix_handover(
+            dir2.path(),
+            Some(4242),
+            |_| Ok(true),
+            |_| Some(4242),
+            |_| Some(4242),
+            |_| panic!("must not signal via symlink lock"),
+        )
+        .expect_err("symlink instance.lock must be refused");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn unix_handover_real_child_and_stale_socket_never_touches_tcp_trap() {
-        let dir = tempfile::Builder::new()
-            .prefix("x0x")
-            .tempdir_in("/tmp")
-            .expect("tempdir");
-        // Bind a TCP trap listener on api.port.
-        let trap = tokio::net::TcpListener::bind("127.0.0.1:0")
+    async fn unix_request_stop_missing_and_stale_socket_signals_child_and_never_touches_tcp_trap() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for case in ["missing-socket", "stale-socket"] {
+            let dir = private_tempdir();
+            let trap = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("trap");
+            let trap_addr = trap.local_addr().expect("addr");
+            let trap_hit = Arc::new(AtomicBool::new(false));
+            let trap_hit_bg = Arc::clone(&trap_hit);
+            let trap_task = tokio::spawn(async move {
+                if trap.accept().await.is_ok() {
+                    trap_hit_bg.store(true, Ordering::SeqCst);
+                }
+            });
+            std::fs::write(dir.path().join("api.port"), format!("{trap_addr}\n")).expect("port");
+            std::fs::write(dir.path().join("api-token"), "super-secret\n").expect("token");
+            if case == "stale-socket" {
+                let _stale = std::os::unix::net::UnixListener::bind(dir.path().join("api.sock"))
+                    .expect("stale sock");
+            }
+
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn child");
+            let child_pid = child.id();
+
+            let _lock = InstanceLock::acquire(dir.path()).expect("hold lock");
+            // Record the child's pid in instance.lock while keeping the flock held.
+            std::fs::write(dir.path().join("instance.lock"), format!("{child_pid}\n"))
+                .expect("record child pid");
+
+            let outcome = request_stop_unix_with(
+                dir.path(),
+                InstanceLock::is_held,
+                |_| Some(child_pid),
+                read_lock_holder_pid,
+                send_sigterm,
+            )
             .await
-            .expect("trap");
-        let trap_addr = trap.local_addr().expect("addr");
-        let trap_hit = Arc::new(AtomicBool::new(false));
-        let trap_hit_bg = Arc::clone(&trap_hit);
-        let trap_task = tokio::spawn(async move {
-            if trap.accept().await.is_ok() {
-                trap_hit_bg.store(true, Ordering::SeqCst);
+            .expect("request_stop must fall back to SIGTERM");
+            assert_eq!(
+                outcome,
+                StopOutcome::Asked(StopAsked {
+                    initial_pid: Some(child_pid),
+                    method: StopMethod::Sigterm,
+                }),
+                "{case}"
+            );
+
+            let status = child.wait().expect("child wait");
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "{case}: child must be terminated by SIGTERM, got {status:?}"
+            );
+            assert!(
+                !trap_hit.load(Ordering::SeqCst),
+                "{case}: TCP trap must never receive a connection during Unix request_stop"
+            );
+            trap_task.abort();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_request_stop_does_not_bypass_socket_401_with_sigterm() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = private_tempdir();
+        let sock = dir.path().join("api.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind sock");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        std::fs::write(dir.path().join("api.port"), "127.0.0.1:12700\n").expect("port");
+        std::fs::write(dir.path().join("api-token"), "wrong-tok\n").expect("tok");
+        let _lock = InstanceLock::acquire(dir.path()).expect("lock");
+        let server = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"ok":false,"error":"unauthorized"}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
             }
         });
-        std::fs::write(dir.path().join("api.port"), trap_addr.to_string()).expect("port");
-        std::fs::write(dir.path().join("api-token"), "super-secret\n").expect("token");
-        // Leave a stale api.sock beside a live lock holder.
-        {
-            let _stale = std::os::unix::net::UnixListener::bind(dir.path().join("api.sock"))
-                .expect("stale sock");
-        }
 
-        // Spawn a real child holding nothing else, acquire the lock here, and
-        // test `unix_handover` delivering a real SIGTERM to the child pid.
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "trap 'exit 0' TERM; exec cat"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn child");
-        let child_pid = child.id();
-        let _lock = InstanceLock::acquire(dir.path()).expect("hold lock");
-
-        let outcome = unix_handover(
+        let err = request_stop_unix_with(
             dir.path(),
-            Some(child_pid),
             InstanceLock::is_held,
-            |_| Some(child_pid),
-            send_sigterm,
+            |_| Some(std::process::id()),
+            read_lock_holder_pid,
+            |_| panic!("401 from live socket must not fall back to SIGTERM"),
         )
-        .expect("sigterm child");
-        assert_eq!(
-            outcome,
-            StopOutcome::Asked(StopAsked {
-                initial_pid: Some(child_pid),
-                method: StopMethod::Sigterm,
-            })
-        );
-        let status = child.wait().expect("child exited on SIGTERM");
-        assert!(status.success() || !status.success()); // exited cleanly on SIGTERM
-        assert!(
-            !trap_hit.load(Ordering::SeqCst),
-            "TCP trap must never receive a connection during Unix handover"
-        );
-        trap_task.abort();
+        .await
+        .expect_err("401 must propagate");
+        assert!(err.to_string().contains("401"), "{err}");
+        server.abort();
     }
 
     #[tokio::test(start_paused = true)]
     async fn wait_stopped_uses_the_lock_and_waits_for_pid_first() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let asked = StopAsked {
             initial_pid: Some(1111),
             method: StopMethod::LocalApi,
         };
 
-        // 1. Live pid prevents premature lock probing; once pid exits and lock is free, succeeds.
         let pid_polls = Arc::new(AtomicUsize::new(0));
         let lock_polls = Arc::new(AtomicUsize::new(0));
         let pp = Arc::clone(&pid_polls);
@@ -669,7 +1324,6 @@ mod tests {
             "lock must not be probed while recorded pid is still live"
         );
 
-        // 2. Unreachable live daemon holding lock times out (not treated as stopped).
         let err = wait_stopped_with(
             dir.path(),
             &asked,
@@ -682,7 +1336,6 @@ mod tests {
         .expect_err("held lock with same pid must time out");
         assert!(err.to_string().contains("did not stop"), "{err}");
 
-        // 3. New holder pid means old daemon stopped (supervisor respawned).
         wait_stopped_with(
             dir.path(),
             &asked,
