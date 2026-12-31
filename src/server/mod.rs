@@ -240,12 +240,6 @@ async fn finish_startup_error_inner(
     }
 }
 
-/// Drain the axum accept task with a 2 s bound. The returned result keeps
-/// the ordinary-shutdown exit-0 contract (#261/#363): a drain that misses
-/// the bound is aborted and joined, not turned into a process error. The
-/// companion flag reports whether every HTTP producer finished on its own;
-/// an abort does not join request-owned blocking writes (ADR 0094 §4), so
-/// only the acknowledged-flush receipt consumes the flag, never the exit.
 /// Drain the TCP HTTP server and the local API listener in parallel.
 ///
 /// The combined flag is `true` only when BOTH listeners finished cleanly
@@ -267,6 +261,12 @@ where
     (server_result, tcp_drained && local_drained)
 }
 
+/// Drain the axum accept task with a 2 s bound. The returned result keeps
+/// the ordinary-shutdown exit-0 contract (#261/#363): a drain that misses
+/// the bound is aborted and joined, not turned into a process error. The
+/// companion flag reports whether every HTTP producer finished on its own;
+/// an abort does not join request-owned blocking writes (ADR 0094 §4), so
+/// only the acknowledged-flush receipt consumes the flag, never the exit.
 async fn drain_http_server(
     mut server: tokio::task::JoinHandle<std::io::Result<()>>,
 ) -> (anyhow::Result<()>, bool) {

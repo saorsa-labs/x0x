@@ -152,34 +152,6 @@ async fn try_local_api_shutdown(instance_dir: &Path, env_token: Option<&str>) ->
 }
 
 #[cfg(unix)]
-fn local_err_allows_unix_handover(err: &anyhow::Error) -> bool {
-    if let Some(lse) = x0x_client::local_socket_error_in(err) {
-        return match lse {
-            x0x_client::LocalSocketError::Missing { .. }
-            | x0x_client::LocalSocketError::PathTooLong { .. } => true,
-            // A non-socket file at `api.sock` causes `x0xd` to serve TCP-only,
-            // so allow verified-lock SIGTERM when the directory itself is safe.
-            x0x_client::LocalSocketError::Refused { reason, .. } => reason == "not a socket",
-            x0x_client::LocalSocketError::PermissionDenied { .. } => false,
-            _ => false,
-        };
-    }
-    // Reject explicit HTTP 401/403 refusals from a live socket-speaking daemon so
-    // handover does not bypass auth checks.
-    if !x0x_client::is_transport_unreachable(err) {
-        let msg = format!("{err:#}");
-        if msg.contains("401")
-            || msg.contains("403")
-            || msg.contains("Unauthorized")
-            || msg.contains("Forbidden")
-        {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg(unix)]
 async fn request_stop_unix_with<L, P, R, K>(
     instance_dir: &Path,
     is_lock_held: L,
@@ -201,15 +173,15 @@ where
     let initial_pid = read_holder_pid(instance_dir);
 
     let env_token = std::env::var("X0X_API_TOKEN").ok();
-    let local_err = match try_local_api_shutdown(instance_dir, env_token.as_deref()).await {
-        Ok(()) => {
-            return Ok(StopOutcome::Asked(StopAsked {
-                initial_pid,
-                method: StopMethod::LocalApi,
-            }));
-        }
-        Err(err) => err,
-    };
+    if try_local_api_shutdown(instance_dir, env_token.as_deref())
+        .await
+        .is_ok()
+    {
+        return Ok(StopOutcome::Asked(StopAsked {
+            initial_pid,
+            method: StopMethod::LocalApi,
+        }));
+    }
 
     // If the daemon already released the lock after receiving `/shutdown`,
     // treat the stop as done without falling through to SIGTERM.
@@ -220,10 +192,6 @@ where
             initial_pid,
             method: StopMethod::LocalApi,
         }));
-    }
-
-    if !local_err_allows_unix_handover(&local_err) {
-        return Err(local_err);
     }
 
     unix_handover(
@@ -239,7 +207,7 @@ where
 #[cfg(unix)]
 fn verify_unix_handover_dir_and_lock(instance_dir: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    use x0x_api::local_endpoint::{current_euid, verify_client_socket_dir};
+    use x0x_api::local_endpoint::current_euid;
 
     let canonical_dir = std::fs::canonicalize(instance_dir).with_context(|| {
         format!(
@@ -247,8 +215,19 @@ fn verify_unix_handover_dir_and_lock(instance_dir: &Path) -> Result<()> {
             instance_dir.display()
         )
     })?;
-    let dir_uid = verify_client_socket_dir(&canonical_dir).map_err(anyhow::Error::new)?;
+    let dir_meta = std::fs::metadata(&canonical_dir).with_context(|| {
+        format!(
+            "cannot inspect instance directory {}",
+            canonical_dir.display()
+        )
+    })?;
+    if !dir_meta.is_dir() {
+        bail!("refusing {}: not a directory", canonical_dir.display());
+    }
 
+    // Do not enforce socket-directory mode (`0o022`) here: a daemon running
+    // without a socket because its directory is group-writable (including an
+    // older daemon) must still be stoppable by its owner via SIGTERM.
     let lock_path = canonical_dir.join("instance.lock");
     let lock_meta = std::fs::symlink_metadata(&lock_path)
         .with_context(|| format!("cannot inspect {}", lock_path.display()))?;
@@ -266,10 +245,11 @@ fn verify_unix_handover_dir_and_lock(instance_dir: &Path) -> Result<()> {
             lock_path.display()
         );
     }
-    if euid == 0 && lock_uid != 0 && lock_uid != dir_uid {
+    if euid == 0 && lock_uid != 0 && lock_uid != dir_meta.uid() {
         bail!(
-            "refusing {}: instance lock owner uid {lock_uid} does not match directory owner uid {dir_uid}",
-            lock_path.display()
+            "refusing {}: instance lock owner uid {lock_uid} does not match directory owner uid {}",
+            lock_path.display(),
+            dir_meta.uid()
         );
     }
     Ok(())
@@ -1142,36 +1122,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_handover_refuses_unsafe_dir_and_symlink_lock() {
-        use std::os::unix::fs::PermissionsExt;
-
-        // Unsafe group/world-writable directory refused before signalling.
-        let dir = private_tempdir();
-        std::fs::write(dir.path().join("instance.lock"), "4242\n").expect("lock");
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
-            .expect("chmod 0777");
-        let err = unix_handover(
-            dir.path(),
-            Some(4242),
-            |_| Ok(true),
-            |_| Some(4242),
-            |_| Some(4242),
-            |_| panic!("must not signal from unsafe dir"),
-        )
-        .expect_err("unsafe dir must be refused");
-        assert!(
-            err.to_string().contains("other users can write to it"),
-            "{err}"
-        );
-
+    fn unix_handover_refuses_symlink_and_non_regular_lock() {
         // Symlink instance.lock refused before signalling.
-        let dir2 = private_tempdir();
-        let target = dir2.path().join("other.lock");
+        let dir = private_tempdir();
+        let target = dir.path().join("other.lock");
         std::fs::write(&target, "4242\n").expect("target");
-        std::os::unix::fs::symlink(&target, dir2.path().join("instance.lock"))
+        std::os::unix::fs::symlink(&target, dir.path().join("instance.lock"))
             .expect("symlink lock");
         let err = unix_handover(
-            dir2.path(),
+            dir.path(),
             Some(4242),
             |_| Ok(true),
             |_| Some(4242),
@@ -1180,6 +1139,112 @@ mod tests {
         )
         .expect_err("symlink instance.lock must be refused");
         assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // Non-regular instance.lock (directory) refused before signalling.
+        let dir2 = private_tempdir();
+        std::fs::create_dir(dir2.path().join("instance.lock")).expect("dir lock");
+        let err = unix_handover(
+            dir2.path(),
+            Some(4242),
+            |_| Ok(true),
+            |_| Some(4242),
+            |_| Some(4242),
+            |_| panic!("must not signal via non-regular lock"),
+        )
+        .expect_err("directory instance.lock must be refused");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_request_stop_group_writable_dir_falls_back_to_sigterm_without_tcp() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+
+        for case in ["group-writable-no-socket", "group-writable-with-socket"] {
+            let dir = private_tempdir();
+            let trap = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("trap");
+            let trap_addr = trap.local_addr().expect("addr");
+            let trap_hit = Arc::new(AtomicBool::new(false));
+            let trap_hit_bg = Arc::clone(&trap_hit);
+            let trap_task = tokio::spawn(async move {
+                if trap.accept().await.is_ok() {
+                    trap_hit_bg.store(true, Ordering::SeqCst);
+                }
+            });
+            std::fs::write(dir.path().join("api.port"), format!("{trap_addr}\n")).expect("port");
+            std::fs::write(dir.path().join("api-token"), "super-secret\n").expect("token");
+
+            let _live_sock = if case == "group-writable-with-socket" {
+                let sock = dir.path().join("api.sock");
+                let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind sock");
+                std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+                    .expect("chmod sock");
+                Some(listener)
+            } else {
+                None
+            };
+
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775))
+                .expect("chmod 0775");
+
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn child");
+            let child_pid = child.id();
+
+            let _lock = InstanceLock::acquire(dir.path()).expect("hold lock");
+            std::fs::write(dir.path().join("instance.lock"), format!("{child_pid}\n"))
+                .expect("record child pid");
+
+            let socket_err = try_local_api_shutdown(dir.path(), None)
+                .await
+                .expect_err("group-writable dir must refuse socket shutdown");
+            assert!(
+                matches!(
+                    x0x_client::local_socket_error_in(&socket_err),
+                    Some(LocalSocketError::Refused { reason, .. })
+                        if reason == "other users can write to it"
+                ),
+                "{case}: expected directory refusal, got {socket_err:#}"
+            );
+
+            let outcome = request_stop_unix_with(
+                dir.path(),
+                InstanceLock::is_held,
+                |_| Some(child_pid),
+                read_lock_holder_pid,
+                send_sigterm,
+            )
+            .await
+            .expect("group-writable dir must still fall back to SIGTERM");
+            assert_eq!(
+                outcome,
+                StopOutcome::Asked(StopAsked {
+                    initial_pid: Some(child_pid),
+                    method: StopMethod::Sigterm,
+                }),
+                "{case}"
+            );
+
+            let status = child.wait().expect("child wait");
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "{case}: child must be terminated by SIGTERM, got {status:?}"
+            );
+            assert!(
+                !trap_hit.load(Ordering::SeqCst),
+                "{case}: TCP trap must never receive a connection during Unix request_stop"
+            );
+            trap_task.abort();
+        }
     }
 
     #[cfg(unix)]
@@ -1255,17 +1320,30 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn unix_request_stop_does_not_bypass_socket_401_with_sigterm() {
+    async fn unix_request_stop_falls_back_to_sigterm_on_socket_401_and_long_path() {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        // Case 1: live socket returns HTTP 401 => falls back to verified SIGTERM, zero TCP.
         let dir = private_tempdir();
+        let trap = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("trap");
+        let trap_addr = trap.local_addr().expect("addr");
+        let trap_hit = Arc::new(AtomicBool::new(false));
+        let trap_hit_bg = Arc::clone(&trap_hit);
+        let trap_task = tokio::spawn(async move {
+            if trap.accept().await.is_ok() {
+                trap_hit_bg.store(true, Ordering::SeqCst);
+            }
+        });
         let sock = dir.path().join("api.sock");
         let listener = tokio::net::UnixListener::bind(&sock).expect("bind sock");
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-        std::fs::write(dir.path().join("api.port"), "127.0.0.1:12700\n").expect("port");
+        std::fs::write(dir.path().join("api.port"), format!("{trap_addr}\n")).expect("port");
         std::fs::write(dir.path().join("api-token"), "wrong-tok\n").expect("tok");
         let _lock = InstanceLock::acquire(dir.path()).expect("lock");
+        let self_pid = std::process::id();
         let server = tokio::spawn(async move {
             if let Ok((mut s, _)) = listener.accept().await {
                 let mut buf = [0u8; 4096];
@@ -1279,17 +1357,94 @@ mod tests {
             }
         });
 
-        let err = request_stop_unix_with(
+        let signalled = Arc::new(AtomicU32::new(0));
+        let s = Arc::clone(&signalled);
+        let outcome = request_stop_unix_with(
             dir.path(),
             InstanceLock::is_held,
-            |_| Some(std::process::id()),
+            |_| Some(self_pid),
             read_lock_holder_pid,
-            |_| panic!("401 from live socket must not fall back to SIGTERM"),
+            move |pid| {
+                s.store(pid, Ordering::SeqCst);
+                Ok(())
+            },
         )
         .await
-        .expect_err("401 must propagate");
-        assert!(err.to_string().contains("401"), "{err}");
+        .expect("401 over socket must fall back to verified SIGTERM");
+        assert_eq!(signalled.load(Ordering::SeqCst), self_pid);
+        assert_eq!(
+            outcome,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(self_pid),
+                method: StopMethod::Sigterm,
+            })
+        );
+        assert!(
+            !trap_hit.load(Ordering::SeqCst),
+            "TCP trap must never receive a connection on 401 fallback"
+        );
         server.abort();
+        trap_task.abort();
+
+        // Case 2: socket path exceeds sun_path => falls back to verified SIGTERM, zero TCP.
+        let long_root = private_tempdir();
+        let long_dir = long_root.path().join("a".repeat(60)).join("b".repeat(60));
+        std::fs::create_dir_all(&long_dir).expect("create long dir");
+        std::fs::set_permissions(&long_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod long dir");
+        let trap2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("trap2");
+        let trap2_addr = trap2.local_addr().expect("addr2");
+        let trap2_hit = Arc::new(AtomicBool::new(false));
+        let trap2_hit_bg = Arc::clone(&trap2_hit);
+        let trap2_task = tokio::spawn(async move {
+            if trap2.accept().await.is_ok() {
+                trap2_hit_bg.store(true, Ordering::SeqCst);
+            }
+        });
+        std::fs::write(long_dir.join("api.port"), format!("{trap2_addr}\n")).expect("port");
+        std::fs::write(long_dir.join("api-token"), "secret\n").expect("tok");
+        let _lock2 = InstanceLock::acquire(&long_dir).expect("lock2");
+
+        let long_err = try_local_api_shutdown(&long_dir, None)
+            .await
+            .expect_err("overlong socket path must fail socket shutdown");
+        assert!(
+            matches!(
+                x0x_client::local_socket_error_in(&long_err),
+                Some(LocalSocketError::PathTooLong { .. })
+            ),
+            "expected PathTooLong, got {long_err:#}"
+        );
+
+        let signalled2 = Arc::new(AtomicU32::new(0));
+        let s2 = Arc::clone(&signalled2);
+        let outcome2 = request_stop_unix_with(
+            &long_dir,
+            InstanceLock::is_held,
+            |_| Some(self_pid),
+            read_lock_holder_pid,
+            move |pid| {
+                s2.store(pid, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .expect("overlong socket path must fall back to verified SIGTERM");
+        assert_eq!(signalled2.load(Ordering::SeqCst), self_pid);
+        assert_eq!(
+            outcome2,
+            StopOutcome::Asked(StopAsked {
+                initial_pid: Some(self_pid),
+                method: StopMethod::Sigterm,
+            })
+        );
+        assert!(
+            !trap2_hit.load(Ordering::SeqCst),
+            "TCP trap must never receive a connection on long-path fallback"
+        );
+        trap2_task.abort();
     }
 
     #[tokio::test(start_paused = true)]
