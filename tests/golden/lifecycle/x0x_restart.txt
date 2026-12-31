@@ -5,5 +5,6 @@ Usage: x0x restart [OPTIONS]
 Options:
       --name <INSTANCE>  Named instance to target (connects over that instance's local socket/pipe with its token)
       --api <API>        Daemon TCP API address override, `host:port` or a full URL (bypasses local socket/pipe). Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests
+      --data-dir <PATH>  Daemon data directory override (`api.sock`/pipe, `api.port`, `api-token`, `named_groups.json`, `harnesses/`, `aliases.json`). Overrides the platform default for daemon discovery and takes precedence over `X0X_HOME` and the platform default for local data paths, without moving identity files
       --json             Output as JSON
   -h, --help             Print help

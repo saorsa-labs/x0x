@@ -572,7 +572,7 @@ impl RiderSource {
 }
 
 enum Source {
-    Daemon(DaemonSource),
+    Daemon(Box<DaemonSource>),
     #[cfg(feature = "rider")]
     Rider(Box<RiderSource>),
 }
@@ -638,7 +638,7 @@ impl std::fmt::Debug for EventStream {
 
 impl EventStream {
     pub(crate) async fn connect(source: DaemonSource) -> Result<Self> {
-        Self::open(Source::Daemon(source)).await
+        Self::open(Source::Daemon(Box::new(source))).await
     }
 
     #[cfg(feature = "rider")]

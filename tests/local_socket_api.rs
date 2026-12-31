@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "harness/src/local_mock.rs"]
+mod local_mock;
+
+use local_mock::{short_tempdir, LocalSocketMock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 use x0x_client::{
     ApiPath, Client, DaemonClient, EventStreamOptions, Instance, OutputFormat, RiderClient,
 };
-use x0x_test_harness::local_mock::{short_tempdir, LocalSocketMock};
 
 struct TcpTrap {
     addr: std::net::SocketAddr,
@@ -428,4 +431,35 @@ fn old_daemon_without_socket_exits_1_with_restart_hint_and_never_touches_tcp() {
         local_api_detail.contains("api.port present, socket absent"),
         "expected distinct local_api finding in doctor JSON: {report}"
     );
+}
+
+#[tokio::test]
+async fn printed_urls_stay_tcp_with_live_socket() {
+    let dir = short_tempdir("x0x");
+    let daemon_dir = dir.path().join("x0x");
+    std::fs::create_dir_all(&daemon_dir).expect("mkdir");
+
+    let trap = TcpTrap::start().await;
+    std::fs::write(daemon_dir.join("api.port"), format!("{}\n", trap.addr)).expect("port");
+    std::fs::write(daemon_dir.join("api-token"), "tok\n").expect("token");
+    let _mock = LocalSocketMock::start(&daemon_dir, |_| ("200 OK", r#"{"ok":true}"#.into()));
+
+    let client =
+        DaemonClient::new_in(None, None, None, dir.path(), OutputFormat::Json).expect("client");
+    let base = client.base_url();
+    assert_eq!(base, format!("http://{}", trap.addr));
+    assert!(!base.contains("api.sock"));
+    let ws_url = base
+        .strip_prefix("http://")
+        .map(|rest| format!("ws://{rest}/ws"))
+        .expect("http prefix");
+    assert_eq!(ws_url, format!("ws://{}/ws", trap.addr));
+    let media_url = base
+        .strip_prefix("http://")
+        .map(|rest| format!("ws://{rest}/ws/call/c1"))
+        .expect("http prefix");
+    assert_eq!(media_url, format!("ws://{}/ws/call/c1", trap.addr));
+    let gui_url = format!("{base}/gui");
+    assert_eq!(gui_url, format!("http://{}/gui", trap.addr));
+    trap.assert_untouched("printed URLs must not touch TCP trap");
 }

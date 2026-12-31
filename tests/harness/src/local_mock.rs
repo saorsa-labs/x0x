@@ -4,6 +4,7 @@
 //! never exceeded even when tests create `Library/Application Support/x0x-*`.
 
 #![cfg(unix)]
+#![allow(dead_code)]
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;

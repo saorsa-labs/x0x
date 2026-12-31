@@ -680,13 +680,13 @@ async fn warn_if_local_endpoint_unavailable(instance_dir: &Path, name: Option<&s
     }
 }
 
-fn resolve_start_instance_dir(name: Option<&str>, config: Option<&Path>) -> PathBuf {
+fn resolve_start_instance_dir(name: Option<&str>, config: Option<&Path>) -> std::path::PathBuf {
     let cfg_text = config.and_then(|p| std::fs::read_to_string(p).ok());
     if let Some(ref text) = cfg_text {
         if let Ok(parsed) = toml::from_str::<toml::Table>(text) {
             if let Some(dir) = parsed.get("data_dir").and_then(|v| v.as_str()) {
                 if !dir.is_empty() {
-                    return PathBuf::from(dir);
+                    return std::path::PathBuf::from(dir);
                 }
             }
         }
@@ -1605,7 +1605,7 @@ pub(crate) fn pid_is_live_x0xd(pid: u32) -> bool {
 
 /// Ask `pid` to shut down if it is a live x0xd process, so a recycled pid is
 /// never signalled.
-#[cfg(all(test, unix))]
+#[cfg(all(unix, any(test, target_os = "macos")))]
 fn sigterm_live_x0xd(pid: u32) {
     if !pid_is_live_x0xd(pid) {
         return;
@@ -1621,7 +1621,7 @@ pub(crate) use super::handover::{request_stop, wait_stopped};
 
 /// Resolve the daemon's data directory for `name`, honouring `config.toml`'s
 /// `data_dir` setting.
-pub(crate) fn resolve_instance_data_dir(name: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_instance_data_dir(name: Option<&str>) -> std::path::PathBuf {
     crate::server::resolve_daemon_data_dir_in(
         dirs::config_dir().as_deref(),
         dirs::data_dir().as_deref(),
@@ -7198,6 +7198,7 @@ mod tests {
     fn doctor_supervisor_warn_keeps_ok_true_and_exits_zero() {
         let report = DoctorReport::from_checks(
             DoctorCheck::ok_with("peers=2", serde_json::json!({})),
+            None,
             DoctorCheck::ok_with("agent_id=abc", serde_json::json!({})),
             DoctorCheck::ok_with("0 store(s) readable", serde_json::json!({})),
             DoctorCheck::ok_with("up to date", serde_json::json!({})),
@@ -12574,6 +12575,7 @@ mod tests {
 
         let report = DoctorReport::from_checks(
             DoctorCheck::ok("healthy, 1 peers"),
+            None,
             DoctorCheck::ok("agent_id=abc"),
             DoctorCheck::ok("0 store(s) readable"),
             DoctorCheck::ok("up to date (0.1.0)"),

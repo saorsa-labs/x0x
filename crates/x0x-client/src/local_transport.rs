@@ -13,7 +13,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -33,6 +33,8 @@ use x0x_api::local_endpoint::{current_euid, peer_is_trusted, verify_client_socke
 use x0x_api::local_endpoint::{current_user_sid, pipe_owner_is, WINDOWS_PIPE_SECURITY_ANONYMOUS};
 
 #[cfg(test)]
+use std::path::Path;
+#[cfg(test)]
 use std::sync::Arc;
 
 /// Unroutable placeholder base URL used when building `reqwest::RequestBuilder`s
@@ -45,6 +47,7 @@ pub(crate) enum TransportError {
     LocalSocket(LocalSocketError),
     Connect(String),
     Timeout,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     Busy(String),
     Reqwest(reqwest::Error),
     Http(String),
@@ -456,14 +459,6 @@ impl Transport {
 
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
-    }
-
-    pub(crate) fn is_local(&self) -> bool {
-        self.local.is_some()
-    }
-
-    pub(crate) fn instance_dir(&self) -> Option<&Path> {
-        self.local.as_ref().map(|c| c.instance_dir.as_path())
     }
 
     /// Base URL for building `reqwest::RequestBuilder`s: unroutable

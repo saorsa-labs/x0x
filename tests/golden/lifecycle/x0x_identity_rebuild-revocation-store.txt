@@ -17,6 +17,9 @@ Options:
       --from <FROM>
           Revocation file to validate and install
 
+      --data-dir <PATH>
+          Daemon data directory override (`api.sock`/pipe, `api.port`, `api-token`, `named_groups.json`, `harnesses/`, `aliases.json`). Overrides the platform default for daemon discovery and takes precedence over `X0X_HOME` and the platform default for local data paths, without moving identity files
+
       --empty
           Install a valid empty store. Requires `--confirm-empty`
 

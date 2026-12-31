@@ -33,15 +33,18 @@ use x0x_api::local_endpoint::{
 const ACCEPT_RETRIES: u32 = 100;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const PEER_REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Rate limiter for daemon-side untrusted-peer refusal warnings.
+#[cfg(unix)]
 pub(crate) struct RefusalLogLimiter {
     interval: Duration,
     last_emitted: Option<tokio::time::Instant>,
     suppressed: u64,
 }
 
+#[cfg(unix)]
 impl RefusalLogLimiter {
     pub(crate) fn new(interval: Duration) -> Self {
         Self {
@@ -1231,12 +1234,12 @@ mod tests {
         let api = LocalApi::bind(dir.path(), rx).expect("bind 1");
 
         struct Guards {
-            local_api: Option<LocalApi>,
+            _local_api: Option<LocalApi>,
             _lock: crate::server::InstanceLock,
         }
 
         let guards = Guards {
-            local_api: Some(api),
+            _local_api: Some(api),
             _lock: lock,
         };
         // Unpolled future holding guards: dropping it must unlink api.sock BEFORE releasing lock.
@@ -1254,5 +1257,190 @@ mod tests {
         assert!(sock.exists());
         let _ = tx2.send(true);
         assert!(api2.drain().await);
+    }
+
+    #[tokio::test]
+    async fn token_required_and_loopback_handlers_and_old_client_tcp_work_together() {
+        use axum::http::StatusCode;
+        use axum::middleware::{self, Next};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use std::sync::Arc;
+
+        let dir = short_tempdir();
+        let durable = "durable-secret-token";
+        let sessions = Arc::new(crate::server::auth::SessionStore::new(
+            Duration::from_secs(300),
+            Duration::from_secs(600),
+        ));
+        let session_tok = sessions.issue();
+
+        let auth_sessions = Arc::clone(&sessions);
+        let router = Router::new()
+            .route(
+                "/health",
+                get(|peer: Option<ConnectInfo<SocketAddr>>| async move {
+                    let loopback = peer.is_some_and(|ConnectInfo(a)| a.ip().is_loopback());
+                    format!("health:loopback={loopback}")
+                }),
+            )
+            .route(
+                "/status",
+                get(
+                    |headers: axum::http::HeaderMap, peer: Option<ConnectInfo<SocketAddr>>| async move {
+                        let host = headers
+                            .get(axum::http::header::HOST)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let loopback = peer.is_some_and(|ConnectInfo(a)| a.ip().is_loopback());
+                        format!("status:host={host}:loopback={loopback}")
+                    },
+                ),
+            )
+            .route(
+                "/agent/user-id",
+                post(|peer: Option<ConnectInfo<SocketAddr>>| async move {
+                    if !peer.is_some_and(|ConnectInfo(a)| a.ip().is_loopback()) {
+                        return (StatusCode::FORBIDDEN, "non-loopback");
+                    }
+                    (StatusCode::OK, "user-id:ok")
+                }),
+            )
+            .route(
+                "/auth/pair",
+                post(|peer: Option<ConnectInfo<SocketAddr>>| async move {
+                    if !peer.is_some_and(|ConnectInfo(a)| a.ip().is_loopback()) {
+                        return (StatusCode::FORBIDDEN, "non-loopback");
+                    }
+                    (StatusCode::OK, "pair:ok")
+                }),
+            )
+            .layer(middleware::from_fn(
+                move |req: axum::http::Request<axum::body::Body>, next: Next| {
+                    let sessions = Arc::clone(&auth_sessions);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_string();
+                        let bearer = crate::server::auth::extract_bearer(req.headers());
+                        match crate::server::auth::authorize(
+                            &path,
+                            &method,
+                            bearer.as_deref(),
+                            None,
+                            durable,
+                            &sessions,
+                        ) {
+                            Ok(grant) => {
+                                let is_durable = matches!(
+                                    grant,
+                                    crate::server::auth::Grant::Durable
+                                );
+                                if crate::server::auth::requires_durable_owner(&method, &path)
+                                    && !is_durable
+                                {
+                                    return (StatusCode::FORBIDDEN, "durable-only")
+                                        .into_response();
+                                }
+                                next.run(req).await
+                            }
+                            Err(code) => (code, "unauthorized").into_response(),
+                        }
+                    }
+                },
+            ));
+
+        // Bind both LocalApi (Unix socket) and TCP listener (old client) on the same router.
+        let (tx, rx) = watch::channel(false);
+        let mut api = LocalApi::bind(dir.path(), rx).expect("bind local");
+        let LocalEndpoint::Unix(sock) = api.endpoint().clone() else {
+            panic!("expected unix");
+        };
+        api.publish_router(router.clone());
+
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind tcp");
+        let tcp_addr = tcp_listener.local_addr().expect("addr");
+        let tcp_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                tcp_listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn send_unix(
+            sock: &Path,
+            method: &str,
+            uri: &str,
+            host: &str,
+            token: Option<&str>,
+        ) -> (u16, String) {
+            let stream = tokio::net::UnixStream::connect(sock)
+                .await
+                .expect("connect unix");
+            let (read_half, mut write_half) = stream.into_split();
+            let auth = token
+                .map(|t| format!("Authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "{method} {uri} HTTP/1.1\r\nHost: {host}\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            write_half.write_all(req.as_bytes()).await.expect("write");
+            write_half.flush().await.expect("flush");
+            let mut reader = BufReader::new(read_half);
+            read_http_response(&mut reader).await
+        }
+
+        let host = tcp_addr.to_string();
+
+        // /health is open and receives loopback ConnectInfo detail.
+        let (st, body) = send_unix(&sock, "GET", "/health", &host, None).await;
+        assert_eq!(st, 200);
+        assert_eq!(body, "health:loopback=true");
+
+        // No token and wrong token get 401 on /status even over the Unix socket.
+        let (st, _) = send_unix(&sock, "GET", "/status", &host, None).await;
+        assert_eq!(st, 401);
+        let (st, _) = send_unix(&sock, "GET", "/status", &host, Some("wrong-token")).await;
+        assert_eq!(st, 401);
+
+        // Durable token passes /status with Host preserved and passes locality-gated POST /agent/user-id.
+        let (st, body) = send_unix(&sock, "GET", "/status", &host, Some(durable)).await;
+        assert_eq!(st, 200);
+        assert_eq!(body, format!("status:host={host}:loopback=true"));
+        let (st, body) = send_unix(&sock, "POST", "/agent/user-id", &host, Some(durable)).await;
+        assert_eq!(st, 200);
+        assert_eq!(body, "user-id:ok");
+
+        // Session token works on /status but is refused (403) on durable-only POST /agent/user-id.
+        let (st, _) = send_unix(&sock, "GET", "/status", &host, Some(&session_tok)).await;
+        assert_eq!(st, 200);
+        let (st, _) = send_unix(&sock, "POST", "/agent/user-id", &host, Some(&session_tok)).await;
+        assert_eq!(st, 403);
+
+        // Browser pairing passes the loopback locality gate on the socket.
+        let (st, body) = send_unix(&sock, "POST", "/auth/pair", &host, None).await;
+        assert_eq!(st, 200);
+        assert_eq!(body, "pair:ok");
+
+        // Old client talking directly over TCP with the durable token still works.
+        let mut tcp_stream = tokio::net::TcpStream::connect(tcp_addr)
+            .await
+            .expect("connect tcp");
+        let req = format!(
+            "GET /status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {durable}\r\nConnection: close\r\n\r\n"
+        );
+        tcp_stream.write_all(req.as_bytes()).await.expect("write");
+        tcp_stream.flush().await.expect("flush");
+        let (r, _w) = tcp_stream.into_split();
+        let mut reader = BufReader::new(r);
+        let (st, body) = read_http_response(&mut reader).await;
+        assert_eq!(st, 200);
+        assert_eq!(body, format!("status:host={host}:loopback=true"));
+
+        tcp_task.abort();
+        let _ = tx.send(true);
+        assert!(api.drain().await);
     }
 }

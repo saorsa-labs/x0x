@@ -1620,7 +1620,8 @@ mod tests {
     fn daemon_client_debug_redacts_api_token() {
         let secret = "super-secret-daemon-token-98765";
         let client_with_token = DaemonClient {
-            client: reqwest::Client::new(),
+            transport: Transport::tcp(reqwest::Client::new(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(reqwest::Client::new(), None),
             base_url: "http://127.0.0.1:18100".to_string(),
             format: OutputFormat::Json,
             api_token: Some(secret.to_string()),
@@ -1638,7 +1639,8 @@ mod tests {
         );
 
         let client_without_token = DaemonClient {
-            client: reqwest::Client::new(),
+            transport: Transport::tcp(reqwest::Client::new(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(reqwest::Client::new(), None),
             base_url: "http://127.0.0.1:18100".to_string(),
             format: OutputFormat::Text,
             api_token: None,
@@ -2157,11 +2159,13 @@ mod tests {
     /// `POST /direct/send` gets the longer timeout.
     #[test]
     fn issue2376_direct_send_post_uses_its_own_timeout() {
+        let http = reqwest::Client::builder()
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .build()
+            .expect("client");
         let client = DaemonClient {
-            client: reqwest::Client::builder()
-                .timeout(DEFAULT_REQUEST_TIMEOUT)
-                .build()
-                .expect("client"),
+            transport: Transport::tcp(http.clone(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(http, None),
             base_url: "http://127.0.0.1:1".into(),
             format: OutputFormat::Json,
             api_token: None,
@@ -2205,7 +2209,8 @@ mod tests {
     #[tokio::test]
     async fn direct_send_202_queued_is_returned_as_non_error() {
         let client = DaemonClient {
-            client: reqwest::Client::new(),
+            transport: Transport::tcp(reqwest::Client::new(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(reqwest::Client::new(), None),
             base_url: "http://127.0.0.1:1".into(),
             format: OutputFormat::Json,
             api_token: None,
@@ -2230,11 +2235,13 @@ mod tests {
 
     #[test]
     fn file_control_posts_use_direct_send_timeout() {
+        let http = reqwest::Client::builder()
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .build()
+            .expect("client");
         let client = DaemonClient {
-            client: reqwest::Client::builder()
-                .timeout(DEFAULT_REQUEST_TIMEOUT)
-                .build()
-                .expect("client"),
+            transport: Transport::tcp(http.clone(), Some(DEFAULT_REQUEST_TIMEOUT)),
+            upgrade_transport: Transport::tcp(http, None),
             base_url: "http://127.0.0.1:1".into(),
             format: OutputFormat::Json,
             api_token: None,

@@ -7571,11 +7571,8 @@ impl UninstallHost for RealUninstallHost {
                     .as_ref()
                     .and_then(|t| t.get("data_dir"))
                     .and_then(|v| v.as_str())
-                    .map(PathBuf::from);
-                x0x_api::daemon_paths::DaemonConfigPaths {
-                    instance_name,
-                    data_dir,
-                }
+                    .map(ToOwned::to_owned);
+                (instance_name, data_dir)
             },
         );
         commands::lifecycle::stop_instance_dir(&instance_dir).await

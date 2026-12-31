@@ -19,7 +19,6 @@ use super::user_id::{
     daemon_alive, daemon_listening_in_data_dir, registered_daemon_probes, require_daemon_probes,
     resolve_daemon_data_dir, DaemonProbes, RotateLock,
 };
-use crate::cli::{DaemonClient, OutputFormat};
 
 /// Files that link an install to its owner, in the order they are moved.
 /// `owner.json` goes first: if a move fails and cannot be undone, a key with
@@ -822,12 +821,15 @@ impl UnlinkHost for RealUnlinkHost<'_> {
 
     async fn stop_daemon(&self) -> Result<()> {
         let timeout = STOP_POLL_INTERVAL.saturating_mul(STOP_POLL_ATTEMPTS as u32);
-        match (self.probes.request_stop)(&self.data_dir).await? {
-            super::user_id::StopOutcome::NotRunning => Ok(()),
-            super::user_id::StopOutcome::Asked(asked) => {
-                (self.probes.wait_stopped)(&self.data_dir, &asked, timeout).await
+        stop_daemon_with(&self.data_dir, &self.probes, STOP_POLL_ATTEMPTS, || async {
+            match (self.probes.request_stop)(&self.data_dir).await? {
+                super::user_id::StopOutcome::NotRunning => Ok(()),
+                super::user_id::StopOutcome::Asked(asked) => {
+                    (self.probes.wait_stopped)(&self.data_dir, &asked, timeout).await
+                }
             }
-        }
+        })
+        .await
     }
 
     async fn start_daemon(&self) -> Result<()> {
@@ -1406,7 +1408,9 @@ mod tests {
         supervisor_would_respawn: |_, _| false,
         live_pid: |_| None,
         instance_lock_held: |_| Ok(false),
-        request_stop: |_| Box::pin(async { Ok(super::user_id::StopOutcome::NotRunning) }),
+        request_stop: |_| {
+            Box::pin(async { Ok(crate::cli::commands::user_id::StopOutcome::NotRunning) })
+        },
         wait_stopped: |_, _, _| Box::pin(async { Ok(()) }),
     };
 

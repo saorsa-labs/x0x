@@ -21,10 +21,14 @@ use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
-use x0x_client::{DaemonClient, LocalSocketError, OutputFormat};
+#[cfg(windows)]
+use x0x_client::LocalSocketError;
+use x0x_client::{DaemonClient, OutputFormat};
 
 use crate::cli::commands::user_id::{StopAsked, StopMethod, StopOutcome};
-use crate::lifecycle::service::{live_instance_x0xd_pid, pid_is_live_x0xd};
+#[cfg(unix)]
+use crate::lifecycle::service::live_instance_x0xd_pid;
+use crate::lifecycle::service::pid_is_live_x0xd;
 use crate::server::InstanceLock;
 
 const WAIT_STOPPED_POLL: Duration = Duration::from_millis(100);

@@ -21,7 +21,7 @@ use crate::cli::commands::harness::{self, HookTarget, MigrateOutcome};
 use crate::cli::commands::recovery_io::{
     harden_process_memory, show_and_confirm_new_phrase, SecretPrompter, TtySecretPrompter,
 };
-use crate::cli::commands::{integrations, lifecycle, user_id};
+use crate::cli::commands::{integrations, user_id};
 use crate::cli::{DaemonClient, OutputFormat};
 use crate::lifecycle::service as daemon;
 use x0x_api::harness::{harness_bin_name_matches, is_executable_file};

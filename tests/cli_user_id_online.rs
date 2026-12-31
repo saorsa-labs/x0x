@@ -435,19 +435,21 @@ fn issue2416_cli_online_from_seed_stdin_uses_endpoint_and_sends_seed() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn issue2416_cli_online_from_seed_stdin_404_falls_back_with_same_seed() {
-    let home = tempfile::tempdir().expect("home");
+    let home = short_home();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _h = serve_mock_recording(
-        listener,
+    install_port_file(home.path(), addr);
+    serve_unix_mock_recording(
+        home.path(),
         "404 Not Found",
         "",
         std::sync::Arc::clone(&bodies),
     );
-    install_port_file(home.path(), addr);
+    let _keep_tcp = listener;
     let seed = "6b".repeat(32);
     let out = run_x0x_with_stdin(
         home.path(),
