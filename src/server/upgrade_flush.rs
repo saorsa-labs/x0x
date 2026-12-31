@@ -1372,6 +1372,7 @@ mod windows_control_channel_regressions {
 #[cfg(windows)]
 mod windows_exec_regressions {
     use super::*;
+    use crate::server::windows_pipe;
     use tokio::io::AsyncReadExt;
     use tokio::net::windows::named_pipe::ClientOptions;
 
@@ -1384,9 +1385,9 @@ mod windows_exec_regressions {
     #[tokio::test]
     async fn pipe_exchanges_bytes_and_keeps_a_pending_instance() {
         let (_dir, name) = unique_pipe();
-        let mut listener = windows_pipe::PipeListener::bind(&name).expect("bind");
+        let mut listener = windows_pipe::PipeListener::bind(&name, PIPE_SDDL).expect("bind");
         // first_pipe_instance: a second server cannot take the held name.
-        assert!(windows_pipe::PipeListener::bind(&name).is_err());
+        assert!(windows_pipe::PipeListener::bind(&name, PIPE_SDDL).is_err());
 
         let mut client = ClientOptions::new().open(&name).expect("first client");
         let mut server = tokio::time::timeout(Duration::from_secs(5), listener.accept())
@@ -1409,15 +1410,15 @@ mod windows_exec_regressions {
             .expect("accept in time")
             .expect("second accept");
         // The squatter refusal holds after instances were handed out.
-        assert!(windows_pipe::PipeListener::bind(&name).is_err());
+        assert!(windows_pipe::PipeListener::bind(&name, PIPE_SDDL).is_err());
     }
 
     #[tokio::test]
     async fn pipe_name_is_free_again_after_every_instance_closes() {
         let (_dir, name) = unique_pipe();
-        let listener = windows_pipe::PipeListener::bind(&name).expect("bind");
+        let listener = windows_pipe::PipeListener::bind(&name, PIPE_SDDL).expect("bind");
         drop(listener);
-        let _again = windows_pipe::PipeListener::bind(&name).expect("rebind");
+        let _again = windows_pipe::PipeListener::bind(&name, PIPE_SDDL).expect("rebind");
     }
 
     /// The real handler, driven through the pipe: a wrong API token is
@@ -1426,7 +1427,7 @@ mod windows_exec_regressions {
     async fn pipe_request_with_a_wrong_token_is_refused() {
         let (dir, name) = unique_pipe();
         let root = dir.path().canonicalize().expect("canonical root");
-        let mut listener = windows_pipe::PipeListener::bind(&name).expect("bind");
+        let mut listener = windows_pipe::PipeListener::bind(&name, PIPE_SDDL).expect("bind");
         let state = Arc::new(ControlContext {
             api_token: "owned fixture credential".into(),
             api_address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
