@@ -39,6 +39,7 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(45);
 // systemd units from `x0x autostart` restart after 5 seconds and launchd
 // throttles a respawn to 10; the rest is start-up time.
 const RESPAWN_WAIT: Duration = Duration::from_secs(30);
+const API_RIDER_TOKEN_REFUSAL: &str = "`--api` cannot be used with a local rider token; omit `--api` (or use `--name <instance>`) so the local rider token is never sent to another host or port";
 
 /// What `x0x setup` was asked to do.
 #[derive(Debug, Clone, Default)]
@@ -934,9 +935,7 @@ async fn rider_token_works(
     label: &str,
 ) -> Result<TokenCheck> {
     let Some(daemon_dir) = daemon_dir else {
-        bail!(
-            "`--api` cannot be used with a local rider token; omit `--api` (or use `--name <instance>`) so the local rider token is never sent to another host or port"
-        );
+        bail!("{API_RIDER_TOKEN_REFUSAL}");
     };
     if let Err(e) = load_rider_token(&host.data_dir, label) {
         return Ok(TokenCheck::Stale(e.to_string()));
@@ -1532,6 +1531,9 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
             );
         }
         return integrations::run_remove(&int_env, remove_tools, options.dry_run, runner, out);
+    }
+    if host.api.is_some() {
+        bail!("{API_RIDER_TOKEN_REFUSAL}");
     }
     let effective_interactive =
         integrations::validate_flags(&int_env, options, prompter.is_interactive())?;
@@ -2244,9 +2246,7 @@ async fn send_test_message(
     to: &str,
 ) -> Result<()> {
     let Some(daemon_dir) = daemon_dir else {
-        bail!(
-            "`--api` cannot be used with a local rider token; omit `--api` (or use `--name <instance>`) so the local rider token is never sent to another host or port"
-        );
+        bail!("{API_RIDER_TOKEN_REFUSAL}");
     };
     let open_rider = |label: &str| {
         RiderClient::open_local(
@@ -4983,6 +4983,39 @@ mod tests {
         assert!(
             rig.world.lock().unwrap().requests.is_empty(),
             "local rider.token must never be sent to an --api URL"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_override_is_refused_before_any_changes() {
+        let mut rig = rig(&["claude", "gemini"]).await;
+        rig.host.api = Some(rig.daemon.url.clone());
+        rig.world.lock().unwrap().requests.clear();
+
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&options, &mut Script::default()).await;
+        let err = result
+            .expect_err("setup must refuse --api before making any changes")
+            .to_string();
+        assert!(
+            err.contains("--api") && err.contains("local rider token"),
+            "unexpected error: {err}"
+        );
+        assert!(out.is_empty(), "expected no progress output, got: {out}");
+        assert!(
+            !rig.host.user_key.exists(),
+            "setup must not create user.key when refusing --api"
+        );
+        assert!(
+            !rig.host.data_dir.join("harnesses").exists(),
+            "setup must not enrol agents when refusing --api"
+        );
+        assert!(
+            rig.world.lock().unwrap().requests.is_empty(),
+            "setup must not send any daemon requests when refusing --api"
         );
     }
 }
