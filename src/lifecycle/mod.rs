@@ -8,6 +8,7 @@
 
 pub mod admin;
 pub(crate) mod cli_probes;
+pub(crate) mod handover;
 pub mod service;
 pub(crate) mod supervisor;
 

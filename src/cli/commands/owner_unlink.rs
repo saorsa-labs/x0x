@@ -821,11 +821,13 @@ impl UnlinkHost for RealUnlinkHost<'_> {
     }
 
     async fn stop_daemon(&self) -> Result<()> {
-        stop_daemon_with(&self.data_dir, &self.probes, STOP_POLL_ATTEMPTS, || async {
-            let client = DaemonClient::new(self.instance, None, OutputFormat::Text)?;
-            super::lifecycle::request_shutdown(&client).await
-        })
-        .await
+        let timeout = STOP_POLL_INTERVAL.saturating_mul(STOP_POLL_ATTEMPTS as u32);
+        match (self.probes.request_stop)(&self.data_dir).await? {
+            super::user_id::StopOutcome::NotRunning => Ok(()),
+            super::user_id::StopOutcome::Asked(asked) => {
+                (self.probes.wait_stopped)(&self.data_dir, &asked, timeout).await
+            }
+        }
     }
 
     async fn start_daemon(&self) -> Result<()> {
@@ -1404,6 +1406,8 @@ mod tests {
         supervisor_would_respawn: |_, _| false,
         live_pid: |_| None,
         instance_lock_held: |_| Ok(false),
+        request_stop: |_| Box::pin(async { Ok(super::user_id::StopOutcome::NotRunning) }),
+        wait_stopped: |_, _, _| Box::pin(async { Ok(()) }),
     };
 
     #[tokio::test(start_paused = true)]

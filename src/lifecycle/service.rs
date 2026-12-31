@@ -1469,7 +1469,7 @@ pub(crate) fn pid_is_live_x0xd(pid: u32) -> bool {
 
 /// Ask `pid` to shut down if it is a live x0xd process, so a recycled pid is
 /// never signalled.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn sigterm_live_x0xd(pid: u32) {
     if !pid_is_live_x0xd(pid) {
         return;
@@ -1479,6 +1479,18 @@ fn sigterm_live_x0xd(pid: u32) {
         // SIGTERM triggers x0xd's graceful shutdown handler.
         let _ = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
     }
+}
+
+pub(crate) use super::handover::{request_stop, wait_stopped};
+
+/// Resolve the daemon's data directory for `name`, honouring `config.toml`'s
+/// `data_dir` setting.
+pub(crate) fn resolve_instance_data_dir(name: Option<&str>) -> PathBuf {
+    crate::server::resolve_daemon_data_dir_in(
+        dirs::config_dir().as_deref(),
+        dirs::data_dir().as_deref(),
+        name,
+    )
 }
 
 pub(crate) async fn wait_for_x0xd_pid_exit(pid: Option<u32>, timeout: Duration) -> Result<()> {
@@ -1626,80 +1638,29 @@ fn start_linux_supervisor_after_stop_with(
 
 async fn stop_unsupervised_instance(
     name: Option<&str>,
-    unsupervised_pid: Option<u32>,
+    _unsupervised_pid: Option<u32>,
 ) -> Result<()> {
     const STOP_TIMEOUT: Duration = Duration::from_secs(15);
-    let mut requested_http_stop = false;
-    let mut uptime_before = None;
-    let mut old_client = None;
-
-    if let Some(base_url) = reachable_base_url(name).await? {
-        // An API override never gets the local token file. A configured data dir
-        // can make the two lookups differ, and then the token file belongs to
-        // another daemon.
-        let client = match DaemonClient::new(name, None, OutputFormat::Text) {
-            Ok(local) if local.base_url() == base_url => Ok(local),
-            _ => DaemonClient::new(name, Some(&base_url), OutputFormat::Text),
-        };
-        if let Ok(client) = client {
-            uptime_before = client
-                .get("/health")
-                .await
-                .ok()
-                .and_then(|v| v["uptime_secs"].as_u64());
-            if crate::cli::commands::lifecycle::request_shutdown(&client)
-                .await
-                .is_ok()
-            {
-                requested_http_stop = true;
-                old_client = Some(client);
-            }
+    let instance_dir = resolve_instance_data_dir(name);
+    match super::handover::request_stop(&instance_dir).await? {
+        crate::cli::commands::user_id::StopOutcome::NotRunning => Ok(()),
+        crate::cli::commands::user_id::StopOutcome::Asked(asked) => {
+            super::handover::wait_stopped(&instance_dir, &asked, STOP_TIMEOUT).await
         }
     }
+}
 
-    #[cfg(unix)]
-    if !requested_http_stop {
-        if let Some(pid) = unsupervised_pid {
-            sigterm_live_x0xd(pid);
-        }
+fn instance_not_running_error(name: Option<&str>, instance_dir: &Path) -> anyhow::Error {
+    match name {
+        Some(n) => anyhow::anyhow!(
+            "Named instance '{n}' is not running ({}). Start it with: x0x --name {n} start",
+            instance_dir.display()
+        ),
+        None => anyhow::anyhow!(
+            "Default instance 'x0x' is not running ({}). Start it with: x0x start",
+            instance_dir.display()
+        ),
     }
-    #[cfg(not(unix))]
-    let _ = requested_http_stop;
-
-    if unsupervised_pid.is_some() {
-        return wait_for_x0xd_pid_exit(unsupervised_pid, STOP_TIMEOUT).await;
-    }
-
-    if let Some(client) = old_client {
-        let asked = std::time::Instant::now();
-        let mut misses = 0;
-        loop {
-            if client.ensure_running().await.is_err() {
-                misses += 1;
-                if misses >= 2 {
-                    return Ok(());
-                }
-            } else {
-                misses = 0;
-                let now_uptime = client
-                    .get("/health")
-                    .await
-                    .ok()
-                    .and_then(|v| v["uptime_secs"].as_u64());
-                if let (Some(before), Some(now)) = (uptime_before, now_uptime) {
-                    if now + 3 < before + asked.elapsed().as_secs() {
-                        return Ok(());
-                    }
-                }
-            }
-            if asked.elapsed() >= STOP_TIMEOUT {
-                anyhow::bail!("unsupervised x0xd did not stop within 15 seconds");
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2155,26 +2116,23 @@ async fn execute_stop_plan(
             );
         }
         StopPlan::PlainShutdown { wait_for_exit } => {
-            let client = DaemonClient::new(name, None, format)?;
-            client.ensure_running().await?;
-            #[cfg(target_os = "linux")]
-            let snapshot =
-                crate::cli::commands::lifecycle::linux_stop_snapshot(&client, Some(instance_dir))
-                    .await;
-            crate::cli::commands::lifecycle::request_shutdown(&client).await?;
+            let _ = (old_pid, format);
+            let asked = match super::handover::request_stop(instance_dir).await? {
+                crate::cli::commands::user_id::StopOutcome::NotRunning => {
+                    return Err(instance_not_running_error(name, instance_dir));
+                }
+                crate::cli::commands::user_id::StopOutcome::Asked(asked) => asked,
+            };
             #[cfg(target_os = "linux")]
             {
-                let _ = (old_pid, wait_for_exit);
-                crate::cli::commands::lifecycle::wait_until_linux_daemon_gone(
-                    &client,
-                    Some(instance_dir),
-                    &snapshot,
-                )
-                .await?;
+                let _ = wait_for_exit;
+                super::handover::wait_stopped(instance_dir, &asked, Duration::from_secs(45))
+                    .await?;
             }
             #[cfg(not(target_os = "linux"))]
             if *wait_for_exit {
-                wait_for_x0xd_pid_exit(old_pid, Duration::from_secs(15)).await?;
+                super::handover::wait_stopped(instance_dir, &asked, Duration::from_secs(15))
+                    .await?;
             }
             if let Some(msg) = stop_message_for_plan(plan, name) {
                 println!("{msg}");
@@ -2182,9 +2140,13 @@ async fn execute_stop_plan(
             Ok(())
         }
         StopPlan::ShutdownWithRespawnWarning { .. } => {
-            let client = DaemonClient::new(name, None, format)?;
-            client.ensure_running().await?;
-            crate::cli::commands::lifecycle::request_shutdown(&client).await?;
+            let _ = format;
+            match super::handover::request_stop(instance_dir).await? {
+                crate::cli::commands::user_id::StopOutcome::NotRunning => {
+                    return Err(instance_not_running_error(name, instance_dir));
+                }
+                crate::cli::commands::user_id::StopOutcome::Asked(_) => {}
+            }
             if let Some(msg) = stop_message_for_plan(plan, name) {
                 println!("{msg}");
             }
@@ -4751,7 +4713,7 @@ fn linux_autostart_followup(
 /// Whether the Linux autostart fallback wait may stop waiting and start the
 /// unit: nothing answers `/health` any more and the instance lock is proven
 /// `Free`. An `Unknown` lock is not proof that the old daemon released it.
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 fn linux_autostart_fallback_done(
     health_ok: bool,
     lock: crate::cli::commands::lifecycle::LinuxLockState,
@@ -4809,20 +4771,10 @@ async fn linux_start_unit_and_wait(name: Option<&str>) -> Result<()> {
 /// starting the unit (#2660).
 #[cfg(target_os = "linux")]
 async fn linux_autostart_start_or_take_over(name: Option<&str>) -> Result<()> {
-    use crate::cli::commands::lifecycle::{
-        linux_instance_lock_state, linux_stop_snapshot, wait_until_linux_daemon_gone,
-    };
-
     let live = reachable_base_url(name).await?;
-    let instance_dir = Some(crate::server::resolve_daemon_data_dir_in(
-        dirs::config_dir().as_deref(),
-        dirs::data_dir().as_deref(),
-        name,
-    ));
+    let instance_dir = resolve_instance_data_dir(name);
     let supervised = if live.is_some() {
-        let lock_pid = instance_dir
-            .as_deref()
-            .and_then(crate::lifecycle::supervisor::read_live_lock_holder_pid);
+        let lock_pid = crate::lifecycle::supervisor::read_live_lock_holder_pid(&instance_dir);
         match probe_linux_supervisor_with(&RealAutostartHost, name, lock_pid) {
             LinuxSupervisorDecision::AlreadySupervised { .. } => Some(true),
             LinuxSupervisorDecision::Handover { .. } | LinuxSupervisorDecision::NotInstalled => {
@@ -4840,35 +4792,12 @@ async fn linux_autostart_start_or_take_over(name: Option<&str>) -> Result<()> {
         LinuxAutostartFollowup::StartUnit => linux_start_unit_and_wait(name).await,
         LinuxAutostartFollowup::TakeOverPlainDaemon => {
             println!("Stopping the running daemon so systemd can take it over");
-            match DaemonClient::new(name, None, OutputFormat::Text) {
-                Ok(client) => {
-                    let snapshot = linux_stop_snapshot(&client, instance_dir.as_deref()).await;
-                    crate::cli::commands::lifecycle::request_shutdown(&client).await?;
-                    wait_until_linux_daemon_gone(&client, instance_dir.as_deref(), &snapshot)
-                        .await
-                        .context("not starting x0xd.service")?;
-                }
-                Err(_) => {
-                    if let Some(base_url) = live.as_deref() {
-                        let client = DaemonClient::new(name, Some(base_url), OutputFormat::Text)?;
-                        crate::cli::commands::lifecycle::request_shutdown(&client).await?;
-                    }
-                    let deadline = std::time::Instant::now() + Duration::from_secs(45);
-                    loop {
-                        let lock = linux_instance_lock_state(instance_dir.as_deref());
-                        let health_ok = matches!(reachable_base_url(name).await, Ok(Some(_)));
-                        if linux_autostart_fallback_done(health_ok, lock) {
-                            break;
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            anyhow::bail!(
-                                "the running daemon did not exit within 45 seconds; not starting \
-                                 x0xd.service"
-                            );
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                }
+            if let crate::cli::commands::user_id::StopOutcome::Asked(asked) =
+                super::handover::request_stop(&instance_dir).await?
+            {
+                super::handover::wait_stopped(&instance_dir, &asked, Duration::from_secs(45))
+                    .await
+                    .context("not starting x0xd.service")?;
             }
             linux_start_unit_and_wait(name).await
         }

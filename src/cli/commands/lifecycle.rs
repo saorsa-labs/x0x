@@ -297,25 +297,78 @@ pub(crate) async fn wait_until_linux_daemon_gone(
     }
 }
 
+/// Stop a local `x0xd` daemon owning `instance_dir` through the registered
+/// handover probes (local socket/pipe first, then Unix `SIGTERM` or Windows
+/// gated handover), waiting on `instance.lock` until the daemon exits.
+///
+/// Idempotent: returns `Ok(())` when no daemon holds the lock.
+pub async fn stop_instance_dir(instance_dir: &Path) -> Result<()> {
+    let probes = super::user_id::require_daemon_probes(
+        super::user_id::registered_daemon_probes(),
+        "stop x0xd",
+    )?;
+    match (probes.request_stop)(instance_dir).await? {
+        super::user_id::StopOutcome::NotRunning => Ok(()),
+        super::user_id::StopOutcome::Asked(asked) => {
+            (probes.wait_stopped)(instance_dir, &asked, Duration::from_secs(15)).await
+        }
+    }
+}
+
+async fn stop_local_dir_strict(
+    instance_dir: &Path,
+    name: Option<&str>,
+    format: OutputFormat,
+) -> Result<()> {
+    let probes = super::user_id::require_daemon_probes(
+        super::user_id::registered_daemon_probes(),
+        "stop x0xd",
+    )?;
+    let asked = match (probes.request_stop)(instance_dir).await? {
+        super::user_id::StopOutcome::NotRunning => match name {
+            Some(n) => anyhow::bail!(
+                "Named instance '{n}' is not running ({}). Start it with: x0x --name {n} start",
+                instance_dir.display()
+            ),
+            None => anyhow::bail!(
+                "Default instance 'x0x' is not running ({}). Start it with: x0x start",
+                instance_dir.display()
+            ),
+        },
+        super::user_id::StopOutcome::Asked(asked) => asked,
+    };
+    #[cfg(target_os = "linux")]
+    let wait_timeout = LINUX_STOP_WAIT_TIMEOUT;
+    #[cfg(not(target_os = "linux"))]
+    let wait_timeout = Duration::from_secs(15);
+    (probes.wait_stopped)(instance_dir, &asked, wait_timeout).await?;
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::json!({ "ok": true, "status": "stopped" }));
+        }
+        OutputFormat::Text => println!("Daemon stopped"),
+    }
+    Ok(())
+}
+
 /// `x0x stop [--for-good]` for a local instance — runs `x0xd service stop`
 /// when a current `x0xd` is available so supervisor inspection and unloading
-/// reuse `src/lifecycle/service.rs`, falling back to HTTP `/shutdown` for plain
-/// `stop` when `x0xd` is absent or older.
+/// reuse `src/lifecycle/service.rs`, falling back to the local handover path
+/// for plain `stop` when `x0xd` is absent or older.
 pub async fn stop_local(
     data_dir_override: Option<&Path>,
     name: Option<&str>,
     format: OutputFormat,
     for_good: bool,
 ) -> Result<()> {
-    if data_dir_override.is_some() {
+    if let Some(dir) = data_dir_override.filter(|p| !p.as_os_str().is_empty()) {
         if for_good {
             anyhow::bail!(
                 "x0x stop --for-good does not manage a daemon specified with --data-dir; it unloads a \
                  supervisor on this machine. Drop --data-dir, or drop --for-good"
             );
         }
-        let client = DaemonClient::new_with_data_dir(name, None, data_dir_override, format)?;
-        return stop(&client).await;
+        return stop_local_dir_strict(dir, name, format).await;
     }
     let args = stop_args(name, format, for_good);
     if !for_good {
@@ -326,8 +379,8 @@ pub async fn stop_local(
                 }
             }
         }
-        let client = DaemonClient::new(name, None, format)?;
-        return stop(&client).await;
+        let dir = super::user_id::resolve_daemon_data_dir(name);
+        return stop_local_dir_strict(&dir, name, format).await;
     }
     run_x0xd(args).await
 }

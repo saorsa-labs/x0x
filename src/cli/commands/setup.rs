@@ -39,7 +39,6 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(45);
 // systemd units from `x0x autostart` restart after 5 seconds and launchd
 // throttles a respawn to 10; the rest is start-up time.
 const RESPAWN_WAIT: Duration = Duration::from_secs(30);
-const UPTIME_SLACK_SECS: u64 = 3;
 
 /// What `x0x setup` was asked to do.
 #[derive(Debug, Clone, Default)]
@@ -417,40 +416,46 @@ impl DaemonControl for LocalDaemon {
             }
             bail!("setup does not restart a daemon that is named with --api");
         }
-        let old = self.client()?;
-        let instance_dir = old.instance_dir().map(Path::to_path_buf);
-        let old_pid = instance_dir
-            .as_deref()
-            .and_then(daemon::live_instance_x0xd_pid);
+        let instance_dir = daemon::resolve_instance_data_dir(self.instance.as_deref());
+        let old_pid = daemon::live_instance_x0xd_pid(&instance_dir);
         let has_supervisor =
-            daemon::has_installed_supervisor(self.instance.as_deref(), instance_dir.as_deref());
+            daemon::has_installed_supervisor(self.instance.as_deref(), Some(&instance_dir));
         let respawns = if has_supervisor {
             Some(true)
         } else {
-            instance_dir
-                .as_deref()
-                .and_then(daemon::respawns_after_exit)
+            daemon::respawns_after_exit(&instance_dir)
         };
         let strategy = choose_setup_restart_strategy(has_supervisor, respawns);
         if strategy == SetupRestartStrategy::InstalledSupervisor {
-            daemon::preflight_installed_supervisor(
-                self.instance.as_deref(),
-                instance_dir.as_deref(),
-            )?;
+            daemon::preflight_installed_supervisor(self.instance.as_deref(), Some(&instance_dir))?;
         }
-        let uptime_before = uptime_secs(&old).await;
-        let asked = Instant::now();
-        lifecycle::request_shutdown(&old)
+        match daemon::request_stop(&instance_dir)
             .await
-            .context("the daemon refused the shutdown request")?;
-        wait_until_gone(&old, uptime_before, asked, &self.x0x).await?;
+            .context("the daemon refused the shutdown request")?
+        {
+            super::user_id::StopOutcome::NotRunning => {}
+            super::user_id::StopOutcome::Asked(asked) => {
+                daemon::wait_stopped(&instance_dir, &asked, DAEMON_STOP_TIMEOUT)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "the daemon did not stop within {} seconds. Stop it with `{} stop`, \
+                             start it with `{} start`, then run `{} setup` again.",
+                            DAEMON_STOP_TIMEOUT.as_secs(),
+                            self.x0x,
+                            self.x0x,
+                            self.x0x,
+                        )
+                    })?;
+            }
+        }
 
         match strategy {
             SetupRestartStrategy::InstalledSupervisor => {
                 daemon::wait_for_x0xd_pid_exit(old_pid, DAEMON_STOP_TIMEOUT).await?;
                 match daemon::start_installed_supervisor_after_stop(
                     self.instance.as_deref(),
-                    instance_dir.as_deref(),
+                    Some(&instance_dir),
                 ) {
                     daemon::SupervisorHandover::NotInstalled
                     | daemon::SupervisorHandover::StartFailed => {}
@@ -505,44 +510,6 @@ fn choose_setup_restart_strategy(
         SetupRestartStrategy::PassiveRespawnThenSpawn
     } else {
         SetupRestartStrategy::SpawnBackground
-    }
-}
-
-async fn uptime_secs(client: &DaemonClient) -> Option<u64> {
-    client.get("/health").await.ok()?["uptime_secs"].as_u64()
-}
-
-/// Wait until the daemon that got the shutdown request no longer answers:
-/// either nothing answers, or a newer process already does.
-async fn wait_until_gone(
-    old: &DaemonClient,
-    uptime_before: Option<u64>,
-    asked: Instant,
-    x0x: &str,
-) -> Result<()> {
-    let mut misses = 0;
-    loop {
-        if old.ensure_running().await.is_err() {
-            misses += 1;
-            if misses >= 2 {
-                return Ok(());
-            }
-        } else {
-            misses = 0;
-            if let (Some(before), Some(now)) = (uptime_before, uptime_secs(old).await) {
-                if now + UPTIME_SLACK_SECS < before + asked.elapsed().as_secs() {
-                    return Ok(());
-                }
-            }
-        }
-        if asked.elapsed() >= DAEMON_STOP_TIMEOUT {
-            bail!(
-                "the daemon did not stop within {} seconds. Stop it with `{x0x} stop`, start \
-                 it with `{x0x} start`, then run `{x0x} setup` again.",
-                DAEMON_STOP_TIMEOUT.as_secs()
-            );
-        }
-        tokio::time::sleep(POLL).await;
     }
 }
 
