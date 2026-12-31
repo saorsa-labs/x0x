@@ -1478,9 +1478,9 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| Some(4242),
-                read_holder_pid: |_| Some(4242),
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| Some(4242),
+                read_holder_pid: |_: &Path| Some(4242),
                 pid_owner_uid: |_| Some(lock_uid),
                 kill_pid: move |pid| {
                     s.store(pid, Ordering::SeqCst);
@@ -1505,9 +1505,9 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(false),
-                find_live_x0xd_pid: |_| Some(4242),
-                read_holder_pid: |_| Some(4242),
+                is_lock_held: |_: &Path| Ok(false),
+                find_live_x0xd_pid: |_: &Path| Some(4242),
+                read_holder_pid: |_: &Path| Some(4242),
                 pid_owner_uid: |_| Some(lock_uid),
                 kill_pid: move |pid| {
                     s2.store(pid, Ordering::SeqCst);
@@ -1524,9 +1524,9 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| Some(7777),
-                read_holder_pid: |_| Some(7777),
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| Some(7777),
+                read_holder_pid: |_: &Path| Some(7777),
                 pid_owner_uid: |_| Some(lock_uid),
                 kill_pid: |_| panic!("must not signal replacement process"),
             },
@@ -1545,9 +1545,9 @@ mod tests {
             dir.path(),
             Some(9999),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| None,
-                read_holder_pid: |_| Some(9999),
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| None,
+                read_holder_pid: |_: &Path| Some(9999),
                 pid_owner_uid: |_| Some(lock_uid),
                 kill_pid: |_| panic!("must not signal"),
             },
@@ -1570,9 +1570,9 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| Some(4242),
-                read_holder_pid: |_| Some(4242),
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| Some(4242),
+                read_holder_pid: |_: &Path| Some(4242),
                 pid_owner_uid: |_| Some(lock_uid.wrapping_add(1)),
                 kill_pid: |_| panic!("must not signal process owned by another uid"),
             },
@@ -1584,9 +1584,9 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| Some(4242),
-                read_holder_pid: |_| Some(4242),
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| Some(4242),
+                read_holder_pid: |_: &Path| Some(4242),
                 pid_owner_uid: |_| None,
                 kill_pid: |_| panic!("must not signal process with unverifiable uid"),
             },
@@ -1603,9 +1603,9 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| Some(4242),
-                read_holder_pid: |_| Some(4242),
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| Some(4242),
+                read_holder_pid: |_: &Path| Some(4242),
                 pid_owner_uid: |_| Some(lock_uid),
                 kill_pid: move |pid| {
                     s.store(pid, Ordering::SeqCst);
@@ -1638,9 +1638,9 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| Some(4242),
-                read_holder_pid: |_| None,
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| Some(4242),
+                read_holder_pid: |_: &Path| None,
                 pid_owner_uid: |_| Some(lock_uid),
                 kill_pid: |_| panic!("must not signal when recorded pid disappeared"),
             },
@@ -1656,8 +1656,8 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: move |_| {
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: move |_: &Path| {
                     std::fs::write(&lock_path_bg, "").expect("clear lock pid");
                     Some(4242)
                 },
@@ -1734,9 +1734,9 @@ mod tests {
             dir.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| Some(4242),
-                read_holder_pid: |_| Some(4242),
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| Some(4242),
+                read_holder_pid: |_: &Path| Some(4242),
                 pid_owner_uid: |_| Some(euid),
                 kill_pid: |_| panic!("must not signal via symlink lock"),
             },
@@ -1751,9 +1751,9 @@ mod tests {
             dir2.path(),
             Some(4242),
             UnixHandoverOps {
-                is_lock_held: |_| Ok(true),
-                find_live_x0xd_pid: |_| Some(4242),
-                read_holder_pid: |_| Some(4242),
+                is_lock_held: |_: &Path| Ok(true),
+                find_live_x0xd_pid: |_: &Path| Some(4242),
+                read_holder_pid: |_: &Path| Some(4242),
                 pid_owner_uid: |_| Some(euid),
                 kill_pid: |_| panic!("must not signal via non-regular lock"),
             },
@@ -1826,7 +1826,7 @@ mod tests {
                 dir.path(),
                 UnixHandoverOps {
                     is_lock_held: InstanceLock::is_held,
-                    find_live_x0xd_pid: |_| Some(child_pid),
+                    find_live_x0xd_pid: |_: &Path| Some(child_pid),
                     read_holder_pid: read_lock_holder_pid,
                     pid_owner_uid: process_owner_uid,
                     kill_pid: send_sigterm,
@@ -1900,7 +1900,7 @@ mod tests {
                 dir.path(),
                 UnixHandoverOps {
                     is_lock_held: InstanceLock::is_held,
-                    find_live_x0xd_pid: |_| Some(child_pid),
+                    find_live_x0xd_pid: |_: &Path| Some(child_pid),
                     read_holder_pid: read_lock_holder_pid,
                     pid_owner_uid: process_owner_uid,
                     kill_pid: send_sigterm,
@@ -1976,7 +1976,7 @@ mod tests {
             dir.path(),
             UnixHandoverOps {
                 is_lock_held: InstanceLock::is_held,
-                find_live_x0xd_pid: |_| Some(self_pid),
+                find_live_x0xd_pid: |_: &Path| Some(self_pid),
                 read_holder_pid: read_lock_holder_pid,
                 pid_owner_uid: process_owner_uid,
                 kill_pid: move |pid| {
@@ -2040,7 +2040,7 @@ mod tests {
             &long_dir,
             UnixHandoverOps {
                 is_lock_held: InstanceLock::is_held,
-                find_live_x0xd_pid: |_| Some(self_pid),
+                find_live_x0xd_pid: |_: &Path| Some(self_pid),
                 read_holder_pid: read_lock_holder_pid,
                 pid_owner_uid: process_owner_uid,
                 kill_pid: move |pid| {
@@ -2104,7 +2104,7 @@ mod tests {
             refused_dir.path(),
             UnixHandoverOps {
                 is_lock_held: InstanceLock::is_held,
-                find_live_x0xd_pid: |_| Some(self_pid),
+                find_live_x0xd_pid: |_: &Path| Some(self_pid),
                 read_holder_pid: read_lock_holder_pid,
                 pid_owner_uid: process_owner_uid,
                 kill_pid: move |pid| {
