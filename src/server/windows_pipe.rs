@@ -51,10 +51,44 @@ impl Drop for Descriptor {
     }
 }
 
+/// Error from [`PipeListener::accept`], distinguishing peer-connect failures
+/// (where a fresh pending instance is already installed) from replacement
+/// instance creation failures (which must be backed off and bounded).
+#[derive(Debug)]
+pub(crate) enum PipeAcceptError {
+    /// Waiting for a client failed after a fresh replacement instance was
+    /// installed.
+    Connect(io::Error),
+    /// Creating the next instance failed. The prior instance was disconnected
+    /// and retired as a pipe-name anchor so it is never reused.
+    Create(io::Error),
+}
+
+impl std::fmt::Display for PipeAcceptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(err) => write!(f, "named pipe connect failed: {err}"),
+            Self::Create(err) => write!(f, "named pipe instance creation failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for PipeAcceptError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Connect(err) | Self::Create(err) => Some(err),
+        }
+    }
+}
+
 pub(crate) struct PipeListener {
     name: String,
     descriptor: Descriptor,
     server: NamedPipeServer,
+    /// Keeps a completed/failed instance alive only to retain pipe-name
+    /// ownership and its DACL while next-instance creation is retrying; never
+    /// passed to `connect()` or handed out again.
+    server_retired: bool,
 }
 
 impl PipeListener {
@@ -92,6 +126,7 @@ impl PipeListener {
             name: name.to_owned(),
             descriptor,
             server,
+            server_retired: false,
         })
     }
 
@@ -99,11 +134,46 @@ impl PipeListener {
     /// one is handed out, so the name is never unowned. A failed connect also
     /// replaces its instance, which may be broken (for example a client that
     /// closed first), so the accept loop can retry on a fresh pending instance.
-    pub(crate) async fn accept(&mut self) -> io::Result<NamedPipeServer> {
+    ///
+    /// If creating the next instance fails, the prior instance is disconnected
+    /// and retired instead of reused or dropped, preserving the pipe name and
+    /// owner-only DACL until a later `accept` creates a fresh instance.
+    pub(crate) async fn accept(&mut self) -> Result<NamedPipeServer, PipeAcceptError> {
+        self.accept_with(create).await
+    }
+
+    async fn accept_with<F>(
+        &mut self,
+        mut create_next: F,
+    ) -> Result<NamedPipeServer, PipeAcceptError>
+    where
+        F: FnMut(&str, &Descriptor, bool) -> io::Result<NamedPipeServer>,
+    {
+        if self.server_retired {
+            let next = create_next(&self.name, &self.descriptor, false)
+                .map_err(PipeAcceptError::Create)?;
+            // `next` already holds the pipe name before the retired handle drops.
+            self.server = next;
+            self.server_retired = false;
+        }
+
         let connected = self.server.connect().await;
-        let next = create(&self.name, &self.descriptor, false)?;
-        let current = std::mem::replace(&mut self.server, next);
-        connected.map(|()| current)
+        match create_next(&self.name, &self.descriptor, false) {
+            Ok(next) => {
+                let current = std::mem::replace(&mut self.server, next);
+                connected
+                    .map(|()| current)
+                    .map_err(PipeAcceptError::Connect)
+            }
+            Err(err) => {
+                // Dropping the last handle would release the pipe name to other
+                // users; disconnect any client and retain the handle as an
+                // unused anchor until a fresh replacement can be created.
+                let _ = self.server.disconnect();
+                self.server_retired = true;
+                Err(PipeAcceptError::Create(err))
+            }
+        }
     }
 }
 
@@ -143,4 +213,75 @@ pub(crate) fn process_creation_time() -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(creation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    #[tokio::test]
+    async fn failed_create_retires_instance_preserves_pipe_ownership_and_recovers() {
+        let name = format!(
+            r"\\.\pipe\x0x-test-pipe-retire-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let sddl = "D:P(A;;GA;;;OW)";
+        let mut listener = PipeListener::bind(&name, sddl).expect("bind");
+
+        let mut client1 = ClientOptions::new()
+            .read(true)
+            .write(true)
+            .open(&name)
+            .expect("open client1");
+
+        let err1 = listener
+            .accept_with(|_, _, _| Err(io::Error::from_raw_os_error(232)))
+            .await
+            .expect_err("injected create failure");
+        assert!(matches!(err1, PipeAcceptError::Create(_)));
+        assert!(
+            client1.write_all(b"stale").await.is_err(),
+            "retired instance must disconnect its prior client"
+        );
+        drop(client1);
+        assert!(
+            PipeListener::bind(&name, sddl).is_err(),
+            "pipe name must stay owned while server is retired even after client closes"
+        );
+
+        let err2 = listener
+            .accept_with(|_, _, _| Err(io::Error::other("still failing")))
+            .await
+            .expect_err("second injected create failure");
+        assert!(matches!(err2, PipeAcceptError::Create(_)));
+        assert!(
+            PipeListener::bind(&name, sddl).is_err(),
+            "pipe name must still stay owned after repeated create failure"
+        );
+
+        let accept_task = tokio::spawn(async move {
+            let server = listener.accept().await.expect("recover on fresh instance");
+            (listener, server)
+        });
+        tokio::task::yield_now().await;
+
+        let mut client2 = ClientOptions::new()
+            .read(true)
+            .write(true)
+            .open(&name)
+            .expect("open client2");
+        let (_listener, mut server2) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), accept_task)
+                .await
+                .expect("accept in time")
+                .expect("accept task join");
+
+        client2.write_all(b"fresh").await.expect("write client2");
+        let mut buf = [0_u8; 5];
+        server2.read_exact(&mut buf).await.expect("read server2");
+        assert_eq!(&buf, b"fresh");
+    }
 }

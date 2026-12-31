@@ -42,11 +42,23 @@ const PEER_REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
 #[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_ERROR_NO_DATA: i32 = 232;
+#[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_PIPE_BIND_RETRY_BUDGET: Duration = Duration::from_secs(2);
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_PIPE_BIND_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_PIPE_BIND_MAX_BACKOFF: Duration = Duration::from_millis(200);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_transient_peer_disconnect(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+    ) || err.raw_os_error() == Some(WINDOWS_ERROR_NO_DATA)
+}
 
 /// Disables vectored writes on [`tokio::net::UnixStream`] so Linux callers
 /// using default `SIGPIPE` stay on `send(..., MSG_NOSIGNAL)` instead of `writev(2)`.
@@ -808,6 +820,18 @@ async fn run_windows_accept_loop(
                             local_stop_rx.clone(),
                         ));
                     }
+                    Err(super::windows_pipe::PipeAcceptError::Connect(err))
+                        if is_windows_transient_peer_disconnect(&err) =>
+                    {
+                        tracing::debug!(
+                            %err,
+                            "transient peer disconnect before local API pipe accept"
+                        );
+                        // Yield so a burst of rapid early disconnects cannot
+                        // starve shutdown or active connections on the runtime.
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     Err(err) => {
                         accept_failures += 1;
                         if accept_failures >= ACCEPT_RETRIES {
@@ -1026,12 +1050,88 @@ mod windows_tests {
         let _ = tx2.send(true);
         assert!(api2.drain().await);
     }
+
+    #[tokio::test]
+    async fn windows_pipe_early_client_disconnects_do_not_exhaust_accept_loop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canonical = std::fs::canonicalize(dir.path()).expect("canon");
+        let api_name = windows_api_pipe_name(&canonical);
+
+        let (tx, rx) = watch::channel(false);
+        let mut api = LocalApi::bind(dir.path(), rx).expect("bind");
+        api.publish_router(Router::new().route("/ok", get(|| async { r#"{"ok":true}"# })));
+
+        let mut opened = 0_u32;
+        for _ in 0..(ACCEPT_RETRIES * 20) {
+            if opened > ACCEPT_RETRIES {
+                break;
+            }
+            if let Ok(client) = tokio::net::windows::named_pipe::ClientOptions::new()
+                .read(true)
+                .write(true)
+                .security_qos_flags(WINDOWS_PIPE_SECURITY_ANONYMOUS)
+                .open(&api_name)
+            {
+                drop(client);
+                opened += 1;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            opened > ACCEPT_RETRIES,
+            "expected > {ACCEPT_RETRIES} rapid opens, got {opened}"
+        );
+
+        let client = x0x_client::DaemonClient::new_in_instance_dir(
+            None,
+            None,
+            Some("tok"),
+            dir.path(),
+            x0x_client::OutputFormat::Json,
+        )
+        .expect("client");
+        let reply = client.get("/ok").await.expect("listener still alive");
+        assert_eq!(reply["ok"], true);
+
+        let _ = tx.send(true);
+        assert!(api.drain().await);
+    }
 }
 
 #[cfg(test)]
 mod retry_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn windows_transient_peer_disconnect_classification() {
+        assert!(is_windows_transient_peer_disconnect(&io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "aborted",
+        )));
+        assert!(is_windows_transient_peer_disconnect(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset",
+        )));
+        assert!(is_windows_transient_peer_disconnect(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        )));
+        assert!(is_windows_transient_peer_disconnect(
+            &io::Error::from_raw_os_error(WINDOWS_ERROR_NO_DATA),
+        ));
+
+        assert!(!is_windows_transient_peer_disconnect(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
+        assert!(!is_windows_transient_peer_disconnect(
+            &io::Error::from_raw_os_error(WINDOWS_ERROR_ACCESS_DENIED),
+        ));
+        assert!(!is_windows_transient_peer_disconnect(&io::Error::other(
+            "create failed",
+        )));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn retry_windows_pipe_bind_handles_transient_budget_non_denied_and_shutdown() {
