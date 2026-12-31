@@ -40912,6 +40912,27 @@ pub(in crate::server) async fn leave_group(
     .await
 }
 
+fn forget_success_response(
+    route_name: &str,
+    pending_request_open: bool,
+    cleanup_incomplete: &[CleanupItem],
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut body = serde_json::json!({
+        "ok": true,
+        "left": route_name,
+        "local_only": true,
+        "forgotten": true,
+    });
+    if pending_request_open {
+        body["pending_request_open"] = serde_json::json!(true);
+    }
+    if !cleanup_incomplete.is_empty() {
+        let items: Vec<&'static str> = cleanup_incomplete.iter().map(|i| i.as_str()).collect();
+        body["cleanup_incomplete"] = serde_json::json!(items);
+    }
+    (StatusCode::OK, Json(body))
+}
+
 async fn forget_local_group(
     state: &Arc<AppState>,
     route_id: &str,
@@ -40921,9 +40942,18 @@ async fn forget_local_group(
     now_ms: u64,
     excluded_stable: Option<String>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    enum ForgetLockVerify {
+        Retry,
+        Leave,
+        Forget,
+        Return((StatusCode, Json<serde_json::Value>)),
+    }
+
     let mut created_lock_keys: HashSet<String> = HashSet::new();
 
-    for attempt in 0..3usize {
+    #[cfg(test)]
+    let mut attempt = 0usize;
+    for _ in 0..3usize {
         let Some(stable_id) = ({
             let groups = state.named_groups.read().await;
             groups
@@ -41013,59 +41043,56 @@ async fn forget_local_group(
         }
 
         #[cfg(test)]
-        run_forget_alias_lock_hook(state, route_id, attempt);
+        {
+            run_forget_alias_lock_hook(state, route_id, attempt);
+            attempt += 1;
+        }
 
-        let (verified, preflight_action) = {
+        let verify = {
             let groups = state.named_groups.read().await;
-            let Some(route_info) = groups.get(route_id) else {
-                drop(groups);
+            match groups.get(route_id) {
+                None => ForgetLockVerify::Return(crate::server::not_found("group not found")),
+                Some(route_info) => {
+                    let current_stable = route_info.stable_group_id();
+                    let other_claimed = aliases_claimed_by_other_stables(&groups, current_stable);
+                    let current_aliases =
+                        collect_lock_aliases_for_stable(&groups, route_id, current_stable);
+                    let covers_all = current_stable == stable_id
+                        && current_aliases
+                            .iter()
+                            .filter(|alias| !other_claimed.contains(*alias))
+                            .all(|alias| held_keys.contains(alias));
+                    if !covers_all {
+                        ForgetLockVerify::Retry
+                    } else {
+                        match group_access::classify_delete_group(
+                            &groups,
+                            route_id,
+                            local_agent_hex,
+                            actor,
+                        ) {
+                            group_access::DeleteGroupAction::Leave => ForgetLockVerify::Leave,
+                            group_access::DeleteGroupAction::Forget => ForgetLockVerify::Forget,
+                            group_access::DeleteGroupAction::Refuse(resp) => {
+                                ForgetLockVerify::Return(resp)
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match verify {
+            ForgetLockVerify::Retry => {
                 drop(extra_guards);
                 drop(stable_guard);
                 drop(stable_lock);
                 if !created_lock_keys.is_empty() {
                     prune_idle_group_membership_locks(state, &created_lock_keys).await;
                 }
-                return crate::server::not_found("group not found");
-            };
-            let current_stable = route_info.stable_group_id();
-            let other_claimed = aliases_claimed_by_other_stables(&groups, current_stable);
-            let current_aliases =
-                collect_lock_aliases_for_stable(&groups, route_id, current_stable);
-            let covers_all = current_stable == stable_id
-                && current_aliases
-                    .iter()
-                    .filter(|alias| !other_claimed.contains(*alias))
-                    .all(|alias| held_keys.contains(alias));
-            if !covers_all {
-                (false, None)
-            } else {
-                let decision = match group_access::classify_delete_group(
-                    &groups,
-                    route_id,
-                    local_agent_hex,
-                    actor,
-                ) {
-                    group_access::DeleteGroupAction::Leave => Some(Ok(true)),
-                    group_access::DeleteGroupAction::Forget => Some(Ok(false)),
-                    group_access::DeleteGroupAction::Refuse(resp) => Some(Err(resp)),
-                };
-                (true, decision)
+                continue;
             }
-        };
-
-        if !verified {
-            let _ = attempt;
-            drop(extra_guards);
-            drop(stable_guard);
-            drop(stable_lock);
-            if !created_lock_keys.is_empty() {
-                prune_idle_group_membership_locks(state, &created_lock_keys).await;
-            }
-            continue;
-        }
-
-        match preflight_action {
-            Some(Ok(true)) => {
+            ForgetLockVerify::Leave => {
                 // Local seat became Active while locking; keep `stable_guard`
                 // and run the active-seat leave arm without dropping it.
                 drop(extra_guards);
@@ -41088,7 +41115,7 @@ async fn forget_local_group(
                 )
                 .await;
             }
-            Some(Err(resp)) => {
+            ForgetLockVerify::Return(resp) => {
                 drop(extra_guards);
                 drop(stable_guard);
                 drop(stable_lock);
@@ -41097,8 +41124,7 @@ async fn forget_local_group(
                 }
                 return resp;
             }
-            Some(Ok(false)) => {}
-            None => unreachable!(),
+            ForgetLockVerify::Forget => {}
         }
 
         let recovery_err = match group_recovery::forget_recovery_preflight(state, &stable_id).await
@@ -41250,21 +41276,7 @@ async fn forget_local_group(
             drop(stable_lock);
             prune_idle_group_membership_locks(state, captured_aliases.union(&created_lock_keys))
                 .await;
-            let mut body = serde_json::json!({
-                "ok": true,
-                "left": route_name,
-                "local_only": true,
-                "forgotten": true,
-            });
-            if pending_request_open {
-                body["pending_request_open"] = serde_json::json!(true);
-            }
-            if !cleanup_incomplete.is_empty() {
-                let items: Vec<&'static str> =
-                    cleanup_incomplete.iter().map(|i| i.as_str()).collect();
-                body["cleanup_incomplete"] = serde_json::json!(items);
-            }
-            return (StatusCode::OK, Json(body));
+            return forget_success_response(&route_name, pending_request_open, &cleanup_incomplete);
         }
 
         left_group_sweep::begin_group_leave_aliases(state, &captured_aliases);
@@ -41358,20 +41370,7 @@ async fn forget_local_group(
         prune_idle_group_membership_locks(state, captured_aliases.union(&created_lock_keys)).await;
         lifecycle_events::emit_group_forgotten(state, &stable_id, last_state_revision);
 
-        let mut body = serde_json::json!({
-            "ok": true,
-            "left": route_name,
-            "local_only": true,
-            "forgotten": true,
-        });
-        if pending_request_open {
-            body["pending_request_open"] = serde_json::json!(true);
-        }
-        if !cleanup_incomplete.is_empty() {
-            let items: Vec<&'static str> = cleanup_incomplete.iter().map(|i| i.as_str()).collect();
-            body["cleanup_incomplete"] = serde_json::json!(items);
-        }
-        return (StatusCode::OK, Json(body));
+        return forget_success_response(&route_name, pending_request_open, &cleanup_incomplete);
     }
 
     if !created_lock_keys.is_empty() {

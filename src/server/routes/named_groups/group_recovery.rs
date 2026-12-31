@@ -2078,10 +2078,6 @@ pub(super) fn held_back_outcome(
     }
 }
 
-/// #1570: `stable`'s group is placeheld and its authoritative record was
-/// not durable in the last legacy encode ([`legacy_store_view`]). Its
-/// legacy entry kept its last durable form, so a change to it made in that
-/// encode is not on disk.
 pub(super) enum ForgetRecoveryPreflight {
     Ok,
     NotRestored,
@@ -2231,6 +2227,10 @@ pub(super) async fn forget_group_recovery(
     cleanup_ok
 }
 
+/// #1570: `stable`'s group is placeheld and its authoritative record was
+/// not durable in the last legacy encode ([`legacy_store_view`]). Its
+/// legacy entry kept its last durable form, so a change to it made in that
+/// encode is not on disk.
 pub(super) fn is_held_back(state: &AppState, stable: &str) -> bool {
     with_placeheld(state, |placeheld| {
         placeheld
@@ -9306,6 +9306,62 @@ pub(in crate::server) async fn has_sidecar_in_memory_for_test(
         || inner.sidecar_status.contains_key(stable)
         || inner.subjects.contains_key(stable)
         || inner.revoke_pending.contains(stable)
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn has_active_ata_in_memory_for_test(
+    state: &AppState,
+    stable: &str,
+) -> bool {
+    state
+        .group_recovery
+        .inner
+        .lock()
+        .await
+        .sidecars
+        .get(stable)
+        .is_some_and(|body| body.active_ata.is_some())
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn has_sidecar_conflict_in_memory_for_test(
+    state: &AppState,
+    stable: &str,
+) -> bool {
+    state
+        .group_recovery
+        .inner
+        .lock()
+        .await
+        .sidecars
+        .get(stable)
+        .is_some_and(|body| body.attestation_conflict.is_some())
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn reseat_journal_phase_in_memory_for_test(
+    state: &AppState,
+    stable: &str,
+) -> Option<ReseatPhase> {
+    state
+        .group_recovery
+        .inner
+        .lock()
+        .await
+        .sidecars
+        .get(stable)
+        .and_then(|body| body.reseat_journal.as_ref().map(|j| j.phase))
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn reseat_journal_phase_on_disk_for_test(
+    state: &AppState,
+    stable: &str,
+) -> anyhow::Result<Option<ReseatPhase>> {
+    let path = sidecar_path(state, stable);
+    let bytes = tokio::fs::read(&path).await?;
+    let body = s3::decode_sidecar(&bytes).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(body.reseat_journal.map(|j| j.phase))
 }
 
 #[cfg(test)]
