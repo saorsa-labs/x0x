@@ -2758,6 +2758,8 @@ const PLANE_REVERIFY_TTL: Duration = Duration::from_secs(600);
 /// cross-plane peer as legacy. Retrying every 2s gives ~4 further chances
 /// inside the grace window, so legacy admission is reserved for peers that
 /// genuinely never speak the hello protocol.
+pub(crate) const PLANE_HELLO_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Shared refusal text when `require_plane_hello` blocks a direct send
 /// before the peer has cleared the plane hello handshake (issue #2528).
 pub(crate) const PLANE_HELLO_REQUIRED_ERR: &str =
@@ -2768,8 +2770,6 @@ pub(crate) const PLANE_HELLO_REQUIRED_ERR: &str =
 pub(crate) fn is_plane_hello_required_error(err: &NetworkError) -> bool {
     matches!(err, NetworkError::ConnectionFailed(msg) if msg.contains(PLANE_HELLO_REQUIRED_ERR))
 }
-
-pub(crate) const PLANE_HELLO_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Per-peer gossip-plane state, tracked only when plane isolation is
 /// configured (`NetworkConfig::network_id` is `Some`).
@@ -6267,35 +6267,8 @@ impl NetworkNode {
                     SeedPinVerdict::Unpinned => {}
                 }
 
-                // Issue #2528: enforce configured `pinned_bootstrap_peers` at
-                // the shared address-dial boundary for bootstrap dials, before
-                // cache writes, `note_peer_contact`, or `PeerConnected`, so an
-                // unpinned bootstrap peer is never persisted or sent our
-                // private `network_id` hello.
-                if origin == "bootstrap"
-                    && !bootstrap_pin_set_allows(
-                        &self.config.pinned_bootstrap_peers,
-                        peer_conn.peer_id.0,
-                    )
-                {
-                    warn!(
-                        "SECURITY: Bootstrap peer at {} has unexpected ID {:?} — not in pinned set",
-                        addr, peer_conn.peer_id
-                    );
-                    if let Some(cache) = &self.bootstrap_cache {
-                        cache.remove(&peer_conn.peer_id).await;
-                    }
-                    let _ = self
-                        .disconnect_with_reason(
-                            &peer_conn.peer_id,
-                            DisconnectReason::PolicyRejection,
-                        )
-                        .await;
-                    return Err(NetworkError::ConnectionFailed(format!(
-                        "Bootstrap peer at {addr} has unpinned ID {:?}",
-                        peer_conn.peer_id
-                    )));
-                }
+                self.enforce_bootstrap_pin_for_dial(addr, &peer_conn.peer_id, origin)
+                    .await?;
 
                 let rtt_ms = Self::measured_connection_rtt_ms(
                     &node,
@@ -6395,6 +6368,37 @@ impl NetworkNode {
         Ok(Some(peer_id))
     }
 
+    /// Enforce configured `pinned_bootstrap_peers` for bootstrap dials before
+    /// cache writes, `note_peer_contact`, or `PeerConnected`, so an unpinned
+    /// bootstrap peer is never persisted or sent our private `network_id`
+    /// hello (issue #2528).
+    async fn enforce_bootstrap_pin_for_dial(
+        &self,
+        addr: SocketAddr,
+        peer_id: &AntPeerId,
+        origin: &str,
+    ) -> NetworkResult<()> {
+        if origin == "bootstrap"
+            && !bootstrap_pin_set_allows(&self.config.pinned_bootstrap_peers, peer_id.0)
+        {
+            warn!(
+                "SECURITY: Bootstrap peer at {} has unexpected ID {:?} — not in pinned set",
+                addr, peer_id
+            );
+            if let Some(cache) = &self.bootstrap_cache {
+                cache.remove(peer_id).await;
+            }
+            let _ = self
+                .disconnect_with_reason(peer_id, DisconnectReason::PolicyRejection)
+                .await;
+            return Err(NetworkError::ConnectionFailed(format!(
+                "Bootstrap peer at {addr} has unpinned ID {:?}",
+                peer_id
+            )));
+        }
+        Ok(())
+    }
+
     /// Finish a skipped dial. ant-quic can open a connection x0x has not
     /// announced yet, so this still emits `PeerConnected`, as a dial that
     /// reuses the connection did.
@@ -6408,6 +6412,8 @@ impl NetworkNode {
         self.dial_gated_answered(node, peer_id, caller.origin)
             .await?;
         self.enforce_seed_pin_on_answered_id_dial(node, addr, peer_id, caller.origin)
+            .await?;
+        self.enforce_bootstrap_pin_for_dial(addr, peer_id, caller.origin)
             .await?;
         self.note_skipped_dial(node, peer_id, caller);
         self.note_observed_connection(node, peer_id, addr);
@@ -10512,7 +10518,7 @@ fn record_plane_cleared(cleared_at: &Arc<Mutex<HashMap<AntPeerId, Instant>>>, pe
     };
     let now = Instant::now();
     if map.len() >= 1024 {
-        map.retain(|_, at| now.duration_since(*at) < PLANE_HELLO_RETRY_INTERVAL);
+        map.retain(|_, at| now.duration_since(*at) < PLANE_REVERIFY_TTL);
     }
     map.insert(peer, now);
 }
@@ -11469,8 +11475,8 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
     async fn dial_bootstrap(&self, addr: SocketAddr) -> anyhow::Result<GossipPeerId> {
         // Address-only: no id pre-socket, so the #292 suppression gate is
         // connect_addr's post-handshake re-check of the answered id.
-        // Pinned bootstrap enforcement runs on configured seed dials via
-        // `NetworkNode::connect_bootstrap_addr` (issue #2528).
+        // Passes origin `"bootstrap"` so the shared address-dial boundary
+        // enforces `pinned_bootstrap_peers` on this path as well (issue #2528).
         let ant_peer_id = self
             .connect_addr_with_origin(addr, DialCaller::here("bootstrap"))
             .await
@@ -13557,6 +13563,50 @@ mod tests {
         let peer = test_ant_peer(11);
         assert!(should_send_plane_hello_reply(&replied_at, peer));
         assert!(!should_send_plane_hello_reply(&replied_at, peer));
+    }
+
+    #[test]
+    fn issue2528_record_plane_cleared_prunes_by_reverify_ttl() {
+        let cleared_at = Arc::new(Mutex::new(HashMap::new()));
+        let now = Instant::now();
+        let warm_peer = test_ant_peer(1);
+        let warm_age = PLANE_HELLO_RETRY_INTERVAL + Duration::from_secs(30);
+        let warm_at = now
+            .checked_sub(warm_age)
+            .expect("uptime must exceed warm age");
+        let expired_peer = test_ant_peer(2);
+        let expired_at = now.checked_sub(PLANE_REVERIFY_TTL + Duration::from_secs(1));
+
+        {
+            let mut map = cleared_at.lock().unwrap();
+            map.insert(warm_peer, warm_at);
+            if let Some(at) = expired_at {
+                map.insert(expired_peer, at);
+            }
+            let start = map.len() as u64 + 1;
+            for i in start..1025 {
+                let mut id = [0u8; 32];
+                id[..8].copy_from_slice(&i.to_le_bytes());
+                map.insert(ant_quic::PeerId(id), now);
+            }
+            assert!(map.len() >= 1024);
+        }
+
+        let new_peer = test_ant_peer(255);
+        record_plane_cleared(&cleared_at, new_peer);
+
+        let map = cleared_at.lock().unwrap();
+        assert!(
+            map.contains_key(&warm_peer),
+            "entry aged 2-600s must be retained by record_plane_cleared"
+        );
+        if expired_at.is_some() {
+            assert!(
+                !map.contains_key(&expired_peer),
+                "entry older than PLANE_REVERIFY_TTL must be pruned"
+            );
+        }
+        assert!(map.contains_key(&new_peer));
     }
 
     /// #1403 R2: the gate's drain of the lifecycle stream only removes
@@ -21258,6 +21308,51 @@ mod merge_peer_tests {
                 "rejected unpinned bootstrap peer must be policy-suppressed"
             );
             alice_bad.try_shutdown().await.unwrap();
+
+            let alice_existing_cfg = NetworkConfig {
+                bind_addr: Some(addr_of(4)),
+                network_id: Some(plane.to_string()),
+                pinned_bootstrap_peers: std::collections::HashSet::from([[0xEE; 32]]),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                ..NetworkConfig::default()
+            };
+            let alice_existing = NetworkNode::new(alice_existing_cfg, None, None)
+                .await
+                .unwrap();
+            let preconnected = alice_existing
+                .connect_addr(addr_of(2))
+                .await
+                .expect("non-bootstrap dial establishes pre-existing connection");
+            assert_eq!(preconnected, bob_peer);
+            assert!(
+                alice_existing
+                    .try_connection_generation(&bob_peer)
+                    .unwrap()
+                    .is_some(),
+                "pre-existing connection must be live before bootstrap check"
+            );
+            let err = alice_existing
+                .connect_bootstrap_addr(addr_of(2))
+                .await
+                .expect_err("already-connected unpinned bootstrap peer must be rejected");
+            assert!(
+                err.to_string().contains("unpinned ID"),
+                "unexpected already-connected connect_bootstrap_addr error: {err}"
+            );
+            assert!(
+                alice_existing
+                    .try_connection_generation(&bob_peer)
+                    .unwrap()
+                    .is_none(),
+                "rejected already-connected unpinned bootstrap peer must be disconnected"
+            );
+            assert!(
+                alice_existing.is_reconnect_suppressed(bob_peer.0),
+                "rejected already-connected unpinned bootstrap peer must be policy-suppressed"
+            );
+            alice_existing.try_shutdown().await.unwrap();
             bob.try_shutdown().await.unwrap();
         }
 
