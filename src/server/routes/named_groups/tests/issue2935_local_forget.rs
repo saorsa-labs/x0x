@@ -243,7 +243,8 @@ async fn state_matrix_on_gss_and_treekem_and_fail_closed_unknown_states() -> Res
     }
 
     // Fail-closed unknown cases
-    let fail_cases: Vec<(&str, Box<dyn Fn(&mut x0x::groups::GroupInfo)>)> = vec![
+    type GroupMutator = Box<dyn Fn(&mut x0x::groups::GroupInfo)>;
+    let fail_cases: Vec<(&str, GroupMutator)> = vec![
         (
             "state_unknown",
             Box::new({
