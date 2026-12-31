@@ -562,8 +562,8 @@ fn gui_spaces_community_hardening_invariants() {
         "Space detail must escape g.description"
     );
     assert!(
-        html.contains("esc(c.label||short(c.agent_id))"),
-        "Sidebar DM list must escape c.label"
+        html.contains("esc(agentDisplayName(c.agent_id,c,disc))"),
+        "Sidebar DM list must escape derived contact display_name"
     );
     // P0 Invite reuse: never cache single-use invites across clicks.
     assert!(
@@ -2850,6 +2850,7 @@ fn gui_push_events_replace_setinterval_polling() {
   vm.runInContext("SESSION_TOKEN='test-token';sessionExpired=false;",ctx);
 
   const origSignedPublicPoll=ctx.signedPublicPoll;
+  const origPollContacts=ctx.pollContacts;
   const origPollDiscovered=ctx.pollDiscovered;
   const origHydrateDm=ctx.hydrateDm;
   const origPollTransfers=ctx.pollTransfers;
@@ -3366,37 +3367,43 @@ fn gui_push_events_replace_setinterval_polling() {
   ctx.pollContacts=async()=>{calls.pollContacts++;};
   ctx.checkNewMachines=async()=>{calls.checkNewMachines++;};
 
-  // 17. Carbon 2: presence.online / presence.offline refresh S.get('discovered') and re-render People view.
+  // 17. Carbon 2 + #2977: presence.online / presence.offline refresh S.get('discovered')
+  // and S.get('contacts'); derived advertised names from GET /contacts persist across offline
+  // while stale discovered user grouping is removed.
   reset();
   const origApiDisc=ctx.api;
+  ctx.pollContacts=origPollContacts;
   ctx.pollDiscovered=origPollDiscovered;
-  ctx.pollContacts=async()=>{calls.pollContacts++;};
+  let contactsPayload=[{agent_id:ALICE,label:'',trust_level:'trusted',machines:[],display_name:ALICE.slice(0,8),name_source:'hex',name_conflict:false}];
   let discoveredPayload=[];
   ctx.api=async path=>{
+    if(path==='/contacts')return {ok:true,contacts:contactsPayload};
     if(path==='/agents/discovered')return {agents:discoveredPayload};
     return {ok:false};
   };
   const USER_ONE='u1'.repeat(16);
   S.set('view','people');
-  S.set('contacts',[{agent_id:ALICE,label:'',trust_level:'trusted',machines:[]}]);
+  S.set('contacts',contactsPayload);
   S.set('discovered',[]);
   peopleEl._lastPeopleHtml='';
   ctx.renderPeopleList();
-  assert(!peopleHtmlVal.includes('AliceOnline'),'initial People render has no discovered self_name');
+  assert(!peopleHtmlVal.includes('AliceOnline'),'initial People render has no advertised display_name');
 
+  contactsPayload=[{agent_id:ALICE,label:'',trust_level:'trusted',machines:[],display_name:'AliceOnline',name_source:'advertised',name_conflict:false}];
   discoveredPayload=[{agent_id:ALICE,user_id:USER_ONE,self_name:'AliceOnline'}];
   ctx.handleWsMsg({type:'presence.online',data:{agent_id:ALICE}});
   flushTimers();
   await flushMicrotasks();
-  assert(peopleHtmlVal.includes('AliceOnline'),'presence.online updates rendered People self_name');
+  assert(peopleHtmlVal.includes('AliceOnline'),'presence.online updates rendered People display_name');
   assert(peopleHtmlVal.includes('data-user-id="'+USER_ONE+'"'),'presence.online groups People row by discovered user_id');
 
   discoveredPayload=[];
   ctx.handleWsMsg({type:'presence.offline',data:{agent_id:ALICE}});
   flushTimers();
   await flushMicrotasks();
-  assert(!peopleHtmlVal.includes('AliceOnline'),'presence.offline clears stale discovered self_name in People');
+  assert(peopleHtmlVal.includes('AliceOnline'),'presence.offline preserves persisted advertised display_name from GET /contacts');
   assert(!peopleHtmlVal.includes('data-user-id="'+USER_ONE+'"'),'presence.offline removes stale user grouping');
+  ctx.pollContacts=async()=>{calls.pollContacts++;};
   ctx.pollDiscovered=async()=>{calls.pollDiscovered++;};
   ctx.api=origApiDisc;
 
@@ -5250,6 +5257,489 @@ const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
   assert.equal(hydrated[2].received_at_utc,undefined,'negative seen_at_ms does not backfill epoch or forged clock');
 
   console.log('PASS xx318_gui_forged_timestamps_and_transfer_fallbacks');
+})().catch(e=>{console.error(e);process.exit(1)});
+"##,
+    );
+}
+
+/// #2977 PR 2/2: Derived contact display names, hints, conflict/legacy marks,
+/// qualifiers, sorting, older-daemon & unknown-source fallbacks, roster cache
+/// preservation for non-contacts, @mention identifier discipline, and all
+/// GUI naming call sites.
+#[test]
+fn gui_contacts_autoname_display_hints_sorting_and_call_sites() {
+    run_gui_node_behavior(
+        "#2977 GUI derived contact display names, hints, sorting, and call sites",
+        r##"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  const el={
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],parentNode:null,title:'',
+    className:'',
+    classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){c.parentNode=this;this.children.push(c);return c},
+    remove(){if(this.parentNode){const i=this.parentNode.children.indexOf(this);if(i>=0)this.parentNode.children.splice(i,1);}},
+    focus(){},querySelector(){return null},querySelectorAll(){return []},
+    addEventListener(){},setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,clientHeight:0,
+  };
+  return el;
+}
+const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()};
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{
+    if(!els.has(id))els.set(id,makeEl(id));
+    return els.get(id);
+  };
+  const bodyEl=makeEl('body');
+  const store=new Map();
+  const storage={
+    get length(){return store.size},
+    key:i=>Array.from(store.keys())[i]||null,
+    getItem:k=>store.has(k)?store.get(k):null,
+    setItem:(k,v)=>store.set(k,String(v)),
+    removeItem:k=>store.delete(k),
+  };
+  const ctx=vm.createContext({
+    console,crypto,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      body:bodyEl,
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+  const currentSpaceMembers=vm.runInContext('currentSpaceMembers',ctx);
+
+  const mkId=n=>n.toString(16).padStart(2,'0').repeat(32);
+  const ME=mkId(0xee);
+  const ID_HEX_LOW=mkId(0x01); // starts with 01010101 — must still sort AFTER named contacts
+  const ID_USER_Z=mkId(0x02);
+  const ID_LEGACY_A=mkId(0x03);
+  const ID_ADV_A=mkId(0x04);
+  const ID_CARD_B=mkId(0x05);
+  const ID_GROUP_C=mkId(0x06);
+  const ID_OWN_M=mkId(0x07);
+  const ID_UNKNOWN_SRC=mkId(0x08);
+  const ID_NON_CONTACT=mkId(0x99);
+  const ID_OLDER_LABEL=mkId(0x10);
+  const ID_OLDER_SELF=mkId(0x11);
+  const ID_OLDER_HEX=mkId(0x12);
+
+  S.set('agentId',ME);
+  S.set('groups',[]);
+
+  const contacts=[
+    {agent_id:ID_HEX_LOW,label:'',trust_level:'known',identity_type:'Known',machines:[],display_name:ID_HEX_LOW.slice(0,8),name_source:'hex',name_conflict:false},
+    {agent_id:ID_USER_Z,label:'Zara',trust_level:'trusted',identity_type:'Trusted',machines:[],display_name:'Zara',name_source:'user_label',name_conflict:false},
+    {agent_id:ID_LEGACY_A,label:'AlanLegacy',trust_level:'known',identity_type:'Known',machines:[],display_name:'AlanLegacy',name_source:'legacy_label',name_conflict:true},
+    {agent_id:ID_ADV_A,label:'',trust_level:'known',identity_type:'Known',machines:[],display_name:'AaronAdv',name_source:'advertised',name_conflict:true,name_qualifier:'Owner One'},
+    {agent_id:ID_CARD_B,label:'BethCard',trust_level:'known',identity_type:'Known',machines:[],display_name:'BethCard',name_source:'card',name_conflict:false},
+    {agent_id:ID_GROUP_C,label:'',trust_level:'unknown',identity_type:'Anonymous',machines:[],display_name:'CarolGroup',name_source:'group',name_conflict:false},
+    {agent_id:ID_OWN_M,label:'',trust_level:'trusted',identity_type:'Pinned',machines:[{machine_id:'m1'}],display_name:'studio · 07070707',name_source:'own_machine',name_conflict:false},
+    {agent_id:ID_UNKNOWN_SRC,label:'',trust_level:'known',identity_type:'Known',machines:[],display_name:'DeltaFuture',name_source:'future_directory_v2',name_conflict:false},
+  ];
+  // Unverified discovered self_name on a hex contact must NOT override GET /contacts display_name.
+  S.set('discovered',[{agent_id:ID_HEX_LOW,self_name:'UnverifiedSpoof'}]);
+  S.set('contacts',contacts);
+
+  // 1. Sorting: user_label & legacy_label first (A->Z together), then other named sources by name, then hex by agent_id.
+  const sorted=[...contacts].sort(ctx.comparePeople).map(c=>c.agent_id);
+  assert.deepEqual(
+    sorted,
+    [ID_LEGACY_A,ID_USER_Z,ID_ADV_A,ID_CARD_B,ID_GROUP_C,ID_UNKNOWN_SRC,ID_OWN_M,ID_HEX_LOW],
+    'comparePeople sorts user_label & legacy_label first, then other named contacts by name, then hex'
+  );
+
+  // 2. People rows: buttons, hints, unconfirmed mark, conflict mark, qualifier, and spoof resistance.
+  S.set('view','people');
+  ctx.renderPeopleList();
+  const peopleHtml=getEl('people-list').innerHTML;
+  const rowHtml=aid=>{
+    const start=peopleHtml.indexOf(`<div class="agent-row" data-agent-id="${aid}"`);
+    assert(start>=0,'row exists for '+aid);
+    const next=peopleHtml.indexOf('<div class="agent-row"',start+1);
+    return next>=0?peopleHtml.slice(start,next):peopleHtml.slice(start);
+  };
+  assert(!peopleHtml.includes('UnverifiedSpoof'),'hex contact with derived metadata ignores unverified discovered self_name');
+  const hexRowSlice=rowHtml(ID_HEX_LOW);
+  assert(hexRowSlice.includes('data-action="name-contact"')&&hexRowSlice.includes('>Name this contact</button>'),'hex row shows Name this contact button');
+  assert(!hexRowSlice.includes('>Rename</button>'),'hex row does not show Rename');
+
+  const userRowSlice=rowHtml(ID_USER_Z);
+  assert(userRowSlice.includes('data-action="rename-contact"')&&userRowSlice.includes('>Rename</button>'),'user_label row shows Rename');
+  assert(!userRowSlice.includes('self-named')&&!userRowSlice.includes('unconfirmed')&&!userRowSlice.includes('name conflict'),'user_label row has no claim/conflict/unconfirmed badge');
+
+  const legacyRowSlice=rowHtml(ID_LEGACY_A);
+  assert(legacyRowSlice.includes('data-name-unconfirmed="true"')&&legacyRowSlice.includes('unconfirmed'),'legacy_label row shows unconfirmed mark');
+  assert(legacyRowSlice.includes('data-name-conflict="true"')&&legacyRowSlice.includes('name conflict'),'conflicting legacy_label row shows conflict mark');
+  assert(legacyRowSlice.includes('>Rename</button>'),'legacy_label row shows Rename');
+
+  const advRowSlice=rowHtml(ID_ADV_A);
+  assert(advRowSlice.includes('data-name-source="advertised"')&&advRowSlice.includes('self-named'),'advertised row shows self-named hint');
+  assert(advRowSlice.includes('data-name-qualifier')&&advRowSlice.includes('(Owner One)'),'advertised row shows name_qualifier');
+  assert(advRowSlice.includes('data-name-conflict="true"')&&advRowSlice.includes('name conflict'),'advertised row shows conflict mark');
+
+  const cardRowSlice=rowHtml(ID_CARD_B);
+  assert(cardRowSlice.includes('data-name-source="card"')&&cardRowSlice.includes('self-named'),'card row shows self-named hint');
+
+  const groupRowSlice=rowHtml(ID_GROUP_C);
+  assert(groupRowSlice.includes('data-name-source="group"')&&groupRowSlice.includes('named in group'),'group row shows named in group hint');
+
+  const ownRowSlice=rowHtml(ID_OWN_M);
+  assert(ownRowSlice.includes('studio · 07070707')&&ownRowSlice.includes('own machine'),'own_machine row shows display_name and own machine hint');
+
+  const unkRowSlice=rowHtml(ID_UNKNOWN_SRC);
+  assert(unkRowSlice.includes('DeltaFuture')&&unkRowSlice.includes('>Rename</button>'),'unknown name_source renders gracefully with Rename button');
+
+  // 3. Sidebar uses display_name from GET /contacts and conflict indicator.
+  ctx.renderSidebar();
+  const sbHtml=getEl('sb-dms').innerHTML;
+  assert(sbHtml.includes('AaronAdv')&&sbHtml.includes('CarolGroup')&&sbHtml.includes('studio · 07070707'),'sidebar renders derived display_name values');
+  assert(sbHtml.includes('name-conflict-dot'),'sidebar marks conflicting contact');
+
+  // 4. DM header: contact uses derived display_name + meta; non-contact STILL shows rosterNameCache.
+  S.set('view','dm');
+  S.set('dmTarget',ID_ADV_A);
+  const contactDmHtml=ctx.renderDm();
+  assert(contactDmHtml.includes('<h2 style="margin:0">AaronAdv</h2>'),'DM header for contact shows derived display_name');
+  assert(contactDmHtml.includes('self-named')&&contactDmHtml.includes('(Owner One)')&&contactDmHtml.includes('name conflict'),'DM header shows hint, qualifier, and conflict mark');
+
+  ctx.setRosterName(ID_NON_CONTACT,'RosterStranger');
+  S.set('dmTarget',ID_NON_CONTACT);
+  const nonContactDmHtml=ctx.renderDm();
+  assert(nonContactDmHtml.includes('<h2 style="margin:0">RosterStranger</h2>'),'DM header for non-contact keeps rosterNameCache name');
+  assert(!nonContactDmHtml.includes('data-action="rename-contact"'),'non-contact DM header does not show Rename');
+
+  // 5. Space senders: contact uses GET /contacts display_name; non-contact uses currentSpaceMembers / rosterNameCache.
+  currentSpaceMembers['g-test']={[ID_ADV_A]:'04040404',[ID_NON_CONTACT]:'SpaceRosterPeer'};
+  assert.equal(ctx.resolveSpaceSenderName('g-test',ID_ADV_A),'AaronAdv','space sender uses derived display_name for contact');
+  assert.equal(ctx.resolveSpaceSenderName('g-test',ID_HEX_LOW),ID_HEX_LOW.slice(0,8),'hex contact space sender uses GET /contacts display_name');
+  assert.equal(ctx.resolveSpaceSenderName('g-test',ID_NON_CONTACT),'SpaceRosterPeer','non-contact space sender keeps space roster name');
+  assert.equal(ctx.resolveSpaceSenderName('g-other',ID_NON_CONTACT),'RosterStranger','non-contact space sender falls back to rosterNameCache');
+
+  // 6. DM delivery state uses derived display_name for named contacts, generic fallback for hex, rosterNameCache for non-contact, and preserves UTC timestamps.
+  const chatBox=makeEl('dm-msgs');
+  S.set('dmTarget',ID_ADV_A);
+  ctx.appendChatMsg(chatBox,{id:'m1',text:'hi',sender_id:ME,own:true,timestamp:1798645440000,sent_at_utc:'2026-12-30T15:44:00.000Z',state:'pending_approval'});
+  assert(chatBox.children[0].innerHTML.includes('waiting for AaronAdv to approve'),'DM delivery state uses derived display_name');
+  assert(chatBox.children[0].innerHTML.includes('2026-12-30T15:44:00.000Z'),'DM message preserves sent_at_utc timestamp');
+
+  S.set('dmTarget',ID_HEX_LOW);
+  ctx.appendChatMsg(chatBox,{id:'m2',text:'hi2',sender_id:ME,own:true,timestamp:1798645441000,state:'pending_approval'});
+  assert(chatBox.children[1].innerHTML.includes('waiting for the recipient to approve'),'hex contact DM delivery state uses generic phrasing');
+
+  S.set('dmTarget',ID_NON_CONTACT);
+  ctx.appendChatMsg(chatBox,{id:'m3',text:'hi3',sender_id:ME,own:true,timestamp:1798645442000,state:'pending_approval'});
+  assert(chatBox.children[2].innerHTML.includes('waiting for RosterStranger to approve'),'non-contact DM delivery state keeps rosterNameCache');
+
+  // 7. File recipients use display_name, hints, qualifier, conflict, and keep capitalised trust.
+  const advFileLbl=ctx.fileRecipientLabel(contacts.find(c=>c.agent_id===ID_ADV_A));
+  assert(advFileLbl.includes('AaronAdv')&&advFileLbl.includes('Owner One')&&advFileLbl.includes('self-named')&&advFileLbl.includes('name conflict')&&advFileLbl.endsWith(' · Known'),'fileRecipientLabel includes derived name and marks');
+
+  // 8. New-machine toast uses display_name from GET /contacts.
+  const toasts=[];
+  ctx.toast=(msg,kind)=>toasts.push({msg,kind});
+  const machineResp=new Map([[ID_ADV_A,[{machine_id:'mach-1'}]]]);
+  S.set('contacts',[contacts.find(c=>c.agent_id===ID_ADV_A)]);
+  ctx.api=async path=>{
+    if(path==='/contacts/'+ID_ADV_A+'/machines')return {machines:machineResp.get(ID_ADV_A)||[]};
+    return {ok:true};
+  };
+  await ctx.checkNewMachines();
+  assert.equal(toasts.length,0,'first machine observation does not toast');
+  machineResp.set(ID_ADV_A,[{machine_id:'mach-1'},{machine_id:'mach-2'}]);
+  await ctx.checkNewMachines();
+  assert.equal(toasts.length,1,'second machine observation toasts');
+  assert(toasts[0].msg.startsWith('AaronAdv seen on new machine:'),'new-machine toast uses derived display_name');
+
+  // 9. Names are never identifiers: @mention click & autocomplete keep user_label or carry agent_id.
+  S.set('contacts',contacts);
+  const clickedDetails=[];
+  ctx.showAgentDetail=aid=>clickedDetails.push(aid);
+  ctx.mentionClick('Zara');
+  assert.deepEqual(clickedDetails,[ID_USER_Z],'mentionClick resolves user_label');
+  ctx.mentionClick('AaronAdv');
+  ctx.mentionClick('BethCard');
+  ctx.mentionClick('CarolGroup');
+  ctx.mentionClick('AlanLegacy');
+  assert.deepEqual(clickedDetails,[ID_USER_Z],'mentionClick ignores advertised/card/group/legacy derived names');
+  ctx.mentionClick(ID_ADV_A);
+  assert.deepEqual(clickedDetails,[ID_USER_Z,ID_ADV_A],'mentionClick resolves explicit agent_id');
+
+  S.set('view','dm');
+  const acEl=getEl('mention-ac');
+  ctx.showMentionAc('');
+  assert(acEl.innerHTML.includes(`data-token="Zara"`),'mention autocomplete keeps user_label token');
+  assert(acEl.innerHTML.includes(`data-token="${ID_ADV_A}"`)&&!acEl.innerHTML.includes(`data-token="AaronAdv"`),'mention autocomplete carries agent_id for advertised contact');
+  assert(acEl.innerHTML.includes(`data-token="${ID_CARD_B}"`)&&!acEl.innerHTML.includes(`data-token="BethCard"`),'mention autocomplete carries agent_id for card contact');
+
+  // 10. Older daemon fallback (no display_name, no name_source).
+  const oldContacts=[
+    {agent_id:ID_OLDER_HEX,label:'',trust_level:'known',machines:[]},
+    {agent_id:ID_OLDER_SELF,label:'',self_name:'OlderSelf',trust_level:'known',machines:[]},
+    {agent_id:ID_OLDER_LABEL,label:'OlderLabel',trust_level:'known',machines:[]},
+  ];
+  S.set('discovered',[]);
+  S.set('contacts',oldContacts);
+  assert.deepEqual(
+    [...oldContacts].sort(ctx.comparePeople).map(c=>c.agent_id),
+    [ID_OLDER_LABEL,ID_OLDER_SELF,ID_OLDER_HEX],
+    'older daemon contacts sort label -> self_name -> hex'
+  );
+  S.set('view','people');
+  getEl('people-list')._lastPeopleHtml='';
+  ctx.renderPeopleList();
+  const oldHtml=getEl('people-list').innerHTML;
+  assert(oldHtml.includes('OlderLabel')&&oldHtml.includes('OlderSelf'),'older daemon contacts render fallback names');
+  assert(oldHtml.includes(`data-action="name-contact" data-agent-id="${ID_OLDER_HEX}"`),'older daemon unnamed contact gets Name this contact button');
+
+  await settle();
+  console.log('PASS gui_contacts_autoname_display_hints_sorting_and_call_sites');
+})().catch(e=>{console.error(e);process.exit(1)});
+"##,
+    );
+}
+
+/// #2977 PR 2/2: Saving a contact name uses PATCH /contacts/:agent_id {label}
+/// (never POST), preserves trust, machines, and identity type, confirms legacy
+/// labels, clears labels back to derived sources, and HTML-escapes hostile
+/// display names, qualifiers, and unknown sources across every surface.
+#[test]
+fn gui_contacts_autoname_patch_save_and_escaping() {
+    run_gui_node_behavior(
+        "#2977 GUI PATCH save preservation and HTML escaping",
+        r##"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  const el={
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],parentNode:null,title:'',
+    className:'',
+    classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){c.parentNode=this;this.children.push(c);return c},
+    remove(){if(this.parentNode){const i=this.parentNode.children.indexOf(this);if(i>=0)this.parentNode.children.splice(i,1);}},
+    focus(){},querySelector(){return null},querySelectorAll(){return []},
+    addEventListener(){},setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,clientHeight:0,
+  };
+  return el;
+}
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{
+    if(!els.has(id))els.set(id,makeEl(id));
+    return els.get(id);
+  };
+  const bodyEl=makeEl('body');
+  const store=new Map();
+  const storage={
+    get length(){return store.size},
+    key:i=>Array.from(store.keys())[i]||null,
+    getItem:k=>store.has(k)?store.get(k):null,
+    setItem:(k,v)=>store.set(k,String(v)),
+    removeItem:k=>store.delete(k),
+  };
+  const ctx=vm.createContext({
+    console,crypto,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      body:bodyEl,
+      getElementById:getEl,
+      querySelector:sel=>sel==='.modal-overlay'?(bodyEl.children.find(c=>c.className==='modal-overlay')||null):null,
+      querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+
+  const HEX_ID='ab'.repeat(32);
+  const LEGACY_ID='cd'.repeat(32);
+  const XSS_ID='ef'.repeat(32);
+  S.set('agentId','00'.repeat(32));
+  S.set('groups',[]);
+  S.set('discovered',[]);
+
+  // Stateful mock contact store modeling PATCH /contacts/:agent_id semantics.
+  const backendContacts=new Map([
+    [HEX_ID,{
+      agent_id:HEX_ID,label:'',trust_level:'Trusted',identity_type:'Pinned',
+      machines:[{machine_id:'mach-pin-1',pinned:true,label:'Studio'}],
+      display_name:HEX_ID.slice(0,8),name_source:'hex',name_conflict:false,
+    }],
+    [LEGACY_ID,{
+      agent_id:LEGACY_ID,label:'OldBenName',trust_level:'Known',identity_type:'Trusted',
+      machines:[{machine_id:'mach-leg-1',pinned:false}],
+      display_name:'OldBenName',name_source:'legacy_label',name_conflict:true,
+    }],
+  ]);
+  const apiCalls=[];
+  ctx.api=async(path,opt)=>{
+    const method=(opt&&opt.method)||'GET';
+    const body=opt&&opt.body?JSON.parse(opt.body):null;
+    apiCalls.push({method,path,body});
+    if(method==='GET'&&path==='/contacts'){
+      return {ok:true,contacts:Array.from(backendContacts.values()).map(c=>({...c,machines:[...c.machines]}))};
+    }
+    if(method==='PATCH'&&path.startsWith('/contacts/')){
+      const aid=decodeURIComponent(path.slice('/contacts/'.length));
+      const existing=backendContacts.get(aid);
+      assert(existing,'PATCH targets an existing contact');
+      assert.deepEqual(Object.keys(body),['label'],'PATCH body sends only {label}');
+      const nextLabel=String(body.label||'').trim();
+      existing.label=nextLabel;
+      if(nextLabel){
+        existing.display_name=nextLabel;
+        existing.name_source='user_label';
+        existing.name_conflict=false;
+      }else{
+        existing.display_name=aid.slice(0,8);
+        existing.name_source='hex';
+      }
+      return {ok:true};
+    }
+    if(path.endsWith('/machines'))return {ok:true,machines:[]};
+    if(path.endsWith('/revocations'))return {ok:true,revocations:[]};
+    return {ok:false,error:'unexpected call '+method+' '+path};
+  };
+
+  S.set('view','people');
+  await ctx.pollContacts();
+  assert(getEl('people-list').innerHTML.includes(`data-action="name-contact" data-agent-id="${HEX_ID}"`),'initial hex row has Name this contact');
+
+  // 1. Blank submit on hex modal is rejected client-side without calling API.
+  ctx.openRenameContactModal(HEX_ID);
+  assert(bodyEl.children.length===1&&bodyEl.children[0].innerHTML.includes('Name this contact'),'modal opens for hex contact');
+  getEl('modal-contact-label').value='   ';
+  apiCalls.length=0;
+  const blankOk=await ctx.submitRenameContact(HEX_ID);
+  assert.equal(blankOk,false,'blank name on hex contact is rejected');
+  assert.equal(apiCalls.length,0,'blank hex submit does not call API');
+  assert.equal(getEl('modal-rename-error').style.display,'block','validation error shown');
+
+  // 2. Saving through PATCH keeps trust, machines, and identity type; never uses POST.
+  getEl('modal-contact-label').value='Alice Named';
+  const savedOk=await ctx.submitRenameContact(HEX_ID);
+  assert.equal(savedOk,true,'save succeeds');
+  assert.equal(apiCalls[0].method,'PATCH','saving uses PATCH, never POST');
+  assert.equal(apiCalls[0].path,'/contacts/'+HEX_ID,'PATCH targets /contacts/:agent_id');
+  assert.deepEqual(apiCalls[0].body,{label:'Alice Named'},'PATCH sends only {label}');
+  assert(!apiCalls.some(c=>c.method==='POST'),'never sends POST /contacts');
+  const updatedHex=S.get('contacts').find(c=>c.agent_id===HEX_ID);
+  assert.equal(updatedHex.display_name,'Alice Named');
+  assert.equal(updatedHex.name_source,'user_label');
+  assert.equal(updatedHex.trust_level,'Trusted','PATCH preserves trust_level');
+  assert.equal(updatedHex.identity_type,'Pinned','PATCH preserves identity_type');
+  assert.deepEqual(updatedHex.machines,[{machine_id:'mach-pin-1',pinned:true,label:'Studio'}],'PATCH preserves machines');
+  assert(getEl('people-list').innerHTML.includes(`data-action="rename-contact" data-agent-id="${HEX_ID}"`),'named row switches to Rename button');
+  assert(getEl('sb-dms').innerHTML.includes('Alice Named'),'sidebar updates immediately after PATCH');
+
+  // 3. Confirming a legacy_label through PATCH promotes it to user_label and clears unconfirmed + conflict.
+  apiCalls.length=0;
+  ctx.openRenameContactModal(LEGACY_ID);
+  const legacyModalHtml=bodyEl.children[bodyEl.children.length-1].innerHTML;
+  assert(legacyModalHtml.includes('value="OldBenName"'),'legacy_label modal pre-fills existing label');
+  getEl('modal-contact-label').value='OldBenName';
+  const legacyOk=await ctx.submitRenameContact(LEGACY_ID);
+  assert.equal(legacyOk,true,'confirming legacy label succeeds');
+  assert.equal(apiCalls[0].method,'PATCH');
+  const updatedLegacy=S.get('contacts').find(c=>c.agent_id===LEGACY_ID);
+  assert.equal(updatedLegacy.name_source,'user_label');
+  assert.equal(updatedLegacy.trust_level,'Known','PATCH preserves legacy contact trust');
+  assert.equal(updatedLegacy.identity_type,'Trusted','PATCH preserves legacy contact identity_type');
+  assert.equal(updatedLegacy.machines.length,1,'PATCH preserves legacy contact machines');
+  assert(!getEl('people-list').innerHTML.includes('data-name-unconfirmed="true"'),'unconfirmed badge disappears after confirmation');
+
+  // 4. Clearing a user_label sends PATCH {label:""} and falls back cleanly,
+  //    updating open DM header and open agent detail panel live.
+  S.set('view','dm');
+  S.set('dmTarget',HEX_ID);
+  S.set('detailType','agent');
+  S.set('detailData',{agentId:HEX_ID});
+  apiCalls.length=0;
+  const clearOk=await ctx.saveContactLabel(HEX_ID,'');
+  assert.equal(clearOk,true);
+  assert.equal(apiCalls[0].method,'PATCH');
+  assert.deepEqual(apiCalls[0].body,{label:''});
+  assert(getEl('dm-header').innerHTML.includes(`>${HEX_ID.slice(0,8)}</h2>`),'open DM header refreshes after PATCH');
+  assert(getEl('detail-content').innerHTML.includes(`data-action="name-contact" data-agent-id="${HEX_ID}"`),'open agent detail refreshes after PATCH');
+  S.set('view','people');
+  S.set('detailType',null);
+  S.set('detailData',null);
+  ctx.renderPeopleList();
+  assert(getEl('people-list').innerHTML.includes(`data-action="name-contact" data-agent-id="${HEX_ID}"`),'cleared contact returns to Name this contact');
+
+  // 5. HTML escaping across People row, sidebar, DM header, agent detail, file recipients, and rename modal.
+  const evilName='<img src=x onerror="evil(1)">';
+  const evilQual='"><script>alert(2)</script>';
+  const evilRoster='<b>roster</b><svg onload=3>';
+  const xssContact={
+    agent_id:XSS_ID,
+    label:evilName,
+    trust_level:'known',
+    identity_type:'Known',
+    machines:[],
+    display_name:evilName,
+    name_source:'advertised',
+    name_conflict:true,
+    name_qualifier:evilQual,
+  };
+  S.set('contacts',[xssContact]);
+  S.set('view','people');
+  getEl('people-list')._lastPeopleHtml='';
+  ctx.renderPeopleList();
+  const xssPeople=getEl('people-list').innerHTML;
+  assert(!xssPeople.includes('<img src=x')&&!xssPeople.includes('<script>'),'People row escapes display_name and name_qualifier');
+  assert(xssPeople.includes('&lt;img src=x')&&xssPeople.includes('&lt;script&gt;'),'People row keeps escaped text visible');
+
+  ctx.renderSidebar();
+  const xssSb=getEl('sb-dms').innerHTML;
+  assert(!xssSb.includes('<img src=x')&&!xssSb.includes('<script>'),'Sidebar escapes display_name and qualifier in text and title');
+
+  ctx.renderFileRecipientOptions();
+  const xssFileOpts=getEl('file-recipient').innerHTML;
+  assert(!xssFileOpts.includes('<img src=x')&&!xssFileOpts.includes('<script>'),'File recipient options escape display_name and qualifier');
+  assert(xssFileOpts.includes('&lt;img src=x')&&xssFileOpts.includes('&lt;script&gt;'),'File recipient options preserve escaped text');
+
+  S.set('view','dm');
+  S.set('dmTarget',XSS_ID);
+  const xssDm=ctx.renderDm();
+  assert(!xssDm.includes('<img src=x')&&!xssDm.includes('<script>'),'DM header escapes contact display_name and qualifier');
+
+  const NON_CONTACT_XSS='fe'.repeat(32);
+  ctx.setRosterName(NON_CONTACT_XSS,evilRoster);
+  S.set('dmTarget',NON_CONTACT_XSS);
+  const xssRosterDm=ctx.renderDm();
+  assert(!xssRosterDm.includes('<svg onload=3>')&&xssRosterDm.includes('&lt;svg onload=3&gt;'),'Non-contact DM header escapes rosterNameCache');
+
+  const detailEl=makeEl('detail-content');
+  ctx.renderAgentDetail(detailEl,{agentId:XSS_ID,contact:xssContact,disc:null});
+  assert(!detailEl.innerHTML.includes('<img src=x')&&!detailEl.innerHTML.includes('<script>'),'Agent detail escapes display_name and qualifier');
+
+  ctx.openRenameContactModal(XSS_ID);
+  const xssModal=bodyEl.children[bodyEl.children.length-1].innerHTML;
+  assert(!xssModal.includes('<img src=x')&&!xssModal.includes('<script>'),'Rename modal escapes hostile contact name');
+
+  console.log('PASS gui_contacts_autoname_patch_save_and_escaping');
 })().catch(e=>{console.error(e);process.exit(1)});
 "##,
     );
