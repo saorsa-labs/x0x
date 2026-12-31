@@ -47498,7 +47498,7 @@ pub(in crate::server) async fn spawn_secure_group_chat_listener(
                     }
                     // Run subscribe in a helper task so dropping the future on cancel
                     // cannot leak the refcount acquired before initialize_topic_peers.
-                    let (sub_tx, sub_rx) = tokio::sync::oneshot::channel();
+                    let (sub_tx, mut sub_rx) = tokio::sync::oneshot::channel();
                     let sub_agent = Arc::clone(&state_c.agent);
                     let sub_topic = topic;
                     tokio::spawn(async move {
@@ -47510,14 +47510,22 @@ pub(in crate::server) async fn spawn_secure_group_chat_listener(
                     let mut sub = tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut child_shutdown) => {
+                            sub_rx.close();
+                            if let Ok(Ok(sub)) = sub_rx.try_recv() {
+                                sub.close_and_unsubscribe().await;
+                            }
                             cleanup();
                             return;
                         }
                         () = cancel.cancelled() => {
+                            sub_rx.close();
+                            if let Ok(Ok(sub)) = sub_rx.try_recv() {
+                                sub.close_and_unsubscribe().await;
+                            }
                             cleanup();
                             return;
                         }
-                        res = sub_rx => match res {
+                        res = &mut sub_rx => match res {
                             Ok(Ok(sub)) => sub,
                             Ok(Err(_)) | Err(_) => {
                                 cleanup();
