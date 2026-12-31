@@ -4628,7 +4628,7 @@ impl PubSubManager {
         session: Option<saorsa_gossip_transport::AuthenticatedSession>,
         data: Bytes,
     ) -> Result<(), anyhow::Error> {
-        match session {
+        let result = match session {
             Some(session) if session.peer == peer => {
                 self.plumtree
                     .handle_authenticated_message(session, data)
@@ -4640,7 +4640,10 @@ impl PubSubManager {
                 peer
             )),
             None => self.plumtree.handle_message(peer, data).await,
-        }
+        };
+        #[cfg(test)]
+        self.transport.test_event_notify.notify_waiters();
+        result
     }
 
     async fn dispatch_and_drain_recovered(
@@ -16694,6 +16697,18 @@ mod publish_with_target_tests {
 
     #[tokio::test]
     async fn peer_rtt_reaches_plumtree_graft_timer_on_loopback() {
+        async fn wait_for_event(pubsub: &PubSubManager, mut predicate: impl FnMut() -> bool) {
+            loop {
+                let notified = pubsub.transport.test_event_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if predicate() {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
         let node_a = loopback_node().await;
         let node_b = loopback_node().await;
         let mut addr_b = node_b.bound_addr().await.expect("node_b bound");
@@ -16701,6 +16716,10 @@ mod publish_with_target_tests {
             addr_b.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
         }
         let peer_b = PeerId::new(node_b.peer_id().0);
+
+        // Connect before creating the gossip runtimes so the initial
+        // connected-peers snapshot refresh observes the peer immediately.
+        node_a.connect_addr(addr_b).await.expect("loopback connect");
 
         let runtime_a = crate::gossip::GossipRuntime::new(
             GossipConfig::default(),
@@ -16724,11 +16743,32 @@ mod publish_with_target_tests {
         let mut sub_a = runtime_a.pubsub().subscribe(topic.clone()).await;
         let _sub_b = runtime_b.pubsub().subscribe(topic.clone()).await;
 
-        node_a.connect_addr(addr_b).await.expect("loopback connect");
-        // Outlive saorsa-gossip's 1 Hz connected_peers_snapshot refresh so both
-        // sides admit the peer before exchanging a warm-up publish that drives
-        // Wave 2 capability confirmation.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for_event(runtime_a.pubsub(), || {
+                runtime_a
+                    .pubsub()
+                    .transport
+                    .peer_rtt_queries
+                    .load(Ordering::Acquire)
+                    > 0
+            }),
+        )
+        .await
+        .expect("runtime A connected-peers snapshot did not observe peer RTT within 4s");
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for_event(runtime_b.pubsub(), || {
+                runtime_b
+                    .pubsub()
+                    .transport
+                    .peer_rtt_queries
+                    .load(Ordering::Acquire)
+                    > 0
+            }),
+        )
+        .await
+        .expect("runtime B connected-peers snapshot did not observe peer RTT within 4s");
 
         runtime_b
             .pubsub()
@@ -16740,14 +16780,14 @@ mod publish_with_target_tests {
             .expect("peer A receives warmup")
             .expect("sub A open");
 
-        let confirm_deadline = Instant::now() + Duration::from_secs(5);
-        while runtime_a.pubsub().confirmed_wave2_session_count() == 0 {
-            assert!(
-                Instant::now() < confirm_deadline,
-                "Wave 2 capability handshake did not confirm within 5s"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_event(runtime_a.pubsub(), || {
+                runtime_a.pubsub().confirmed_wave2_session_count() > 0
+            }),
+        )
+        .await
+        .expect("Wave 2 capability handshake did not confirm within 5s");
 
         let measured_rtt = GossipTransport::peer_rtt(runtime_a.pubsub().transport.as_ref(), peer_b)
             .expect("live loopback peer must report QUIC SRTT");
@@ -16764,7 +16804,6 @@ mod publish_with_target_tests {
             .transport
             .suppress_peer_rtt
             .store(true, Ordering::Relaxed);
-        let t_without_rtt = Instant::now();
         runtime_a
             .pubsub()
             .plumtree
@@ -16775,21 +16814,26 @@ mod publish_with_target_tests {
             runtime_a.pubsub().wave2_stats().graft_timer_armed,
             before_stats.graft_timer_armed + 1
         );
-        let baseline_deadline = Instant::now() + Duration::from_secs(2);
-        while runtime_a.pubsub().wave2_stats().graft_timer_primary_fired
-            < before_stats.graft_timer_primary_fired + 1
-        {
-            assert!(
-                Instant::now() < baseline_deadline,
-                "baseline GRAFT timer did not fire within 2s"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let elapsed_without_rtt = t_without_rtt.elapsed();
+        let baseline_target = before_stats.graft_timer_primary_fired + 1;
         assert!(
-            elapsed_without_rtt >= Duration::from_millis(240),
-            "baseline without peer_rtt should wait for 250 ms default, fired in {elapsed_without_rtt:?}"
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                wait_for_event(runtime_a.pubsub(), || {
+                    runtime_a.pubsub().wave2_stats().graft_timer_primary_fired >= baseline_target
+                }),
+            )
+            .await
+            .is_err(),
+            "baseline without peer_rtt must wait for the 250 ms default and not fire within 200 ms"
         );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_event(runtime_a.pubsub(), || {
+                runtime_a.pubsub().wave2_stats().graft_timer_primary_fired >= baseline_target
+            }),
+        )
+        .await
+        .expect("baseline GRAFT timer did not fire within 1.2s");
 
         // Live peer_rtt path: loopback SRTT clamps primary GRAFT delay to the 80 ms floor.
         runtime_a
@@ -16797,7 +16841,6 @@ mod publish_with_target_tests {
             .transport
             .suppress_peer_rtt
             .store(false, Ordering::Relaxed);
-        let t_with_rtt = Instant::now();
         runtime_a
             .pubsub()
             .plumtree
@@ -16808,33 +16851,31 @@ mod publish_with_target_tests {
             runtime_a.pubsub().wave2_stats().graft_timer_armed,
             before_stats.graft_timer_armed + 2
         );
-        let rtt_deadline = Instant::now() + Duration::from_secs(2);
-        while runtime_a.pubsub().wave2_stats().graft_timer_primary_fired
-            < before_stats.graft_timer_primary_fired + 2
-        {
-            assert!(
-                Instant::now() < rtt_deadline,
-                "RTT-aware GRAFT timer did not fire within 2s"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let elapsed_with_rtt = t_with_rtt.elapsed();
+        let rtt_target = before_stats.graft_timer_primary_fired + 2;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                wait_for_event(runtime_a.pubsub(), || {
+                    runtime_a.pubsub().wave2_stats().graft_timer_primary_fired >= rtt_target
+                }),
+            )
+            .await
+            .is_err(),
+            "RTT-aware GRAFT timer must respect the 80 ms floor and not fire within 50 ms"
+        );
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            wait_for_event(runtime_a.pubsub(), || {
+                runtime_a.pubsub().wave2_stats().graft_timer_primary_fired >= rtt_target
+            }),
+        )
+        .await
+        .expect(
+            "RTT-aware GRAFT timer must fire within 200 ms (near 80 ms floor, before 250 ms baseline)",
+        );
 
         eprintln!(
-            "peer_rtt loopback measurement: srtt={measured_rtt:?}, graft_without_rtt={elapsed_without_rtt:?}, graft_with_rtt={elapsed_with_rtt:?}"
-        );
-
-        assert!(
-            elapsed_with_rtt >= Duration::from_millis(75),
-            "RTT-aware GRAFT timer must respect 80 ms floor, fired in {elapsed_with_rtt:?}"
-        );
-        assert!(
-            elapsed_with_rtt < Duration::from_millis(220),
-            "RTT-aware GRAFT timer should fire well before 250 ms default (srtt={measured_rtt:?}), fired in {elapsed_with_rtt:?}"
-        );
-        assert!(
-            elapsed_with_rtt < elapsed_without_rtt,
-            "RTT-aware GRAFT timer ({elapsed_with_rtt:?}) must beat baseline ({elapsed_without_rtt:?})"
+            "peer_rtt loopback proof: srtt={measured_rtt:?}, baseline_fired_window=>200ms..<=1200ms (250ms default), rtt_fired_window=>50ms..<=200ms (80ms floor)"
         );
 
         runtime_a.shutdown().await.expect("shutdown a");

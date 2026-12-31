@@ -55,6 +55,10 @@ pub(super) struct PubSubTransport {
     pub stalled_peers: Mutex<HashSet<PeerId>>,
     #[cfg(test)]
     pub(super) suppress_peer_rtt: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) peer_rtt_queries: AtomicU64,
+    #[cfg(test)]
+    pub(super) test_event_notify: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -89,6 +93,10 @@ impl PubSubTransport {
             stalled_peers: Mutex::new(HashSet::new()),
             #[cfg(test)]
             suppress_peer_rtt: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            peer_rtt_queries: AtomicU64::new(0),
+            #[cfg(test)]
+            test_event_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -198,6 +206,8 @@ impl GossipTransport for PubSubTransport {
         data: Bytes,
     ) -> anyhow::Result<()> {
         #[cfg(test)]
+        self.test_event_notify.notify_waiters();
+        #[cfg(test)]
         self.wait_remote_send_pause(&data).await;
         if postcard::take_from_bytes::<MessageHeader>(&data).is_ok_and(|(header, _)| {
             header.kind == MessageKind::Eager
@@ -247,7 +257,13 @@ impl GossipTransport for PubSubTransport {
         if self.suppress_peer_rtt.load(Ordering::Relaxed) {
             return None;
         }
-        self.network.peer_rtt(peer)
+        let rtt = self.network.peer_rtt(peer);
+        #[cfg(test)]
+        if rtt.is_some() {
+            self.peer_rtt_queries.fetch_add(1, Ordering::Release);
+            self.test_event_notify.notify_waiters();
+        }
+        rtt
     }
 
     async fn send_to_peer_guarded(
@@ -256,6 +272,8 @@ impl GossipTransport for PubSubTransport {
         stream: GossipStreamType,
         admit: saorsa_gossip_transport::SessionAdmission,
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.test_event_notify.notify_waiters();
         #[cfg(test)]
         if self
             .stalled_peers
