@@ -364,17 +364,24 @@ async fn a_member_forwards_between_members_that_share_no_link() {
                 mesh.nodes[n].subscribe(&store).await;
             }
         }
+        let case = format!("{participation:?} store_open={store_open}");
+        if !store_open {
+            // C learns the topic from a frame and seats its peers on the next
+            // periodic refresh.
+            mesh.nodes[A].publish(&store, b"first").await;
+            mesh.until("C gets the first frame", || {
+                mesh.frames_between(A, C, &store) > 0
+            })
+            .await;
+            mesh.nodes[C].manager.refresh_topic_peers().await;
+        }
         mesh.nodes[A].publish(&store, b"via-c").await;
-        mesh.until("B gets the frame through C", || {
+        mesh.until(&format!("B gets the frame through C, {case}"), || {
             mesh.nodes[B].has(&store, b"via-c")
         })
         .await;
         mesh.flush(C, STRANGER).await;
-        assert_eq!(
-            mesh.frames_between(C, STRANGER, &store),
-            0,
-            "{participation:?} store_open={store_open}"
-        );
+        assert_eq!(mesh.frames_between(C, STRANGER, &store), 0, "{case}");
         assert_eq!(mesh.nodes[C].stats().restricted_topics, 1);
     }
 }
@@ -440,6 +447,7 @@ async fn a_store_opened_before_the_roster_arrives_reaches_nobody() {
         (Some("eager".to_string()), None)
     );
     node.feed(&[node.agent(), agent], false).await;
+    node.manager.refresh_topic_peers().await;
     assert!(node.role(&store, peer(71)).is_some(), "now public");
     node.manager
         .replace_group_rosters_with_policy(Vec::new())
