@@ -9,11 +9,17 @@ use crate::identity::AgentId;
 use saorsa_gossip_types::{PeerId, TopicId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Topics that peers named in frames, as opposed to topics this node opened.
 const OBSERVED_TOPIC_CAP: usize = 4_096;
+
+tokio::task_local! {
+    /// The topic and sender of the frame in [`GroupDeliveryPolicy::as_foreign`].
+    static FOREIGN_FRAME: (TopicId, PeerId);
+}
 
 /// Who may receive the store topics of a non-public group.
 ///
@@ -74,7 +80,6 @@ pub struct GroupGossipRoster {
     pub stable_group_id: String,
     /// The group's metadata topic name.
     pub metadata_topic: String,
-    /// Active members.
     pub active_agents: Vec<AgentId>,
     /// Whether store topics may reach roster machines only.
     pub restricted: bool,
@@ -84,15 +89,15 @@ pub struct GroupGossipRoster {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[non_exhaustive]
 pub struct GroupDeliveryStats {
-    /// The mode in force.
     pub mode: GroupDelivery,
     /// Known store topics of restricted groups.
     pub restricted_topics: u64,
-    /// Opened store topics whose group is not on the roster feed.
+    /// Known store topics whose group is not on the roster feed.
     pub pending_topics: u64,
     /// Inbound frames and control operations refused from other peers.
     pub refused_inbound: u64,
-    /// Outbound sends blocked at the last check before the transport.
+    /// Outbound sends to other peers blocked, when planned or just before the
+    /// transport.
     pub blocked_outbound: u64,
     /// PRUNEs sent to peers whose EAGER frame was refused.
     pub prunes_sent: u64,
@@ -140,6 +145,16 @@ pub(crate) fn store_topic_group_id(name: &str) -> Option<&str> {
     (!id.is_empty() && !store.is_empty()).then_some(id)
 }
 
+fn frame_group_id(name: &[u8]) -> Option<&str> {
+    std::str::from_utf8(name)
+        .ok()
+        .and_then(store_topic_group_id)
+}
+
+fn foreign_frame() -> Option<(TopicId, PeerId)> {
+    FOREIGN_FRAME.try_with(|frame| *frame).ok()
+}
+
 /// The resolved roster of one group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GroupAdmission {
@@ -152,6 +167,19 @@ pub(crate) struct GroupAdmission {
 struct TopicEntry {
     group_id: String,
     opened: bool,
+    /// Looked up since the last sweep. saorsa-gossip looks a topic up before it
+    /// creates state for it, so an unused entry has no state on the way.
+    used: AtomicBool,
+}
+
+impl TopicEntry {
+    fn new(group_id: &str, opened: bool) -> Self {
+        Self {
+            group_id: group_id.to_string(),
+            opened,
+            used: AtomicBool::new(true),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -183,11 +211,34 @@ impl Table {
         }
     }
 
+    fn restricted(&self, group_id: &str) -> Option<&GroupAdmission> {
+        self.groups.get(group_id).filter(|group| group.restricted)
+    }
+
+    /// Whether the table holds `topic`. Keeps the entry through the next sweep.
+    fn touch(&self, topic: &TopicId) -> bool {
+        let entry = self.topics.get(topic);
+        if let Some(entry) = entry {
+            entry.used.store(true, Ordering::Relaxed);
+        }
+        entry.is_some()
+    }
+
     fn admits(&self, topic: &TopicId, peer: &PeerId) -> bool {
+        self.touch(topic);
         match self.rule(topic) {
             Rule::Open => true,
             Rule::Pending => false,
             Rule::Restricted(group) => group.machines.contains(peer),
+        }
+    }
+
+    fn admits_agent(&self, topic: &TopicId, agent: &AgentId) -> bool {
+        self.touch(topic);
+        match self.rule(topic) {
+            Rule::Open => true,
+            Rule::Pending => false,
+            Rule::Restricted(group) => group.agents.contains(agent),
         }
     }
 }
@@ -195,7 +246,6 @@ impl Table {
 /// What naming a topic did to the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Classified {
-    /// Nothing new.
     Unchanged,
     /// The topic is restricted or pending from now on. Peers that joined it
     /// earlier must be evicted.
@@ -226,6 +276,9 @@ impl GroupDeliveryPolicy {
 
     pub(crate) fn set_mode(&self, mode: GroupDelivery) {
         self.mode.store(mode as u8, Ordering::Release);
+        if !self.tracks() {
+            *self.write() = Table::default();
+        }
     }
 
     pub(crate) fn mode(&self) -> GroupDelivery {
@@ -264,13 +317,7 @@ impl GroupDeliveryPolicy {
             return Classified::Unchanged;
         }
         let mut table = self.write();
-        let known = table.topics.insert(
-            topic,
-            TopicEntry {
-                group_id: group_id.to_string(),
-                opened: true,
-            },
-        );
+        let known = table.topics.insert(topic, TopicEntry::new(group_id, true));
         if known.as_ref().is_some_and(|entry| !entry.opened) {
             table.observed -= 1;
         }
@@ -288,25 +335,26 @@ impl GroupDeliveryPolicy {
         if !self.tracks() {
             return Classified::Unchanged;
         }
-        let Some(group_id) = std::str::from_utf8(name)
-            .ok()
-            .and_then(store_topic_group_id)
-        else {
+        let Some(group_id) = frame_group_id(name) else {
             return Classified::Unchanged;
         };
         {
             let table = self.read();
-            if table.topics.contains_key(&topic)
-                || !matches!(table.groups.get(group_id), Some(group) if group.restricted)
-            {
+            if table.touch(&topic) || table.restricted(group_id).is_none() {
                 return Classified::Unchanged;
             }
         }
         if TopicId::from_entity(name) != topic {
             return Classified::Unchanged;
         }
+        self.record_observed(group_id, topic)
+    }
+
+    /// Checks the group again: the roster feed may have changed since the
+    /// caller's read lock.
+    fn record_observed(&self, group_id: &str, topic: TopicId) -> Classified {
         let mut table = self.write();
-        if table.topics.contains_key(&topic) {
+        if table.touch(&topic) || table.restricted(group_id).is_none() {
             return Classified::Unchanged;
         }
         if table.observed >= OBSERVED_TOPIC_CAP {
@@ -317,19 +365,16 @@ impl GroupDeliveryPolicy {
             };
         }
         table.observed += 1;
-        table.topics.insert(
-            topic,
-            TopicEntry {
-                group_id: group_id.to_string(),
-                opened: false,
-            },
-        );
+        table.topics.insert(topic, TopicEntry::new(group_id, false));
         Classified::NewlyLimited
     }
 
     /// [`Self::note_observed`] for a validator, which cannot await. `false`
-    /// means the frame must be dropped.
+    /// means the frame must be dropped. A foreign frame records nothing.
     pub(crate) fn observe_frame(&self, name: &[u8], topic: TopicId) -> bool {
+        if foreign_frame().is_some_and(|(foreign, _)| foreign == topic) {
+            return true;
+        }
         match self.note_observed(name, topic) {
             Classified::Unchanged => true,
             Classified::TableFull => false,
@@ -344,7 +389,50 @@ impl GroupDeliveryPolicy {
         }
     }
 
-    /// Observed topics, once they fill half their share of the table.
+    /// Whether an EAGER frame for `topic` could be foreign, so that the caller
+    /// parses the topic name only when it matters.
+    pub(crate) fn may_be_foreign(&self, topic: &TopicId) -> bool {
+        if !self.tracks() {
+            return false;
+        }
+        let table = self.read();
+        !table.topics.contains_key(topic) && table.groups.values().any(|g| g.restricted)
+    }
+
+    /// Whether `peer` sent a frame for a store topic of a restricted group
+    /// that it is not in, and the table does not hold the topic. Non-members
+    /// must not get entries: they could fill the table with invented stores.
+    pub(crate) fn is_foreign(&self, name: &[u8], topic: &TopicId, peer: &PeerId) -> bool {
+        let Some(group_id) = frame_group_id(name) else {
+            return false;
+        };
+        let from_non_member = {
+            let table = self.read();
+            !table.topics.contains_key(topic)
+                && table
+                    .restricted(group_id)
+                    .is_some_and(|group| !group.machines.contains(peer))
+        };
+        from_non_member && TopicId::from_entity(name) == *topic
+    }
+
+    /// Dispatch a foreign frame. In `roster` mode [`Self::admits`] refuses it
+    /// inside `dispatch`, so saorsa-gossip answers with a PRUNE and creates no
+    /// topic state.
+    pub(crate) async fn as_foreign<F: Future>(
+        &self,
+        topic: TopicId,
+        peer: PeerId,
+        dispatch: F,
+    ) -> F::Output {
+        if !self.enforces() {
+            self.would_refuse_frames.fetch_add(1, Ordering::Relaxed);
+        }
+        FOREIGN_FRAME.scope((topic, peer), dispatch).await
+    }
+
+    /// Observed topics not looked up since the previous call, once observed
+    /// topics fill half their share of the table.
     pub(crate) fn observed_topics_to_sweep(&self) -> Vec<TopicId> {
         let table = self.read();
         if table.observed < OBSERVED_TOPIC_CAP / 2 {
@@ -353,15 +441,17 @@ impl GroupDeliveryPolicy {
         table
             .topics
             .iter()
-            .filter(|(_, entry)| !entry.opened)
+            .filter(|(_, entry)| !entry.opened && !entry.used.swap(false, Ordering::Relaxed))
             .map(|(topic, _)| *topic)
             .collect()
     }
 
+    /// Forget those of `topics` that nothing looked up in the meantime.
     pub(crate) fn forget_observed(&self, topics: impl IntoIterator<Item = TopicId>) {
+        let unused = |entry: &TopicEntry| !entry.opened && !entry.used.load(Ordering::Relaxed);
         let mut table = self.write();
         for topic in topics {
-            if table.topics.get(&topic).is_some_and(|entry| !entry.opened) {
+            if table.topics.get(&topic).is_some_and(unused) {
                 table.topics.remove(&topic);
                 table.observed -= 1;
             }
@@ -370,7 +460,10 @@ impl GroupDeliveryPolicy {
 
     /// Whether `peer` may exchange `topic`. This is saorsa-gossip's filter.
     pub(crate) fn admits(&self, topic: &TopicId, peer: &PeerId) -> bool {
-        !self.enforces() || self.read().admits(topic, peer)
+        if !self.enforces() {
+            return true;
+        }
+        foreign_frame() != Some((*topic, *peer)) && self.read().admits(topic, peer)
     }
 
     /// [`Self::admits`] for one inbound frame, counted in `observe` mode.
@@ -397,25 +490,27 @@ impl GroupDeliveryPolicy {
         kept
     }
 
-    fn admits_agent(&self, topic: &TopicId, agent: &AgentId) -> bool {
-        !self.enforces()
-            || match self.read().rule(topic) {
-                Rule::Open => true,
-                Rule::Pending => false,
-                Rule::Restricted(group) => group.agents.contains(agent),
-            }
-    }
-
     pub(crate) fn admits_leaf_push(&self, topic: &TopicId, sender: &AgentId) -> bool {
-        let admitted = self.admits_agent(topic, sender);
+        let admitted = !self.enforces() || self.read().admits_agent(topic, sender);
         if !admitted {
             self.leaf_push_refused.fetch_add(1, Ordering::Relaxed);
         }
         admitted
     }
 
-    pub(crate) fn admits_lightpush(&self, topic: &TopicId, sender: &AgentId) -> bool {
-        let admitted = self.admits_agent(topic, sender);
+    /// `topic` is the id of `name`. A topic that the table does not hold gets
+    /// its group's rule and no entry.
+    pub(crate) fn admits_lightpush(&self, name: &str, topic: &TopicId, sender: &AgentId) -> bool {
+        let admitted = !self.enforces() || {
+            let table = self.read();
+            if table.topics.contains_key(topic) {
+                table.admits_agent(topic, sender)
+            } else {
+                store_topic_group_id(name)
+                    .and_then(|group_id| table.restricted(group_id))
+                    .is_none_or(|group| group.agents.contains(sender))
+            }
+        };
         if !admitted {
             self.lightpush_refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -424,6 +519,9 @@ impl GroupDeliveryPolicy {
 
     /// Install the resolved rosters. Returns the known topics whose rule changed.
     pub(crate) fn replace_groups(&self, next: HashMap<String, GroupAdmission>) -> Vec<TopicId> {
+        if !self.tracks() {
+            return Vec::new();
+        }
         let mut table = self.write();
         let previous = std::mem::replace(&mut table.groups, next);
         table
@@ -588,6 +686,17 @@ mod tests {
     }
 
     #[test]
+    fn a_topic_is_not_recorded_when_its_group_stops_being_restricted_meanwhile() {
+        let policy = GroupDeliveryPolicy::new(GroupDelivery::Roster);
+        let id = topic("x0x/group/abababab/kv/01");
+        for feed in [groups(false, &[1]), HashMap::new()] {
+            policy.replace_groups(feed);
+            assert_eq!(policy.record_observed(GROUP, id), Classified::Unchanged);
+            assert!(policy.admits(&id, &peer(9)));
+        }
+    }
+
+    #[test]
     fn a_full_table_drops_new_observed_topics_and_a_sweep_makes_room() {
         let policy = GroupDeliveryPolicy::new(GroupDelivery::Roster);
         policy.replace_groups(groups(true, &[1]));
@@ -605,10 +714,20 @@ mod tests {
         );
         let opened = name(0);
         policy.note_opened(&opened, topic(&opened));
+        assert!(
+            policy.observed_topics_to_sweep().is_empty(),
+            "every entry is new"
+        );
+        let (raced, raced_after) = (name(1), name(2));
+        assert!(!policy.admits(&topic(&raced), &peer(9)));
         let sweep = policy.observed_topics_to_sweep();
-        assert_eq!(sweep.len(), OBSERVED_TOPIC_CAP - 1);
+        assert_eq!(sweep.len(), OBSERVED_TOPIC_CAP - 2);
+        assert!(!policy.admits(&topic(&raced_after), &peer(9)));
         policy.forget_observed(sweep.into_iter().chain([topic(&opened)]));
-        assert!(!policy.admits(&topic(&opened), &peer(9)), "opened stays");
+        for kept in [&opened, &raced, &raced_after] {
+            assert!(!policy.admits(&topic(kept), &peer(9)), "{kept} stays");
+        }
+        assert!(policy.admits(&topic(&name(3)), &peer(9)), "swept");
         let next = name(OBSERVED_TOPIC_CAP + 1);
         assert!(policy.observe_frame(next.as_bytes(), topic(&next)));
     }
@@ -620,17 +739,32 @@ mod tests {
         for (mode, counted) in [(GroupDelivery::Observe, 1), (GroupDelivery::Open, 0)] {
             let policy = GroupDeliveryPolicy::new(mode);
             policy.note_opened(name, id);
-            policy.replace_groups(groups(true, &[1]));
+            let mut groups = groups(true, &[1]);
+            for group in groups.values_mut() {
+                group.without_binding.insert(AgentId([2; 32]));
+            }
+            policy.replace_groups(groups);
             assert!(policy.admits_inbound(&id, &peer(1)));
             assert!(policy.admits_inbound(&id, &peer(9)));
             assert!(policy.admits_leaf_push(&id, &AgentId([9; 32])));
-            assert!(policy.admits_lightpush(&id, &AgentId([9; 32])));
+            assert!(policy.admits_lightpush(name, &id, &AgentId([9; 32])));
             assert!(!policy.withholds_from_leaf_filter(&id));
             let stats = policy.stats();
             assert_eq!(stats.would_refuse_frames, counted, "{mode:?}");
             assert_eq!(stats.restricted_topics, counted, "{mode:?}");
+            assert_eq!(stats.members_without_binding, counted, "{mode:?}");
             assert_eq!((stats.leaf_push_refused, stats.lightpush_refused), (0, 0));
         }
+    }
+
+    #[test]
+    fn switching_to_open_clears_the_table() {
+        let policy = GroupDeliveryPolicy::new(GroupDelivery::Observe);
+        let name = "x0x/group/abababab/kv/01";
+        policy.note_opened(name, topic(name));
+        assert_eq!(policy.stats().pending_topics, 1);
+        policy.set_mode(GroupDelivery::Open);
+        assert_eq!(policy.stats().pending_topics, 0);
     }
 
     #[test]

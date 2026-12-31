@@ -1650,7 +1650,6 @@ struct GroupTopicBinding {
     active_agents: Vec<AgentId>,
 }
 
-/// Bound on the verified machines pinned for one agent.
 const MAX_PINNED_MACHINES_PER_AGENT: usize = 8;
 
 /// The last roster feed and the machines resolved for its members.
@@ -2434,26 +2433,34 @@ impl PubSubManager {
         verified.append(&mut pin.verified);
         let mut seen = HashSet::new();
         verified.retain(|machine| seen.insert(*machine));
-        verified.truncate(MAX_PINNED_MACHINES_PER_AGENT);
-        pin.verified = verified;
+        // A revoked or moved machine must neither hold a pin nor hide the
+        // evidence for the machine that replaced it.
+        for machine in verified {
+            if pin.verified.len() < MAX_PINNED_MACHINES_PER_AGENT
+                && Self::group_pairing_allowed(identity, &agent, &machine).await
+            {
+                pin.verified.push(machine);
+            }
+        }
         if !pin.verified.is_empty() {
             pin.evidence = None;
-        } else if agent != self.signing.agent_id {
+            return pin.verified.clone();
+        }
+        if agent != self.signing.agent_id {
             if let Some(authority) = self.group_authority.get() {
                 if let crate::owner_trust::NonblockingEval::Done(Some(machine)) =
-                    authority.try_authority_machine(&agent).await
+                    authority.try_evidence_machine(&agent)
                 {
                     pin.evidence = Some(machine);
                 }
             }
         }
-        let mut allowed = Vec::new();
-        for machine in pin.verified.iter().chain(&pin.evidence) {
-            if Self::group_pairing_allowed(identity, &agent, machine).await {
-                allowed.push(*machine);
+        match pin.evidence {
+            Some(machine) if Self::group_pairing_allowed(identity, &agent, &machine).await => {
+                vec![machine]
             }
+            _ => Vec::new(),
         }
-        allowed
     }
 
     /// Subscribed topic ids that the Leaf Filter protocol may carry.
@@ -2487,8 +2494,7 @@ impl PubSubManager {
     pub fn admits_lightpush(&self, topic: &str, sender: &AgentId) -> bool {
         let topic_id = TopicId::from_entity(topic.as_bytes());
         self.group_delivery
-            .observe_frame(topic.as_bytes(), topic_id)
-            && self.group_delivery.admits_lightpush(&topic_id, sender)
+            .admits_lightpush(topic, &topic_id, sender)
     }
 
     /// Group store delivery counters for `GET /diagnostics/gossip`.
@@ -4819,8 +4825,15 @@ impl PubSubManager {
         // sg drops a frame from a peer outside the group's roster and prunes
         // the sender. That frame must not install a validator or make the
         // sender count as a mesh neighbour.
-        let peer_refused = ordinary_frame
-            .is_some_and(|header| !self.group_delivery.admits_inbound(&header.topic, &peer));
+        let foreign = ordinary_frame.is_some_and(|header| {
+            header.kind == MessageKind::Eager
+                && self.group_delivery.may_be_foreign(&header.topic)
+                && super::relay_fanout::eager_frame_topic_name(&data)
+                    .is_some_and(|name| self.group_delivery.is_foreign(name, &header.topic, &peer))
+        });
+        let peer_refused = (foreign && self.group_delivery.enforces())
+            || ordinary_frame
+                .is_some_and(|header| !self.group_delivery.admits_inbound(&header.topic, &peer));
         if let Some(header) = ordinary_frame.filter(|_| !peer_refused) {
             self.relay_fanout
                 .ensure_registered(self.plumtree.as_ref(), header.topic);
@@ -4842,7 +4855,12 @@ impl PubSubManager {
         } else if let Some(topic) = ordinary_frame.map(|header| header.topic) {
             let frame = self.live_topic_delivery(topic).map(|_| Bytes::clone(&data));
             let mut drain = self.producer_drain(topic, frame);
-            let result = self.dispatch_inbound(peer, session, data).await;
+            let dispatch = self.dispatch_inbound(peer, session, data);
+            let result = if foreign {
+                self.group_delivery.as_foreign(topic, peer, dispatch).await
+            } else {
+                dispatch.await
+            };
             #[cfg(test)]
             Self::wait_test_pause(&self.after_producer_pause).await;
             // `Ok` is not admission. A replay, a post-verify duplicate, and
@@ -4858,7 +4876,11 @@ impl PubSubManager {
                 "Failed to handle PlumTree pubsub message from {}: {e}",
                 crate::logging::LogPeerId::from(peer)
             );
-        } else if !peer_refused {
+        } else if !peer_refused
+            // The dispatch may have classified the topic, or the roster changed.
+            && ordinary_frame
+                .is_none_or(|header| self.group_delivery.admits(&header.topic, &peer))
+        {
             let is_mesh_peer = {
                 let sub = self
                     .subscribed_topic_ids

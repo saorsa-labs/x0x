@@ -6229,13 +6229,13 @@ async fn handle_leaf_protocol_inbound(
                 let decoded =
                     match x0x::gossip::pubsub::decode_verified_signed_envelope(&ltp_payload) {
                         Ok(d)
-                            if pubsub.is_none_or(|ps| ps.admits_lightpush(&topic, &sender))
-                                && d.topic == topic
+                            if d.topic == topic
                                 && *saorsa_gossip_types::TopicId::from_entity(
                                     d.topic.as_bytes(),
                                 )
                                 .as_bytes()
-                                    == topic_id =>
+                                    == topic_id
+                                && pubsub.is_none_or(|ps| ps.admits_lightpush(&topic, &sender)) =>
                         {
                             d
                         }
@@ -9751,7 +9751,7 @@ mod revocation_group_seen_tests {
         let (relay_tap_tx, mut relay_tap_rx) = tokio::sync::mpsc::channel(16);
         let (leaf_tap_tx, _leaf_tap_rx) = tokio::sync::mpsc::channel(16);
         let req_counter = AtomicU64::new(1);
-        let now = std::time::Instant::now();
+        let now = super::leaf_group_delivery_tests::real_now();
 
         let planned = plan_leaf_maintenance_ops(
             ParticipationMode::Leaf,
@@ -10042,11 +10042,6 @@ mod revocation_group_seen_tests {
                 ..
             }
         ));
-
-        super::leaf_group_delivery_tests::push_and_lightpush_on_a_restricted_topic_need_a_roster_sender(
-            now,
-        )
-        .await;
     }
 }
 
@@ -10067,6 +10062,10 @@ mod leaf_group_delivery_tests {
     };
     use crate::network::{NetworkConfig, NetworkNode};
     use std::sync::{atomic::Ordering, Arc, Mutex};
+
+    pub(super) fn real_now() -> std::time::Instant {
+        std::time::Instant::now()
+    }
 
     async fn manager(keypair: &AgentKeypair, participation: ParticipationMode) -> PubSubManager {
         let network = NetworkNode::new(
@@ -10100,9 +10099,9 @@ mod leaf_group_delivery_tests {
         manager
     }
 
-    pub(super) async fn push_and_lightpush_on_a_restricted_topic_need_a_roster_sender(
-        now: std::time::Instant,
-    ) {
+    #[tokio::test]
+    async fn push_and_lightpush_on_a_restricted_topic_need_a_roster_sender() {
+        let now = real_now();
         let (member, stranger, local) = (
             AgentKeypair::generate().unwrap(),
             AgentKeypair::generate().unwrap(),
@@ -10186,13 +10185,28 @@ mod leaf_group_delivery_tests {
             b"sealed"
         );
 
-        for (sender, expected, injected) in [
-            (&stranger, LeafLightPushStatus::PayloadRejected, 0),
-            (&member, LeafLightPushStatus::Accepted, 1),
+        let known = relay.group_delivery_stats().restricted_topics;
+        let invented = format!("{topic}-invented");
+        for (sender, named, expected, injected, refused) in [
+            (
+                &stranger,
+                &invented,
+                LeafLightPushStatus::PayloadRejected,
+                0,
+                0,
+            ),
+            (
+                &stranger,
+                &topic,
+                LeafLightPushStatus::PayloadRejected,
+                0,
+                1,
+            ),
+            (&member, &topic, LeafLightPushStatus::Accepted, 1, 1),
         ] {
             let request = LeafLightPushMessage::Request {
                 request_id: 3,
-                topic: topic.clone(),
+                topic: named.clone(),
                 payload: envelope.to_vec(),
             };
             let reply = send(&relay, sender.agent_id(), request.encode().unwrap())
@@ -10209,8 +10223,12 @@ mod leaf_group_delivery_tests {
                 injected
             );
             assert_eq!(tap_rx.try_recv().is_ok(), injected == 1);
+            let stats = relay.group_delivery_stats();
+            assert_eq!(stats.lightpush_refused, refused);
+            if injected == 0 {
+                assert_eq!(stats.restricted_topics, known, "a refusal records no topic");
+            }
         }
-        assert_eq!(relay.group_delivery_stats().lightpush_refused, 1);
     }
 }
 

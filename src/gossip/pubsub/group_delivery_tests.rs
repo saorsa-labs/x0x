@@ -82,6 +82,16 @@ impl Node {
             .await;
     }
 
+    async fn retire(&self, agent: AgentId, machine: MachineId) {
+        self.revoked.write().await.union_bundle_retired(&[
+            crate::revocation::AgentMachineBinding {
+                agent,
+                machine,
+                move_epoch: 1,
+            },
+        ]);
+    }
+
     async fn feed(&self, agents: &[AgentId], restricted: bool) {
         self.manager
             .replace_group_rosters_with_policy(vec![GroupGossipRoster {
@@ -498,25 +508,25 @@ async fn every_verified_machine_of_a_member_is_admitted_until_it_is_revoked() {
     let roles = || [70, 71, 72].map(|n| node.role(&store, peer(n)).is_some());
     assert_eq!(roles(), [true, true, false]);
 
-    node.revoked
-        .write()
-        .await
-        .union_bundle_retired(&[crate::revocation::AgentMachineBinding {
-            agent,
-            machine: machine(70),
-            move_epoch: 1,
-        }]);
+    node.retire(agent, machine(70)).await;
     node.manager.refresh_topic_peers().await;
     assert_eq!(roles(), [false, true, false], "only the retired pairing");
 }
 
-#[tokio::test]
-async fn evidence_admits_a_member_after_a_restart_once_the_store_has_loaded() {
+/// Gives `node` an ADR 0089 record that places a new agent on a new machine.
+/// The record is usable once `ready` is cancelled.
+struct Evidence {
+    agent: AgentId,
+    peer: PeerId,
+    ready: tokio_util::sync::CancellationToken,
+    _runtime: Arc<crate::peer_evidence::EvidenceRuntime>,
+    _dir: tempfile::TempDir,
+}
+
+fn install_evidence(node: &Node) -> Evidence {
     let dir = tempfile::tempdir().expect("dir");
-    let node = Node::new(Leaf, Roster, &[]).await;
     let member = crate::identity::AgentKeypair::generate().expect("agent");
     let member_machine = crate::identity::MachineKeypair::generate().expect("machine");
-    let member_peer = PeerId::new(member_machine.machine_id().0);
     let owner_trust = crate::owner_trust::OwnerTrust::new(None, Arc::clone(&node.bindings));
     let now = crate::dm_capability::now_unix_ms();
     let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
@@ -544,25 +554,64 @@ async fn evidence_admits_a_member_after_a_restart_once_the_store_has_loaded() {
     let (runtime, ready) = crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence);
     owner_trust.install_evidence(&runtime);
     node.manager.set_group_authority(owner_trust);
+    Evidence {
+        agent: member.agent_id(),
+        peer: PeerId::new(member_machine.machine_id().0),
+        ready,
+        _runtime: runtime,
+        _dir: dir,
+    }
+}
+
+#[tokio::test]
+async fn evidence_admits_a_member_after_a_restart_once_the_store_has_loaded() {
+    let node = Node::new(Leaf, Roster, &[]).await;
+    let evidence = install_evidence(&node);
+    let (agent, member_peer) = (evidence.agent, evidence.peer);
 
     let store = store();
     node.set_peers(vec![member_peer]);
     node.subscribe(&store).await;
-    node.feed(&[node.agent(), member.agent_id()], true).await;
+    node.feed(&[node.agent(), agent], true).await;
     assert_eq!(node.role(&store, member_peer), None, "still loading");
     assert_eq!(node.stats().members_without_binding, 1);
 
-    ready.cancel();
+    evidence.ready.cancel();
     node.manager.refresh_topic_peers().await;
     assert!(node.role(&store, member_peer).is_some());
 
     let moved = machine(71);
-    node.bind(member.agent_id(), moved).await;
+    node.bind(agent, moved).await;
     node.manager.refresh_topic_peers().await;
     assert!(
         !node.admits(&store, member_peer) && node.admits(&store, peer(71)),
         "a live binding replaces the evidence"
     );
+}
+
+#[tokio::test]
+async fn a_retired_machine_does_not_hide_the_evidence_for_its_replacement() {
+    for still_bound in [true, false] {
+        let node = Node::new(Leaf, Roster, &[]).await;
+        let evidence = install_evidence(&node);
+        evidence.ready.cancel();
+        let (agent, replacement) = (evidence.agent, evidence.peer);
+        let store = store();
+        node.bind(agent, machine(70)).await;
+        node.set_peers(vec![peer(70), replacement]);
+        node.subscribe(&store).await;
+        node.feed(&[node.agent(), agent], true).await;
+        let roles = || [peer(70), replacement].map(|p| node.role(&store, p).is_some());
+        assert_eq!(roles(), [true, false], "the live binding decides");
+
+        if !still_bound {
+            node.bindings.write().await.clear_for_test();
+        }
+        node.retire(agent, machine(70)).await;
+        node.manager.refresh_topic_peers().await;
+        assert_eq!(roles(), [false, true], "still_bound={still_bound}");
+        assert_eq!(node.stats().members_without_binding, 0);
+    }
 }
 
 #[tokio::test]
@@ -616,6 +665,7 @@ async fn the_leaf_filter_paths_carry_a_group_topic_for_members_only() {
         ),
         (1, 1, 2)
     );
+    assert_eq!(stats.restricted_topics, 1, "the check records no topic");
 }
 
 #[tokio::test]
@@ -641,8 +691,70 @@ async fn the_push_tap_skips_group_topics_in_roster_mode() {
     }
 }
 
+/// `frame` as a key-cache v3 frame that names its signer by reference.
+fn as_v3(frame: &[u8]) -> Bytes {
+    let message: saorsa_gossip_pubsub::GossipMessage =
+        postcard::from_bytes(frame).expect("legacy frame");
+    let mut bytes = crate::network::upload_cap::SG_KEY_CACHE_V3_MARKER.to_vec();
+    let fields = (&message.header, &message.payload, &message.signature);
+    bytes.extend(postcard::to_stdvec(&fields).expect("fields"));
+    const KEY_REFERENCE: u8 = 1;
+    bytes.push(KEY_REFERENCE);
+    bytes.extend(PeerId::from_pubkey(&message.public_key).as_bytes());
+    bytes.into()
+}
+
 #[tokio::test]
-async fn a_refused_frame_leaves_no_validator_and_no_mesh_neighbour() {
+async fn a_strangers_frames_on_invented_stores_leave_nothing_behind() {
+    let node = Node::new(Full, Roster, &[]).await;
+    let agent = AgentId([40; 32]);
+    node.bind(agent, machine(70)).await;
+    node.feed(&[node.agent(), agent], true).await;
+    let author = test_support::signing_context();
+    let frame = |topic: &str, n: u8| {
+        let inner = test_support::signed_inner_v2(&author, topic, &Bytes::from(vec![n]));
+        test_support::outer_v2_frame(id(topic), inner, [n; 32])
+    };
+    let validators = node.manager.relay_fanout.registered_topics();
+    let invented = |n: u8| format!("x0x/group/{}/kv/invented-{n}", group());
+    for n in 0..4 {
+        let legacy = frame(&invented(n), n);
+        let bytes = if n % 2 == 0 { legacy } else { as_v3(&legacy) };
+        let header = saorsa_gossip_pubsub::inspect_message_header(&bytes).expect("frame");
+        assert_eq!(header.topic, id(&invented(n)));
+        node.manager.handle_incoming(peer(9), None, bytes).await;
+    }
+    let stats = node.stats();
+    assert_eq!((stats.refused_inbound, stats.restricted_topics), (4, 0));
+    assert_eq!(node.manager.relay_fanout.registered_topics(), validators);
+    let known = node.manager.plumtree.all_topic_ids().await;
+    assert!((0..4).all(|n| !known.contains(&id(&invented(n)))));
+
+    let unopened = invented(4);
+    node.manager
+        .handle_incoming(peer(70), None, frame(&unopened, 4))
+        .await;
+    assert_eq!(node.stats().restricted_topics, 1, "a member registers it");
+    assert!(node.admits(&unopened, peer(70)) && !node.admits(&unopened, peer(9)));
+}
+
+#[tokio::test]
+async fn observe_counts_a_strangers_frame_on_an_unopened_store_and_records_no_topic() {
+    let node = Node::new(Full, Observe, &[]).await;
+    node.feed(&[node.agent()], true).await;
+    let author = test_support::signing_context();
+    let store = store();
+    let inner = test_support::signed_inner_v2(&author, &store, &Bytes::from_static(b"x"));
+    let frame = test_support::outer_v2_frame(id(&store), inner, [7; 32]);
+    node.manager.handle_incoming(peer(9), None, frame).await;
+    let stats = node.stats();
+    assert_eq!((stats.would_refuse_frames, stats.restricted_topics), (1, 0));
+    let known = node.manager.plumtree.all_topic_ids().await;
+    assert!(known.contains(&id(&store)), "observe relays the frame");
+}
+
+#[tokio::test]
+async fn a_refused_frame_makes_no_mesh_neighbour() {
     let node = Node::new(Leaf, Roster, &[]).await;
     let store = store();
     node.subscribe(&store).await;
