@@ -20,7 +20,17 @@ pub(in crate::server) struct TestLink {
     peers: StdMutex<HashMap<AgentId, Weak<AppState>>>,
     /// Messages for which this returns `false` are lost.
     filter: StdMutex<Option<Filter>>,
-    sent: StdMutex<Vec<(AgentId, serde_json::Value)>>,
+    sent: StdMutex<Vec<Sent>>,
+    /// This node drops the optional rejoin fields, as v0.73.0 does.
+    old: AtomicBool,
+}
+
+/// One message, lost or not, and when it was sent.
+#[derive(Clone)]
+pub(in crate::server) struct Sent {
+    pub(in crate::server) at: tokio::time::Instant,
+    pub(in crate::server) to: AgentId,
+    pub(in crate::server) message: serde_json::Value,
 }
 
 impl TestLink {
@@ -44,7 +54,18 @@ impl TestLink {
     }
 
     pub(in crate::server) fn sent(&self) -> Vec<(AgentId, serde_json::Value)> {
+        self.sent_log()
+            .into_iter()
+            .map(|sent| (sent.to, sent.message))
+            .collect()
+    }
+
+    pub(in crate::server) fn sent_log(&self) -> Vec<Sent> {
         lock(&self.sent).clone()
+    }
+
+    pub(in crate::server) fn act_as_old_peer(&self) {
+        self.old.store(true, Ordering::Relaxed);
     }
 
     pub(in crate::server) fn is_active(&self) -> bool {
@@ -87,20 +108,26 @@ impl TestLink {
         let Some(peer) = self.route(to, &message) else {
             return Some(false);
         };
-        let bootstrap = decode_public_group_bootstrap(encoded).ok()?;
         let sender = from.agent_id();
         let machine = from.machine_id();
-        let run: std::pin::Pin<Box<dyn Future<Output = bool> + Send>> = Box::pin(async move {
-            admit_public_group_bootstrap(&peer, sender, Some(machine), bootstrap)
-                .await
-                .is_ok()
-        });
+        let run: std::pin::Pin<Box<dyn Future<Output = bool> + Send>> =
+            Box::pin(async move { receive_snapshot(&peer, sender, machine, &message).await });
         Some(tokio::spawn(run).await.unwrap_or(false))
     }
 
     /// Record the message and find its receiver, unless it is lost.
     fn route(&self, to: &AgentId, message: &serde_json::Value) -> Option<Arc<AppState>> {
-        lock(&self.sent).push((*to, message.clone()));
+        let new_field = ["rejoin_query", "rejoin_answer"]
+            .iter()
+            .any(|name| message.get(name).is_some());
+        if self.old.load(Ordering::Relaxed) && new_field {
+            return None;
+        }
+        lock(&self.sent).push(Sent {
+            at: tokio::time::Instant::now(),
+            to: *to,
+            message: message.clone(),
+        });
         let filter = lock(&self.filter).clone();
         if filter.is_some_and(|deliver| !deliver(to, message)) {
             return None;
@@ -109,12 +136,38 @@ impl TestLink {
     }
 }
 
-async fn receive(
+/// Hand one snapshot to its handler. Returns whether it was installed.
+pub(in crate::server) async fn receive_snapshot(
     state: &Arc<AppState>,
     sender: AgentId,
     machine: MachineId,
-    message: serde_json::Value,
+    message: &serde_json::Value,
+) -> bool {
+    let Ok(encoded) = serde_json::to_vec(message) else {
+        return false;
+    };
+    let Ok(bootstrap) = decode_public_group_bootstrap(&encoded) else {
+        return false;
+    };
+    admit_public_group_bootstrap(state, sender, Some(machine), bootstrap)
+        .await
+        .is_ok()
+}
+
+/// Hand one message to the handler that a verified direct message reaches.
+pub(in crate::server) async fn receive(
+    state: &Arc<AppState>,
+    sender: AgentId,
+    machine: MachineId,
+    mut message: serde_json::Value,
 ) {
+    if state.rejoin.link.old.load(Ordering::Relaxed) {
+        if let Some(fields) = message.as_object_mut() {
+            for name in ["rejoin", "rejoin_query", "rejoin_answer"] {
+                fields.remove(name);
+            }
+        }
+    }
     match message["message_type"].as_str() {
         Some("treekem_catchup_request") => {
             if let Ok(request) = serde_json::from_value(message) {

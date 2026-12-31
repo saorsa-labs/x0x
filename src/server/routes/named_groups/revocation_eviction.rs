@@ -2415,6 +2415,24 @@ fn reconcile_completion(
                     }
                 }
             }
+            // #2986: a member that left and was admitted again holds the
+            // current secret by right, so its old departure must not remove
+            // its new seat. A TreeKEM row completes from the tree instead.
+            let incarnation = ce::seat_incarnation(info, &target_hex);
+            if ce::is_gss_encrypted(info)
+                && !delivering.contains(&key)
+                && store.get(&key).is_some_and(|row| {
+                    row.phase == Phase::Pending
+                        && row.only_an_earlier_seat_left(incarnation.as_deref())
+                })
+            {
+                changed |= store.complete(
+                    &key,
+                    Some(info.state_hash.clone()),
+                    Some(info.secret_epoch),
+                    now_unix_ms,
+                );
+            }
             continue;
         }
         if delivering.contains(&key) {
@@ -7048,6 +7066,66 @@ pub(super) mod tests {
         row.phase = Phase::CommittedDeliveryPending;
         row.outgoing_event = Some(frame);
         (key, store)
+    }
+
+    /// #2986: a member of an encrypted GSS group leaves and is admitted
+    /// again before an admin has rotated the secret. The leave's row must not
+    /// remove the new seat, and a second leave must open the work again.
+    #[test]
+    fn a_member_that_left_and_came_back_is_not_removed_for_its_old_leave() -> anyhow::Result<()> {
+        let target = [0x6e; 32];
+        let target_hex = hex::encode(target);
+        let (mut info, _) =
+            gss_group_past_exclusion(x0x::identity::AgentId([1; 32]), target, 1, 1)?;
+        let seated = info.commit_log[0].roster.clone();
+        info.remove_member(&target_hex, Some(target_hex.clone()));
+        let key = EvictionKey::new(info.stable_group_id().to_string(), target);
+        let mut store = ObligationStore::new();
+        let observe = |store: &mut ObligationStore, info: &GroupInfo| {
+            let mut leaves = RetainedLeaves::default();
+            let retained = ce::gss_secret_retained(info, &target_hex);
+            leaves.by_group.insert(
+                info.stable_group_id().to_string(),
+                Some((retained.then_some(target).into_iter().collect(), 1)),
+            );
+            let groups = vec![("g".to_string(), info.clone())];
+            for (key, trigger, incarnation) in derive_triggers(&groups, &leaves, &[], 0) {
+                store.intake(&key, trigger, incarnation.as_deref(), 0, [0; 16]);
+            }
+            reconcile_completion(store, &groups, &leaves, &BTreeSet::new(), 0, true);
+            store.get(&key).map(|row| row.phase)
+        };
+        assert_eq!(observe(&mut store, &info), Some(Phase::Pending));
+
+        let push = |info: &mut GroupInfo, hash: &str, roster| {
+            let mut next = info.commit_log[2].clone();
+            next.commit.state_hash = hash.to_string();
+            next.roster = roster;
+            info.commit_log.push(next);
+            info.state_hash = hash.to_string();
+        };
+        info.add_member(target_hex.clone(), GroupRole::Member, None, None);
+        push(&mut info, "back", seated);
+        let mut revoked = store.clone();
+        assert_eq!(observe(&mut store, &info), Some(Phase::Complete));
+
+        // Revocation work on the same row still removes the new seat.
+        revoked.intake(
+            &key,
+            EvictionTrigger::AgentRevocation {
+                record_hash: [7; 32],
+                record_bytes: Vec::new(),
+            },
+            None,
+            0,
+            [0; 16],
+        );
+        assert_eq!(observe(&mut revoked, &info), Some(Phase::Pending));
+
+        info.remove_member(&target_hex, Some(target_hex.clone()));
+        push(&mut info, "left again", BTreeMap::new());
+        assert_eq!(observe(&mut store, &info), Some(Phase::Pending));
+        Ok(())
     }
 
     /// #1574 item 3: the exclusion's result is on the chain and a later

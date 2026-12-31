@@ -1,0 +1,644 @@
+#![cfg(test)]
+//! Crashes, restarts, refusals, lost results and older binaries, between
+//! whole daemon states.
+
+use super::super::*;
+use super::departures::{DepartureEntry, Phase};
+use super::driver;
+use super::machine::{Ask, Effect, Event};
+use super::runtime;
+use super::wire::{RejoinAnswer, RejoinReply, RejoinWant};
+use super::world::*;
+use crate::groups::GroupRole;
+use serde_json::Value;
+
+/// `b` holds a seat that comes only from the invite base.
+async fn unacknowledged(plane: Plane) -> World {
+    let w = World::new(plane).await;
+    let link = w.invite().await;
+    w.leave().await;
+    w.isolate(&w.b);
+    let (status, body) = w.use_invite(link).await;
+    assert!(status.is_success(), "{status} {body}");
+    wait(1).await;
+    let entry = w.entry().await;
+    assert_eq!((entry.phase, entry.acknowledged), (Phase::Seated, false));
+    w
+}
+
+/// `b` holds a seat that `a` has confirmed, with the leave's parent as head.
+async fn acknowledged(plane: Plane) -> World {
+    let w = World::new(plane).await;
+    w.leave().await;
+    w.join(Via::Invite).await;
+    wait(30).await;
+    w.assert_converged(&w.a, GroupRole::Admin).await;
+    w.isolate(&w.b);
+    w
+}
+
+/// Every event that drops a seat, other than `DELETE`.
+fn seat_drops(entry: &DepartureEntry, admin: &str) -> Vec<(&'static str, Event)> {
+    let seq = entry.last_seq;
+    let leave_digest = entry.leaves[0].leave_digest.clone();
+    let refused = |removal| Event::Refused {
+        admin: admin.into(),
+        seq,
+        removal,
+        next_admin: None,
+    };
+    let admit = |ended_by| Event::GoAhead {
+        admin: admin.into(),
+        seq,
+        ask: Ask::Admit { ended_by },
+    };
+    let mut events = vec![
+        ("refused with an event", refused(true)),
+        (
+            "ended",
+            Event::Ended {
+                admin: admin.into(),
+                seq,
+                leave_digest: leave_digest.clone(),
+            },
+        ),
+        ("admit with a digest", admit(Some(leave_digest))),
+    ];
+    if !entry.acknowledged {
+        events.extend([
+            ("typed refusal", Event::JoinRefused { next_admin: None }),
+            ("refused without an event", refused(false)),
+            ("admit without a digest", admit(None)),
+        ]);
+    }
+    events
+}
+
+/// Run `event` on `b` up to the seat drop, as a crash there would.
+async fn stop_before_the_drop(w: &World, event: &Event) -> Phase {
+    let membership = group_membership_lock(&w.b.state, &w.group).await;
+    let _guard = membership.lock().await;
+    let mut transition = runtime::begin(&w.b.state, &w.group, event).await.unwrap();
+    let drop = transition
+        .run_to(&w.b.state, |effect| {
+            matches!(
+                effect,
+                Effect::DropSeat | Effect::DropGroup | Effect::ApplyLeave { .. }
+            )
+        })
+        .await
+        .unwrap();
+    assert!(drop.is_some());
+    let entry = w.entry().await;
+    assert!(entry.pending_drop_head.is_some());
+    assert!(w.lists_b(&w.b).await, "the seat is still there");
+    entry.phase
+}
+
+/// Finding 3. The phase is saved and the seat is not dropped yet.
+#[tokio::test(start_paused = true)]
+async fn a_restart_finishes_every_interrupted_seat_drop() {
+    for plane in PLANES {
+        for confirmed in [false, true] {
+            let kinds = if confirmed { 3 } else { 6 };
+            for kind in 0..kinds {
+                let mut w = if confirmed {
+                    acknowledged(plane).await
+                } else {
+                    unacknowledged(plane).await
+                };
+                let (name, event) = seat_drops(&w.entry().await, &w.a.hex()).remove(kind);
+                let label = format!("{plane:?} {name} acknowledged {confirmed}");
+                let phase = stop_before_the_drop(&w, &event).await;
+                assert_ne!(phase, Phase::Seated, "{label}");
+
+                w.stop_and_open(w.b.id()).await;
+                runtime::resume_all(&w.b.state).await;
+                wait(3).await;
+                let entry = w.entry().await;
+                assert_eq!(entry.phase, phase, "{label}");
+                assert!(!entry.acknowledged, "{label}");
+                assert_eq!(entry.pending_drop_head, None, "{label}");
+                assert!(!w.lists_b(&w.b).await, "{label}");
+                let kept = w.info(&w.b).await.is_some();
+                assert_eq!(kept, phase == Phase::Joining, "{label}");
+            }
+        }
+    }
+}
+
+/// Finding 3. `DELETE` saved its phase and never returned.
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_delete_gives_the_same_seat_back() {
+    for plane in PLANES {
+        for confirmed in [false, true] {
+            let label = format!("{plane:?} acknowledged {confirmed}");
+            let mut w = if confirmed {
+                acknowledged(plane).await
+            } else {
+                unacknowledged(plane).await
+            };
+            let before = w.entry().await;
+            let info = w.info(&w.b).await.unwrap();
+            let me = w.b.hex();
+            let mut next = info.clone();
+            next.remove_member(&me, Some(me.clone()));
+            let commit = next
+                .seal_commit(w.b.state.agent.identity().agent_keypair(), now_millis_u64())
+                .unwrap();
+            let event = NamedGroupMetadataEvent::MemberRemoved {
+                group_id: w.group.clone(),
+                revision: next.roster_revision,
+                actor: me.clone(),
+                agent_id: me,
+                treekem_commit_b64: None,
+                treekem_epoch: None,
+                secret_epoch: None,
+                commit: Some(commit),
+                target_key_package_b64: None,
+            };
+            {
+                let membership = group_membership_lock(&w.b.state, &w.group).await;
+                let _guard = membership.lock().await;
+                let kept = super::remember_leave(&w.b.state, &info, &event).await;
+                assert!(kept.unwrap().is_some());
+            }
+            assert_eq!(w.entry().await.phase, Phase::Withdrawing, "{label}");
+
+            w.stop_and_open(w.b.id()).await;
+            runtime::resume_all(&w.b.state).await;
+            wait(3).await;
+            let after = w.entry().await;
+            assert_eq!(after.phase, Phase::Seated, "{label}");
+            assert_eq!(after.acknowledged, confirmed, "{label}");
+            assert_eq!(after.join, before.join, "{label}: join bytes");
+            assert!(after.last_seq > before.last_seq, "{label}");
+            assert_eq!(after.statement.unwrap().seq, after.last_seq, "{label}");
+            assert!(w.lists_b(&w.b).await, "{label}");
+
+            w.reconnect(&w.b);
+            wait(120).await;
+            assert_eq!(leave_status(&w).await, StatusCode::OK, "{label}");
+            wait(1_200).await;
+            assert_eq!(w.entry().await.phase, Phase::Left, "{label}");
+            w.assert_unlisted_everywhere().await;
+        }
+    }
+}
+
+/// Finding 3. The drop is done, or a later commit gave the seat back.
+#[tokio::test(start_paused = true)]
+async fn a_finished_or_overtaken_drop_is_not_repeated() {
+    for overtaken in [false, true] {
+        let mut w = unacknowledged(Plane::Public).await;
+        let event = Event::Ended {
+            admin: w.a.hex(),
+            seq: w.entry().await.last_seq,
+            leave_digest: w.entry().await.leaves[0].leave_digest.clone(),
+        };
+        stop_before_the_drop(&w, &event).await;
+        if overtaken {
+            w.rename(&w.a).await;
+            w.sync(&w.a, &w.b).await;
+        } else {
+            let mut info = w.info(&w.b).await.unwrap();
+            info.members_v2.remove(&w.b.hex());
+            w.put(&w.b, info).await;
+        }
+        w.stop_and_open(w.b.id()).await;
+        runtime::resume_all(&w.b.state).await;
+        wait(3).await;
+        let entry = w.entry().await;
+        assert_eq!(entry.pending_drop_head, None);
+        assert_eq!(w.lists_b(&w.b).await, overtaken);
+        assert_eq!(entry.acknowledged, overtaken);
+        let phase = if overtaken {
+            Phase::Seated
+        } else {
+            Phase::Joining
+        };
+        assert_eq!(entry.phase, phase);
+    }
+}
+
+/// A restart in each phase that `scenarios` does not cover.
+#[tokio::test(start_paused = true)]
+async fn a_restart_while_seated_or_left_keeps_the_phase() {
+    for plane in PLANES {
+        let mut w = unacknowledged(plane).await;
+        let seq = w.entry().await.last_seq;
+        w.restart(w.b.id()).await;
+        wait(60).await;
+        assert_eq!(w.entry().await.last_seq, seq);
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+
+        // The confirmed seat sends one check at start.
+        w.restart(w.b.id()).await;
+        wait(10).await;
+        let joins = w.sent(&w.b, is_join);
+        assert_eq!(joins.len(), 1, "{plane:?}");
+        assert_eq!(joins[0].message["rejoin"]["check"], true);
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+
+        let mut w = World::new(plane).await;
+        w.leave().await;
+        w.restart(w.b.id()).await;
+        wait(600).await;
+        assert_eq!(w.entry().await.phase, Phase::Left);
+        assert!(w.sent(&w.b, |_| true).is_empty(), "{plane:?}");
+    }
+}
+
+/// A refusal from the inviter ends an unconfirmed seat, and the leave keeps
+/// its effect. `race_1` is a removal by an admin that never saw the leave.
+#[tokio::test(start_paused = true)]
+async fn a_typed_refusal_ends_an_unconfirmed_seat() {
+    for plane in PLANES {
+        for race_1 in [true, false] {
+            let label = format!("{plane:?} race 1 {race_1}");
+            let w = World::new(plane).await;
+            let link = w.invite().await;
+            let leave = w.leave().await;
+            // An older inviter runs the invite checks without asking first.
+            w.a.state.rejoin.link.act_as_old_peer();
+            w.isolate(&w.a);
+            if race_1 {
+                w.rename(&w.a).await;
+                w.remove_through(&w.a, &w.b).await;
+            } else {
+                w.deliver(&leave, &w.b, &w.a).await;
+            }
+            let mut info = w.info(&w.a).await.unwrap();
+            for record in info.issued_invites.values_mut() {
+                record.expires_at_secs = 1;
+            }
+            w.put(&w.a, info).await;
+            let (status, body) = w.use_invite(link).await;
+            assert!(status.is_success(), "{status} {body}");
+            wait(20).await;
+            assert!(w.lists_b(&w.b).await, "{label}");
+            assert!(!w.entry().await.acknowledged, "{label}");
+
+            w.join_up(&w.a, &w.b);
+            wait(120).await;
+            assert!(!w.lists_b(&w.b).await, "{label}");
+            assert!(w.info(&w.b).await.is_none(), "{label}");
+            assert_eq!(w.entry().await.leaves.len(), 1, "{label}: no new leave");
+
+            // `d` still lists the member and learns that it did not return.
+            assert!(w.lists_b(&w.d).await, "{label}");
+            wait(1_200).await;
+            assert!(!w.lists_b(&w.d).await, "{label}");
+        }
+    }
+}
+
+fn refusal(entry: &DepartureEntry, group: &str) -> Value {
+    let answer = RejoinAnswer {
+        query_id: None,
+        reply: RejoinReply::Refused {
+            seq: entry.last_seq,
+            event: None,
+        },
+    };
+    serde_json::to_value(answer.into_response(group)).unwrap()
+}
+
+/// `refused` without an event, before and after an admin confirmed the seat.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_without_an_event_never_ends_a_confirmed_seat() {
+    for plane in PLANES {
+        // `a` stored the statement and its answer was lost. It then removed
+        // the member and lost the removal event.
+        let w = unacknowledged(plane).await;
+        w.a.state
+            .rejoin
+            .link
+            .deliver_only(|_, message| answer(message).is_none_or(|kind| kind == "refused"));
+        w.reconnect(&w.b);
+        wait(20).await;
+        let entry = w.entry().await;
+        assert!(!entry.acknowledged && entry.phase == Phase::Seated);
+        let held = w.info(&w.a).await.unwrap().member_rejoins;
+        assert_eq!(held[&w.b.hex()].statement.seq, entry.last_seq);
+        w.cut(&w.a, &w.b);
+        w.remove_through(&w.a, &w.b).await;
+        let _lost = w.hide_log(&w.a).await;
+        w.join_up(&w.a, &w.b);
+        wait(70).await;
+        let refused = w.sent(&w.a, |message| answer(message) == Some("refused"));
+        assert!(!refused.is_empty(), "{plane:?}");
+        assert!(refused[0].message["rejoin_answer"].get("event").is_none());
+        assert!(!w.lists_b(&w.b).await, "{plane:?}");
+        assert_eq!(w.entry().await.phase, Phase::Withdrawing);
+        assert_eq!(w.entry().await.leaves.len(), 1);
+
+        let mut w = acknowledged(plane).await;
+        for restarted in [false, true] {
+            if restarted {
+                w.stop_and_open(w.b.id()).await;
+                runtime::resume_all(&w.b.state).await;
+            }
+            let message = refusal(&w.entry().await, &w.group);
+            w.inject(&w.a, &w.b, message).await;
+            wait(2).await;
+            let entry = w.entry().await;
+            assert!(entry.phase == Phase::Seated && entry.acknowledged);
+            assert!(w.lists_b(&w.b).await, "{plane:?} restarted {restarted}");
+        }
+    }
+}
+
+/// An admin's removal ends a confirmed seat, and nobody re-admits the member.
+#[tokio::test(start_paused = true)]
+async fn an_admins_removal_of_a_seated_member_is_final() {
+    for (plane, path) in PATHS {
+        let w = World::new(plane).await;
+        w.leave().await;
+        w.rename(&w.a).await;
+        w.sync(&w.a, &w.d).await;
+        w.join(path).await;
+        wait(30).await;
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+        w.cut(&w.a, &w.d);
+        w.remove_through(&w.a, &w.b).await;
+        wait(5).await;
+        let gone = w.sent(&w.a, |message| message["event"] == "member_removed");
+        assert!(!gone.is_empty());
+        if w.lists_b(&w.b).await {
+            w.inject(&w.a, &w.b, gone[0].message.clone()).await;
+        }
+        assert_eq!(w.entry().await.phase, Phase::Left, "{plane:?} {path:?}");
+        assert!(w.info(&w.b).await.is_none());
+        let joins = w.sent(&w.b, is_join).len();
+        driver::maintain(&w.b.state).await;
+        wait(900).await;
+        assert_eq!(w.sent(&w.b, is_join).len(), joins, "{plane:?} {path:?}");
+        assert!(!w.lists_b(&w.a).await);
+        assert_eq!(w.entry().await.phase, Phase::Left);
+    }
+}
+
+/// A removal from before this attempt is still on its way.
+#[tokio::test(start_paused = true)]
+async fn an_older_removal_does_not_end_a_running_join() {
+    for (plane, path) in PATHS {
+        let w = World::new(plane).await;
+        w.leave().await;
+        w.rename(&w.a).await;
+        w.join(path).await;
+        wait(30).await;
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+        w.cut(&w.a, &w.b);
+        assert_eq!(leave_status(&w).await, StatusCode::OK);
+        w.remove_through(&w.a, &w.b).await;
+        let removal = w.sent(&w.a, |message| {
+            message["event"] == "member_removed" && message["agent_id"] == w.b.hex()
+        });
+        w.join(path).await;
+        wait(2).await;
+        assert_eq!(w.entry().await.phase, Phase::Joining, "{plane:?} {path:?}");
+        for sent in removal {
+            w.inject(&w.a, &w.b, sent.message).await;
+        }
+        assert_eq!(w.entry().await.phase, Phase::Joining, "{plane:?} {path:?}");
+        w.join_up(&w.a, &w.b);
+        wait(240).await;
+        w.assert_converged(&w.a, GroupRole::Member).await;
+    }
+}
+
+/// The inviter stops right after it committed the add, with and without its
+/// catch-up log saved.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_inviter_serves_the_result_again() {
+    for plane in PLANES {
+        for log_saved in [true, false] {
+            let label = format!("{plane:?} log saved {log_saved}");
+            let mut w = World::new(plane).await;
+            w.isolate(&w.d);
+            let leave = w.leave().await;
+            w.deliver(&leave, &w.b, &w.a).await;
+            let b = w.b.id();
+            w.a.state.rejoin.link.deliver_only(move |to, message| {
+                *to != b || want(message).is_some() || message["type"] != "result"
+            });
+            w.join(Via::Invite).await;
+            for _ in 0..600 {
+                if w.lists_b(&w.a).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(w.lists_b(&w.a).await, "{label}");
+            w.cut(&w.a, &w.b);
+            if !log_saved {
+                let _ =
+                    tokio::fs::remove_dir_all(w.a._dir.path().join("treekem-catchup-log")).await;
+            }
+            assert_eq!(w.entry().await.phase, Phase::Joining, "{label}");
+            w.restart(w.a.id()).await;
+            w.isolate(&w.d);
+            wait(240).await;
+            w.assert_converged(&w.a, GroupRole::Member).await;
+            assert_eq!(w.invites_used().await, 1, "{label}");
+        }
+    }
+}
+
+/// The group key rotated between the add and the resend. The join result
+/// comes first, then the new key.
+#[tokio::test(start_paused = true)]
+async fn a_key_rotated_after_the_add_arrives_after_the_result() {
+    let w = World::new(Plane::Gss).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.deliver(&leave, &w.b, &w.a).await;
+    let b = w.b.id();
+    w.a.state
+        .rejoin
+        .link
+        .deliver_only(move |to, message| *to != b || want(message).is_some());
+    w.join(Via::Invite).await;
+    wait(20).await;
+    assert!(w.lists_b(&w.a).await);
+    assert_eq!(w.entry().await.phase, Phase::Joining);
+    let epoch = w.info(&w.a).await.unwrap().secret_epoch;
+    w.remove_through(&w.a, &w.m).await;
+    assert!(w.info(&w.a).await.unwrap().secret_epoch > epoch);
+
+    w.a.state.rejoin.link.deliver_all();
+    wait(300).await;
+    w.assert_converged(&w.a, GroupRole::Member).await;
+}
+
+/// `b` is confirmed and can read the group.
+async fn holds_key(w: &World) -> bool {
+    let entry = w.entry().await;
+    runtime::holds_key(&w.b.state, &entry).await && entry.acknowledged
+}
+
+/// Limit 1. An invite from before a key change cannot seat the member. A
+/// fresh one can, while the first attempt runs and after it gave up.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_invite_replaces_one_from_before_a_key_change() {
+    for extra in [0, 25] {
+        for while_joining in [true, false] {
+            let label = format!("extra {extra} while joining {while_joining}");
+            let w = World::with_extra_members(Plane::Gss, extra).await;
+            w.isolate(&w.d);
+            let old = w.invite().await;
+            let leave = w.leave().await;
+            w.deliver(&leave, &w.b, &w.a).await;
+            w.remove_through(&w.a, &w.m).await;
+            let (status, body) = w.use_invite(old).await;
+            assert!(status.is_success(), "{label}: {status} {body}");
+            wait(120).await;
+            assert!(!holds_key(&w).await, "{label}: the old invite is stuck");
+            assert_eq!(w.entry().await.phase, Phase::Joining, "{label}");
+            if !while_joining {
+                wait(540).await;
+                assert_eq!(w.entry().await.phase, Phase::Withdrawing, "{label}");
+            }
+            let fresh = w.invite().await;
+            let (status, body) = w.use_invite(fresh).await;
+            assert!(status.is_success(), "{label}: {status} {body}");
+            wait(300).await;
+            assert!(holds_key(&w).await, "{label}");
+            w.assert_converged(&w.a, GroupRole::Member).await;
+        }
+    }
+}
+
+/// The member's stub is at its leave. The next admin is one revision lower.
+#[tokio::test(start_paused = true)]
+async fn a_lower_snapshot_replaces_a_stub_at_the_leave() {
+    let w = World::new(Plane::Public).await;
+    w.cut(&w.a, &w.d);
+    let leave = w.leave().await;
+    w.join(Via::Open).await;
+    wait(30).await;
+    w.assert_converged(&w.a, GroupRole::Admin).await;
+    // `a` applies the leave and goes offline before it can admit anyone.
+    w.a.state
+        .rejoin
+        .link
+        .deliver_only(|_, message| answer(message) == Some("ended"));
+    w.deliver(&leave, &w.b, &w.a).await;
+    wait(2).await;
+    w.isolate(&w.a);
+    assert_eq!(w.entry().await.phase, Phase::Joining);
+    let stub = w.head(&w.b).await;
+    assert!(stub.0 > w.head(&w.d).await.0);
+    wait(400).await;
+    assert_eq!(w.head(&w.b).await, w.head(&w.d).await);
+    w.assert_converged(&w.d, GroupRole::Admin).await;
+}
+
+/// An older binary ran in between. It ignores the departure file and drops
+/// `member_rejoins`.
+#[tokio::test(start_paused = true)]
+async fn a_downgrade_and_upgrade_in_each_phase_recovers() {
+    for phase in [Phase::Left, Phase::Joining, Phase::Withdrawing] {
+        for rejoined in [true, false] {
+            let label = format!("{phase:?} rejoined {rejoined}");
+            let mut w = World::new(Plane::Public).await;
+            w.leave().await;
+            w.rename(&w.a).await;
+            w.sync(&w.a, &w.d).await;
+            w.isolate(&w.b);
+            if phase != Phase::Left {
+                w.join(Via::Open).await;
+            }
+            if phase == Phase::Withdrawing {
+                assert_eq!(leave_status(&w).await, StatusCode::OK);
+            }
+            assert_eq!(w.entry().await.phase, phase, "{label}");
+            w.stop_and_open(w.b.id()).await;
+            if rejoined {
+                let mut info = w.info(&w.a).await.unwrap();
+                info.member_rejoins.clear();
+                info.issued_invites.clear();
+                w.put(&w.b, info).await;
+            }
+            let mut admin = w.info(&w.a).await.unwrap();
+            admin.member_rejoins.clear();
+            w.put(&w.a, admin).await;
+            w.reconnect(&w.b);
+            runtime::resume_all(&w.b.state).await;
+            wait(1_200).await;
+            let entry = w.entry().await;
+            if rejoined || phase == Phase::Joining {
+                assert!(w.lists_b(&w.b).await && w.lists_b(&w.a).await, "{label}");
+                assert_eq!(entry.phase, Phase::Seated, "{label}");
+                assert!(entry.acknowledged, "{label}");
+            } else {
+                assert_eq!(entry.phase, Phase::Left, "{label}");
+                assert!(w.info(&w.b).await.is_none(), "{label}");
+            }
+        }
+    }
+}
+
+/// An older admin seats the member and answers nothing over W2. A check
+/// could undo a removal there, so it gets none.
+#[tokio::test(start_paused = true)]
+async fn a_check_is_never_sent_to_an_old_admin() {
+    for (plane, path) in PATHS {
+        let w = World::new(plane).await;
+        let leave = w.leave().await;
+        w.deliver(&leave, &w.b, &w.a).await;
+        w.a.state.rejoin.link.act_as_old_peer();
+        w.isolate(&w.d);
+        w.join(path).await;
+        wait(700).await;
+        assert!(w.lists_b(&w.a).await && w.lists_b(&w.b).await);
+        let entry = w.entry().await;
+        assert!(entry.acknowledged && entry.admins.iter().all(|admin| !admin.answered));
+        let joins = w.sent(&w.b, is_join).len();
+        driver::maintain(&w.b.state).await;
+        wait(120).await;
+        assert_eq!(w.sent(&w.b, is_join).len(), joins, "{plane:?} {path:?}");
+
+        // A question to an old peer brings back no events.
+        w.ask(
+            &w.d,
+            &w.a,
+            &w.b,
+            RejoinWant::Status {
+                leave_digest: entry.leaves[0].leave_digest.clone(),
+            },
+        );
+        wait(5).await;
+        let pages = w.sent(&w.a, |message| {
+            message["message_type"] == "treekem_catchup_response"
+        });
+        assert!(pages
+            .iter()
+            .all(|sent| sent.message.get("rejoin_answer").is_none()));
+    }
+}
+
+/// The member is offline when its leave lands, so it misses every `ended`.
+#[tokio::test(start_paused = true)]
+async fn a_member_that_was_offline_recovers_its_seat_at_the_next_check() {
+    for (plane, path) in PATHS {
+        let w = World::new(plane).await;
+        w.isolate(&w.d);
+        let leave = w.leave().await;
+        w.join(path).await;
+        wait(660).await;
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+        w.isolate(&w.b);
+        w.deliver(&leave, &w.b, &w.a).await;
+        wait(300).await;
+        assert!(!w.lists_b(&w.a).await && w.lists_b(&w.b).await);
+        w.join_up(&w.a, &w.b);
+        w.join_up(&w.m, &w.b);
+        driver::maintain(&w.b.state).await;
+        wait(180).await;
+        w.assert_converged(&w.a, GroupRole::Member).await;
+        let used = usize::from(path == Via::Invite);
+        assert_eq!(w.invites_used().await, used, "{plane:?} {path:?}");
+    }
+}

@@ -41283,7 +41283,7 @@ pub(in crate::server) async fn leave_group(
     let local_agent = state.agent.agent_id();
     let local_agent_hex = hex::encode(local_agent.as_bytes());
     let signing_kp = state.agent.identity().agent_keypair();
-    let now_ms = now_millis_u64();
+    let now_ms = state.rejoin.clock().wall_ms;
     // #2197: read the `excluded_by_owner_recovery` state before any lock.
     // Its read restores the state from the durable frame after a restart
     // and replays nothing, so it takes no membership or `named_groups`

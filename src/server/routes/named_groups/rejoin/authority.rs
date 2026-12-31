@@ -1564,4 +1564,55 @@ mod tests {
         assert!(rejoined.store_member_rejoin(&statement, T0).is_held());
         assert!(!permit.is_live(&rejoined, &member, at(10)));
     }
+
+    /// Twenty minutes of questions from one entitled admin, then a full hour's
+    /// limit of counted answers to the same agent.
+    #[test]
+    fn status_answers_do_not_use_up_the_hourly_limit() {
+        let mut budget = AnswerBudget::default();
+        let mut now = 0;
+        for _round in 0..30 {
+            for offset in [0, 3_000, 6_000, 10_000] {
+                assert!(budget.take("g", "a", false, now + offset));
+            }
+            now += 40_000;
+        }
+        for _ in 0..ANSWERS_TO_OUTSIDER {
+            assert!(budget.take("g", "a", true, now));
+            assert!(!budget.take("g", "a", true, now + ANSWER_GAP_MS - 1));
+            now += ANSWER_GAP_MS;
+        }
+        assert!(!budget.take("g", "a", true, now));
+        assert!(budget.take("g", "a", false, now));
+        assert!(budget.take("g", "b", true, now));
+        assert!(budget.take("g", "a", true, now + ANSWER_WINDOW_MS));
+    }
+
+    #[test]
+    fn only_a_head_this_node_lacks_blocks_a_seal() {
+        let w = World::new();
+        let info = &w.base;
+        let parent = info.commit_log[0].commit.state_hash.clone();
+        let other = "ab".repeat(32);
+        let blocks = |hash: Option<&str>, revision| {
+            blocks_seal(
+                info,
+                &HeadReport {
+                    from: w.admin_id(),
+                    hash: hash.map(Into::into),
+                    revision,
+                    truncated: false,
+                },
+            )
+        };
+        let (head, at) = (info.state_hash.clone(), info.state_revision);
+        assert!(!blocks(Some(&head), Some(at)), "the same head");
+        assert!(!blocks(Some(&parent), Some(at - 1)), "behind");
+        assert!(blocks(Some(&other), Some(at + 1)), "ahead");
+        assert!(blocks(Some(&other), Some(at)), "forked");
+        assert!(!blocks(None, None) && !blocks(Some(""), None), "no head");
+        // An older peer reports a hash without a revision.
+        assert!(!blocks(Some(&parent), None), "a known commit");
+        assert!(blocks(Some(&other), None), "an unknown commit");
+    }
 }

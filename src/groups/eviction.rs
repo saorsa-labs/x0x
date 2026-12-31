@@ -552,6 +552,20 @@ impl ObligationRow {
             && !self.expired_certificates.is_empty()
     }
 
+    /// Whether the only trigger is a self-leave of a seat other than
+    /// `incarnation`, the target's current one. A later departure of the
+    /// current seat reopens the row ([`ObligationStore::intake`]).
+    #[must_use]
+    pub fn only_an_earlier_seat_left(&self, incarnation: Option<&str>) -> bool {
+        self.revocation_hashes.is_empty()
+            && self.expired_certificates.is_empty()
+            && !self.self_leave_commits.is_empty()
+            && matches!(
+                (self.incarnation.as_deref(), incarnation),
+                (Some(left), Some(current)) if left != current
+            )
+    }
+
     /// The trigger kinds, for status output.
     #[must_use]
     pub fn trigger_kinds(&self) -> Vec<&'static str> {

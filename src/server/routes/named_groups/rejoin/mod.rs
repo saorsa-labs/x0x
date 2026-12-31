@@ -13,11 +13,19 @@ pub(in crate::server) mod wire;
 #[cfg(test)]
 mod fixtures;
 #[cfg(test)]
+mod hold_scenarios;
+#[cfg(test)]
 pub(in crate::server) mod link;
+#[cfg(test)]
+mod recovery_scenarios;
 #[cfg(test)]
 mod scenarios;
 #[cfg(test)]
 mod state_table;
+#[cfg(test)]
+mod withdraw_scenarios;
+#[cfg(test)]
+mod world;
 
 pub(in crate::server) use authority::{
     admission_may_seal, covering_seq, gate_join, leave_may_apply, push_ended, receive_answer,

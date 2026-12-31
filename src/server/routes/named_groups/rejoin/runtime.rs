@@ -44,6 +44,9 @@ pub(in crate::server) struct RejoinRuntime {
     started: tokio::time::Instant,
     #[cfg(test)]
     started_wall_ms: u64,
+    /// How far this node's wall clock is ahead of the others, in tests.
+    #[cfg(test)]
+    pub(super) skew_ms: std::sync::atomic::AtomicI64,
     data_dir: std::path::PathBuf,
     departures: tokio::sync::OnceCell<Mutex<DepartureStore>>,
     phases: StdMutex<HashMap<String, PhaseView>>,
@@ -73,6 +76,8 @@ impl RejoinRuntime {
             started: tokio::time::Instant::now(),
             #[cfg(test)]
             started_wall_ms: now_millis_u64(),
+            #[cfg(test)]
+            skew_ms: std::sync::atomic::AtomicI64::new(0),
             data_dir: data_dir.to_path_buf(),
             departures: tokio::sync::OnceCell::new(),
             phases: StdMutex::default(),
@@ -91,7 +96,9 @@ impl RejoinRuntime {
         let mono_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Tests run on a paused clock, which the wall clock must follow.
         #[cfg(test)]
-        let wall_ms = now_millis_u64().max(self.started_wall_ms.saturating_add(mono_ms));
+        let wall_ms = now_millis_u64()
+            .max(self.started_wall_ms.saturating_add(mono_ms))
+            .saturating_add_signed(self.skew_ms.load(std::sync::atomic::Ordering::Relaxed));
         #[cfg(not(test))]
         let wall_ms = now_millis_u64();
         Clock { wall_ms, mono_ms }
