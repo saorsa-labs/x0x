@@ -53,6 +53,12 @@ pub(super) struct PubSubTransport {
     pub remote_send_pause: Mutex<RemoteSendPause>,
     #[cfg(test)]
     pub stalled_peers: Mutex<HashSet<PeerId>>,
+    #[cfg(test)]
+    pub(super) suppress_peer_rtt: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(super) peer_rtt_queries: AtomicU64,
+    #[cfg(test)]
+    pub(super) test_event_notify: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -85,6 +91,12 @@ impl PubSubTransport {
             remote_send_pause: Mutex::new(None),
             #[cfg(test)]
             stalled_peers: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            suppress_peer_rtt: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            peer_rtt_queries: AtomicU64::new(0),
+            #[cfg(test)]
+            test_event_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -194,6 +206,8 @@ impl GossipTransport for PubSubTransport {
         data: Bytes,
     ) -> anyhow::Result<()> {
         #[cfg(test)]
+        self.test_event_notify.notify_waiters();
+        #[cfg(test)]
         self.wait_remote_send_pause(&data).await;
         if postcard::take_from_bytes::<MessageHeader>(&data).is_ok_and(|(header, _)| {
             header.kind == MessageKind::Eager
@@ -238,12 +252,28 @@ impl GossipTransport for PubSubTransport {
         self.network.authenticated_session(peer)
     }
 
+    fn peer_rtt(&self, peer: PeerId) -> Option<Duration> {
+        #[cfg(test)]
+        if self.suppress_peer_rtt.load(Ordering::Relaxed) {
+            return None;
+        }
+        let rtt = self.network.peer_rtt(peer);
+        #[cfg(test)]
+        if rtt.is_some() {
+            self.peer_rtt_queries.fetch_add(1, Ordering::Release);
+            self.test_event_notify.notify_waiters();
+        }
+        rtt
+    }
+
     async fn send_to_peer_guarded(
         &self,
         peer: PeerId,
         stream: GossipStreamType,
         admit: saorsa_gossip_transport::SessionAdmission,
     ) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.test_event_notify.notify_waiters();
         #[cfg(test)]
         if self
             .stalled_peers
@@ -1044,6 +1074,46 @@ mod tests {
                 transport.repair_bytes.load(Ordering::Relaxed),
                 bytes.len() as u64
             );
+        }
+
+        #[tokio::test]
+        async fn peer_rtt_delegates_to_network_node() {
+            let alice = Arc::new(
+                NetworkNode::new(test_network_config(), None, None)
+                    .await
+                    .expect("alice node"),
+            );
+            let bob = Arc::new(
+                NetworkNode::new(test_network_config(), None, None)
+                    .await
+                    .expect("bob node"),
+            );
+            let transport = PubSubTransport::new(Arc::clone(&alice));
+            let bob_peer = PeerId::new(bob.peer_id().0);
+            let unknown_peer = PeerId::new([0xCC; 32]);
+
+            assert_eq!(GossipTransport::peer_rtt(&transport, unknown_peer), None);
+            assert_eq!(GossipTransport::peer_rtt(&transport, bob_peer), None);
+
+            let mut bob_addr = bob.bound_addr().await.expect("bob bound addr");
+            if bob_addr.ip().is_unspecified() {
+                bob_addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            }
+            alice.connect_addr(bob_addr).await.expect("connect bob");
+
+            let rtt = GossipTransport::peer_rtt(&transport, bob_peer)
+                .expect("connected peer must report RTT through PubSubTransport");
+            assert!(
+                rtt > Duration::ZERO && rtt < Duration::from_secs(5),
+                "expected finite positive loopback RTT, got {rtt:?}"
+            );
+            assert!(GossipTransport::peer_rtt(alice.as_ref(), bob_peer).is_some());
+
+            GossipTransport::close(&transport)
+                .await
+                .expect("close transport");
+            assert_eq!(GossipTransport::peer_rtt(&transport, bob_peer), None);
+            bob.try_shutdown().await.expect("shutdown bob");
         }
     }
 }
