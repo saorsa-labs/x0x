@@ -89,7 +89,8 @@ jobs:
   clippy:
     name: Clippy Lint
     if: *run-unless-member-draft
-    runs-on: ubuntu-latest
+    runs-on: x0x-linux-8core
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
 
@@ -145,7 +146,7 @@ jobs:
   test-build:
     name: Test Suite build
     if: *run-unless-member-draft
-    runs-on: ubuntu-latest
+    runs-on: x0x-linux-16core
     timeout-minutes: 45
     outputs:
       scratch: ${{ steps.build.outputs.scratch }}
