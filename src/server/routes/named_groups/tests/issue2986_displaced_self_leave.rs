@@ -1,6 +1,7 @@
 //! Regression tests for #2986: displaced self-leave committed by a remaining admin
 //! and bounded resend with stop-on-rejoin for self-leave.
 
+use super::super::rejoin::world::wait;
 use super::*;
 use crate::groups::displaced_self_leave::{
     DISPLACED_SELF_LEAVE_MAX_AGE_MS, DISPLACED_SELF_LEAVE_MAX_FUTURE_SKEW_MS,
@@ -19,7 +20,7 @@ async fn apply_and_wait(
 ) -> ApplyMetadataResult {
     let outcome =
         apply_named_group_metadata_event(state, event, sender, verified, envelope_bytes).await;
-    tokio::time::sleep(PAST_THE_HOLD).await;
+    wait(PAST_THE_HOLD.as_secs()).await;
     outcome
 }
 
@@ -527,7 +528,7 @@ async fn issue2986_duplicate_displaced_leave_commits_at_most_once() -> Result<()
         )
         .await;
     }
-    tokio::time::sleep(PAST_THE_HOLD).await;
+    wait(PAST_THE_HOLD.as_secs()).await;
 
     let groups = owner_state.named_groups.read().await;
     let live = groups.get(&group_id).context("group retained")?;

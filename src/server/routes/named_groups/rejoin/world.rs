@@ -127,6 +127,13 @@ impl World {
                     BASE64.encode(&node.state.agent_kem_keypair.public_bytes),
                 );
             }
+            // A key rotation needs a key for every member.
+            for n in 0..extra {
+                info.set_member_kem_public_key(
+                    &hex::encode([n + 1; 32]),
+                    BASE64.encode(&m.state.agent_kem_keypair.public_bytes),
+                );
+            }
         }
         info.seal_commit(creator, now_millis_u64() - 60_000)
             .unwrap();
@@ -252,6 +259,15 @@ impl World {
         .into_response()
         .status();
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// `by` commits something that `other`, another admin, does not get.
+    pub(super) async fn rename_apart(&self, by: &Node, other: &Node) {
+        self.cut(by, other);
+        self.rename(by).await;
+        // A commit is sent to each member at once and again after 8 s.
+        wait(10).await;
+        self.join_up(by, other);
     }
 
     pub(super) async fn invite(&self) -> String {
@@ -398,7 +414,9 @@ impl World {
         assert!(!a.has_active_member(&self.b.hex()));
         assert_eq!(
             (a.state_revision, &a.state_hash),
-            (d.state_revision, &d.state_hash)
+            (d.state_revision, &d.state_hash),
+            "{:?}",
+            self.plane
         );
         assert!(!a.is_fork_quarantined() && !d.is_fork_quarantined());
         assert!(self.info(&self.b).await.is_none());
@@ -424,7 +442,8 @@ pub(super) async fn read(response: axum::response::Response) -> (StatusCode, Val
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
-pub(super) async fn wait(seconds: u64) {
+/// Let paused time pass.
+pub(in crate::server) async fn wait(seconds: u64) {
     tokio::time::sleep(Duration::from_secs(seconds)).await;
 }
 
@@ -486,9 +505,16 @@ impl World {
         let node = self.node_mut(id);
         node.state.shutdown_started.cancel();
         wait(1).await;
+        let wall_ms = node.state.rejoin.clock().wall_ms;
         let (public, secret) = node.state.agent.identity().agent_keypair().to_bytes();
         let key = AgentKeypair::from_bytes(&public, &secret).unwrap();
         node.state = Node::open(node._dir.path(), key).await;
+        // Only paused time passed, so the new process would start in the past.
+        let behind_ms = wall_ms.saturating_sub(node.state.rejoin.clock().wall_ms);
+        node.state
+            .rejoin
+            .skew_ms
+            .store(behind_ms as i64, Ordering::Relaxed);
         restore_treekem_catchup_logs(&node.state).await;
         let node = self.nodes().into_iter().find(|node| node.id() == id);
         self.isolate(node.unwrap());
@@ -503,11 +529,12 @@ impl World {
         runtime::resume_all(&node.state).await;
     }
 
+    /// Move `node`'s wall clock, on top of any earlier move.
     pub(super) fn set_clock_ahead(&self, node: &Node, seconds: i64) {
         node.state
             .rejoin
             .skew_ms
-            .store(seconds * 1_000, Ordering::Relaxed);
+            .fetch_add(seconds * 1_000, Ordering::Relaxed);
     }
 
     pub(super) async fn head(&self, node: &Node) -> Head {

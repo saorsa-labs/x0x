@@ -65964,7 +65964,12 @@ pub(in crate::server) mod tests {
             public_messages: RwLock::new(HashMap::new()),
             public_message_tasks: RwLock::new(HashMap::new()),
             directory_pull_cooldown: std::sync::Mutex::new(Default::default()),
-            agent_kem_keypair: Arc::new(x0x::groups::kem_envelope::AgentKemKeypair::generate()?),
+            agent_kem_keypair: Arc::new(
+                x0x::groups::kem_envelope::AgentKemKeypair::load_or_generate(
+                    data_dir.join("agent_kem.key"),
+                )
+                .await?,
+            ),
             contacts,
             profile: RwLock::new(
                 x0x::profile::SelfProfile::load_from(&data_dir.join("profile.json"))

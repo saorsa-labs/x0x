@@ -32,9 +32,7 @@ async fn behind_another_admin(plane: Plane) -> (World, NamedGroupMetadataEvent, 
     let leave = w.leave().await;
     w.rename(&w.a).await;
     w.sync(&w.a, &w.d).await;
-    w.cut(&w.a, &w.d);
-    w.rename(&w.d).await;
-    w.join_up(&w.a, &w.d);
+    w.rename_apart(&w.d, &w.a).await;
     let log = w.hide_log(&w.d).await;
     (w, leave, log)
 }
@@ -200,9 +198,7 @@ async fn a_long_hold_gets_every_status_answer() {
     let leave = w.leave().await;
     w.rename(&w.a).await;
     w.sync(&w.a, &w.d).await;
-    w.cut(&w.a, &w.d);
-    w.rename(&w.d).await;
-    w.join_up(&w.a, &w.d);
+    w.rename_apart(&w.d, &w.a).await;
     let _log = w.hide_log(&w.d).await;
     // `d` is offline for each retry and back in time to block the round.
     let asked = Arc::new(StdMutex::new(w.a.state.rejoin.link.now()));
@@ -241,7 +237,7 @@ async fn a_held_leave_is_settled_by_the_members_later_leave() {
         w.rename(&w.a).await;
         w.sync(&w.a, &w.d).await;
         w.isolate(&w.a);
-        w.join_through(path_on(plane), &w.d).await;
+        w.join_through(Via::Invite, &w.d).await;
         wait(30).await;
         w.assert_converged(&w.d, GroupRole::Admin).await;
         let second = w.leave().await;
@@ -276,7 +272,7 @@ async fn a_withdrawal_and_a_returning_hold_make_one_removal() {
                 w.rename(&w.a).await;
                 w.sync(&w.a, &w.d).await;
                 w.isolate(&w.a);
-                w.join_through(path_on(plane), &w.d).await;
+                w.join_through(Via::Invite, &w.d).await;
                 wait(10).await;
                 w.assert_converged(&w.d, GroupRole::Admin).await;
                 w.leave().await;
@@ -369,8 +365,8 @@ async fn an_answer_to_one_admin_keeps_the_other_one_waiting() {
     let w = World::new(Plane::Public).await;
     let first = w.leave().await;
     let digest = digest_of(&first);
-    w.rename(&w.a).await;
-    w.sync(&w.a, &w.d).await;
+    w.rename(&w.d).await;
+    w.sync(&w.d, &w.a).await;
     w.join_through(Via::Open, &w.d).await;
     wait(30).await;
     w.leave().await;

@@ -25,7 +25,7 @@ mod state_table;
 #[cfg(test)]
 mod withdraw_scenarios;
 #[cfg(test)]
-mod world;
+pub(super) mod world;
 
 pub(in crate::server) use authority::{
     admission_may_seal, covering_seq, gate_join, leave_may_apply, push_ended, receive_answer,

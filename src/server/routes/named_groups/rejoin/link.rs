@@ -93,10 +93,10 @@ impl TestLink {
         if !self.is_active() {
             return false;
         }
-        let Ok(message) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        let Ok(mut message) = serde_json::from_slice::<serde_json::Value>(payload) else {
             return true;
         };
-        let Some(peer) = self.route(to, &message) else {
+        let Some(peer) = self.route(to, &mut message) else {
             return true;
         };
         let sender = from.agent_id();
@@ -119,8 +119,8 @@ impl TestLink {
             return None;
         }
         let encoded = payload.strip_prefix(PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX)?;
-        let message = serde_json::from_slice(encoded).ok()?;
-        let Some(peer) = self.route(to, &message) else {
+        let mut message = serde_json::from_slice(encoded).ok()?;
+        let Some(peer) = self.route(to, &mut message) else {
             return Some(false);
         };
         let sender = from.agent_id();
@@ -131,12 +131,17 @@ impl TestLink {
     }
 
     /// Record the message and find its receiver, unless it is lost.
-    fn route(&self, to: &AgentId, message: &serde_json::Value) -> Option<Arc<AppState>> {
-        let new_field = ["rejoin_query", "rejoin_answer"]
-            .iter()
-            .any(|name| message.get(name).is_some());
-        if self.old.load(Ordering::Relaxed) && new_field {
-            return None;
+    fn route(&self, to: &AgentId, message: &mut serde_json::Value) -> Option<Arc<AppState>> {
+        if self.old.load(Ordering::Relaxed) {
+            let new_message = ["rejoin_query", "rejoin_answer"]
+                .iter()
+                .any(|name| message.get(name).is_some());
+            if new_message {
+                return None;
+            }
+            if let Some(fields) = message.as_object_mut() {
+                fields.remove("rejoin");
+            }
         }
         lock(&self.sent).push(Sent {
             at: self.now(),

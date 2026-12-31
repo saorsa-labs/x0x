@@ -420,18 +420,20 @@ async fn a_late_seat_does_not_undo_a_delete() {
         let label = format!("{plane:?} {path:?}");
         let w = World::new(plane).await;
         let leave = w.leave().await;
-        w.deliver(&leave, &w.b, &w.a).await;
+        for node in [&w.a, &w.d] {
+            w.deliver(&leave, &w.b, node).await;
+        }
         let is_seat = |message: &Value| {
             message["type"] == "result"
                 || message["event"] == "member_added"
                 || is_snapshot(message)
         };
+        let b = w.b.id();
         w.a.state
             .rejoin
             .link
-            .deliver_only(move |_, message| !is_seat(message));
+            .deliver_only(move |to, message| *to != b || !is_seat(message));
         w.join(path).await;
-        let b = w.b.id();
         for _ in 0..90 {
             wait(1).await;
             if w.lists_b(&w.a).await && w.sent(&w.a, is_seat).iter().any(|sent| sent.to == b) {
@@ -630,10 +632,10 @@ async fn a_late_or_foreign_go_seals_nothing() {
     }
 }
 
-/// The first admin is cut off just after it sealed. This pins what follows:
-/// the next admin seals too, after 120 s, and the two heads differ.
+/// The first admin is cut off just after it sealed. The next admin seals too,
+/// after 120 s. Both added the same member to the same head, so they agree.
 #[tokio::test(start_paused = true)]
-async fn an_admin_cut_off_after_sealing_leaves_two_heads() {
+async fn a_second_admin_waits_for_one_cut_off_after_sealing() {
     let w = World::new(Plane::Public).await;
     let leave = w.leave().await;
     for node in [&w.a, &w.d] {
@@ -658,9 +660,7 @@ async fn an_admin_cut_off_after_sealing_leaves_two_heads() {
     let first = to_d.iter().find(|sent| sent.to == d).unwrap();
     assert!(first.at - go.at >= Duration::from_secs(120));
     w.assert_converged(&w.d, GroupRole::Member).await;
-    let (a, d) = (w.head(&w.a).await, w.head(&w.d).await);
-    assert_eq!(a.0, d.0);
-    assert_ne!(a.1, d.1);
+    assert_eq!(w.head(&w.a).await, w.head(&w.d).await);
 }
 
 /// The 120 s wait starts again after a restart, whatever the clock says.

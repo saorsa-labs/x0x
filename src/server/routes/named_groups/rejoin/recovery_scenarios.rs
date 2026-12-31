@@ -324,6 +324,10 @@ async fn a_refusal_without_an_event_never_ends_a_confirmed_seat() {
         w.cut(&w.a, &w.b);
         w.remove_through(&w.a, &w.b).await;
         let _lost = w.hide_log(&w.a).await;
+        w.a.state
+            .rejoin
+            .link
+            .deliver_only(|_, message| answer(message) == Some("refused"));
         w.join_up(&w.a, &w.b);
         wait(70).await;
         let refused = w.sent(&w.a, |message| answer(message) == Some("refused"));
@@ -420,9 +424,10 @@ async fn a_restarted_inviter_serves_the_result_again() {
             let leave = w.leave().await;
             w.deliver(&leave, &w.b, &w.a).await;
             let b = w.b.id();
-            w.a.state.rejoin.link.deliver_only(move |to, message| {
-                *to != b || want(message).is_some() || message["type"] != "result"
-            });
+            w.a.state
+                .rejoin
+                .link
+                .deliver_only(move |to, message| *to != b || want(message).is_some());
             w.join(Via::Invite).await;
             for _ in 0..600 {
                 if w.lists_b(&w.a).await {
@@ -478,8 +483,27 @@ async fn holds_key(w: &World) -> bool {
     runtime::holds_key(&w.b.state, &entry).await && entry.acknowledged
 }
 
-/// Limit 1. An invite from before a key change cannot seat the member. A
-/// fresh one can, while the first attempt runs and after it gave up.
+/// The join result carries the commits since the invite, so a member can use
+/// an invite from before a key change.
+#[tokio::test(start_paused = true)]
+async fn an_invite_from_before_a_key_change_can_still_seat_the_member() {
+    for extra in [0, 25] {
+        let w = World::with_extra_members(Plane::Gss, extra).await;
+        w.isolate(&w.d);
+        let old = w.invite().await;
+        let leave = w.leave().await;
+        w.deliver(&leave, &w.b, &w.a).await;
+        w.remove_through(&w.a, &w.m).await;
+        let (status, body) = w.use_invite(old).await;
+        assert!(status.is_success(), "{status} {body}");
+        wait(300).await;
+        w.assert_converged(&w.a, GroupRole::Member).await;
+    }
+}
+
+/// Limit 1. The join result cannot reach the member, and the new key alone
+/// does not seat it. A fresh invite does, while the first attempt runs and
+/// after it gave up.
 #[tokio::test(start_paused = true)]
 async fn a_fresh_invite_replaces_one_from_before_a_key_change() {
     for extra in [0, 25] {
@@ -491,15 +515,25 @@ async fn a_fresh_invite_replaces_one_from_before_a_key_change() {
             let leave = w.leave().await;
             w.deliver(&leave, &w.b, &w.a).await;
             w.remove_through(&w.a, &w.m).await;
+            let b = w.b.id();
+            w.a.state.rejoin.link.deliver_only(move |to, message| {
+                let page = message["message_type"] == "treekem_catchup_response"
+                    && answer(message).is_none();
+                let removed = answer(message) == Some("removed");
+                *to != b || !(page || removed || message["type"] == "result")
+            });
             let (status, body) = w.use_invite(old).await;
             assert!(status.is_success(), "{label}: {status} {body}");
             wait(120).await;
+            let shares = w.sent(&w.a, |message| message["event"] == "secure_share_delivered");
+            assert!(shares.iter().any(|sent| sent.to == b), "{label}");
             assert!(!holds_key(&w).await, "{label}: the old invite is stuck");
             assert_eq!(w.entry().await.phase, Phase::Joining, "{label}");
             if !while_joining {
                 wait(540).await;
                 assert_eq!(w.entry().await.phase, Phase::Withdrawing, "{label}");
             }
+            w.a.state.rejoin.link.deliver_all();
             let fresh = w.invite().await;
             let (status, body) = w.use_invite(fresh).await;
             assert!(status.is_success(), "{label}: {status} {body}");
@@ -511,25 +545,34 @@ async fn a_fresh_invite_replaces_one_from_before_a_key_change() {
 }
 
 /// The member's stub is at its leave. The next admin is one revision lower.
+/// A receiver takes a snapshot only from the admin that signed its head.
 #[tokio::test(start_paused = true)]
 async fn a_lower_snapshot_replaces_a_stub_at_the_leave() {
     let w = World::new(Plane::Public).await;
+    w.rename(&w.d).await;
+    for node in [&w.a, &w.b, &w.m] {
+        w.sync(&w.d, node).await;
+    }
+    wait(10).await;
     w.cut(&w.a, &w.d);
     let leave = w.leave().await;
     w.join(Via::Open).await;
-    wait(30).await;
-    w.assert_converged(&w.a, GroupRole::Admin).await;
+    wait(130).await;
+    w.assert_converged(&w.d, GroupRole::Admin).await;
+    assert_eq!(w.head(&w.a).await, w.head(&w.d).await);
     // `a` applies the leave and goes offline before it can admit anyone.
     w.a.state
         .rejoin
         .link
         .deliver_only(|_, message| answer(message) == Some("ended"));
+    w.cut(&w.b, &w.d);
     w.deliver(&leave, &w.b, &w.a).await;
     wait(2).await;
     w.isolate(&w.a);
     assert_eq!(w.entry().await.phase, Phase::Joining);
     let stub = w.head(&w.b).await;
     assert!(stub.0 > w.head(&w.d).await.0);
+    w.join_up(&w.b, &w.d);
     wait(400).await;
     assert_eq!(w.head(&w.b).await, w.head(&w.d).await);
     w.assert_converged(&w.d, GroupRole::Admin).await;
