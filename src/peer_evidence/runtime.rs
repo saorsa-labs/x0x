@@ -832,6 +832,21 @@ impl EvidenceRuntime {
             None => Ok(None),
         }
     }
+    /// Classified non-blocking usability probe for own-machine naming (#2977).
+    pub(crate) fn try_usable_classified(
+        &self,
+        agent: AgentId,
+        machine: MachineId,
+        now: u64,
+    ) -> super::TryUsableOutcome {
+        if !self.ready.is_cancelled() {
+            return super::TryUsableOutcome::Busy;
+        }
+        match self.store.get() {
+            Some(store) => store.try_usable_classified(agent, machine, now),
+            None => super::TryUsableOutcome::Missing,
+        }
+    }
     /// Resolve a recipient when its live sources are empty.
     pub fn usable_agent(&self, agent: AgentId, now: u64) -> Option<Arc<EvidenceView>> {
         if !self.ready.is_cancelled() {

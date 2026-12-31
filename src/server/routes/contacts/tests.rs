@@ -1622,3 +1622,6 @@ async fn delete_contact_purges_the_outbound_contact_requests() {
         .unwrap()
         .contains(&peer));
 }
+
+#[path = "autoname_tests.rs"]
+mod autoname_tests;
