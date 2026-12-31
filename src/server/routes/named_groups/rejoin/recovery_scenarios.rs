@@ -1438,3 +1438,387 @@ async fn an_add_from_an_untracked_admin_applies_the_leave_without_marking_it_ans
         );
     }
 }
+
+/// Helium part 4 finding 1: a non-replacing leave save failure must roll back
+/// `group-departures.json` (and keep any pending join attempt) while
+/// `ReplacedNotDurable` keeps the departure entry because the removed row is live.
+#[tokio::test(start_paused = true)]
+async fn a_failed_leave_save_rolls_back_the_departure_entry() {
+    // (a) First leave (no prior departure entry), non-replacing failure.
+    for fault in [SaveFault::NotReplaced, SaveFault::Error] {
+        let w = World::new(Plane::Public).await;
+        assert!(w.b.state.rejoin.entry(&w.group).await.is_none());
+        let _fault = set_save_fault(&w.b.state, fault);
+        assert_eq!(leave_status(&w).await, StatusCode::SERVICE_UNAVAILABLE);
+        drop(_fault);
+        assert!(
+            w.b.state.rejoin.entry(&w.group).await.is_none(),
+            "{fault:?}: uncommitted first leave must be rolled back"
+        );
+        assert!(w.lists_b(&w.b).await, "{fault:?}: seat still active");
+    }
+
+    // (b) Existing `Seated` unacknowledged entry with a live pending join
+    // attempt: non-replacing failure rolls back phase, leaves and seq and keeps
+    // the pending join attempt intact.
+    {
+        let w = unacknowledged(Plane::Public).await;
+        let before = w.entry().await;
+        let attempt_key = join_result_key(&w.group, &w.b.hex());
+        assert!(w
+            .b
+            .state
+            .pending_join_attempts
+            .lock()
+            .unwrap()
+            .contains_key(&attempt_key));
+
+        let _fault = set_save_fault(&w.b.state, SaveFault::NotReplaced);
+        assert_eq!(leave_status(&w).await, StatusCode::SERVICE_UNAVAILABLE);
+        drop(_fault);
+
+        let after = w.entry().await;
+        assert_eq!(after.phase, Phase::Seated);
+        assert_eq!(after.acknowledged, before.acknowledged);
+        assert_eq!(after.last_seq, before.last_seq);
+        assert_eq!(after.leaves.len(), before.leaves.len());
+        assert!(w.b.state.rejoin.has_attempt(&w.group));
+        assert!(
+            w.b.state
+                .pending_join_attempts
+                .lock()
+                .unwrap()
+                .contains_key(&attempt_key),
+            "pending join attempt must survive a non-replacing leave save failure"
+        );
+        assert!(w.lists_b(&w.b).await);
+    }
+
+    // (c) `ReplacedNotDurable`: the `Row::Removed` record is live and renamed
+    // on disk, so the departure entry must stay in `Withdrawing`.
+    {
+        let w = unacknowledged(Plane::Public).await;
+        let _fault = set_save_fault(&w.b.state, SaveFault::ReplacedNotDurable);
+        assert_eq!(leave_status(&w).await, StatusCode::SERVICE_UNAVAILABLE);
+        drop(_fault);
+        assert_eq!(w.entry().await.phase, Phase::Withdrawing);
+        assert!(!w.lists_b(&w.b).await);
+    }
+}
+
+/// Helium part 4 finding 2: when replacing an earlier `Joining` attempt's stub
+/// fails to persist durably, both the previous stub and the previous departure
+/// attempt must be restored.
+#[tokio::test(start_paused = true)]
+async fn a_failed_stub_replacement_restores_the_previous_stub() {
+    for base_seats in [false, true] {
+        for fault in [
+            SaveFault::SkipOneThenReplacedNotDurableAfterWrite,
+            SaveFault::SkipOneThenOneShotError,
+        ] {
+            let label = format!("base_seats {base_seats} fault {fault:?}");
+            let w = World::new(Plane::Public).await;
+            w.isolate(&w.d);
+            let link_base = if base_seats {
+                Some(w.invite().await)
+            } else {
+                None
+            };
+            let leave = w.leave().await;
+            w.deliver(&leave, &w.b, &w.a).await;
+            let link1 = w.invite().await;
+            let link2 = match link_base {
+                Some(link) => link,
+                None => w.invite().await,
+            };
+
+            // Start invite 1 while `a` is offline so `b` stays in `Joining`
+            // with stub1 on disk.
+            w.isolate(&w.b);
+            let (status, body) = w.use_invite(link1).await;
+            assert!(status.is_success(), "{label}: {status} {body}");
+            let before_entry = w.entry().await;
+            let before_stub = w.info(&w.b).await.expect("stub1 present");
+            assert_eq!(before_entry.phase, Phase::Joining, "{label}");
+
+            let _fault = set_save_fault(&w.b.state, fault);
+            let (status2, _body2) = w.use_invite(link2).await;
+            drop(_fault);
+
+            assert_eq!(status2, StatusCode::SERVICE_UNAVAILABLE, "{label}");
+            assert_eq!(
+                w.info(&w.b).await,
+                Some(before_stub),
+                "{label}: previous stub must be restored"
+            );
+            let after_entry = w.entry().await;
+            assert_eq!(after_entry.phase, Phase::Joining, "{label}");
+            assert_eq!(after_entry.last_seq, before_entry.last_seq, "{label}");
+            assert_eq!(after_entry.join, before_entry.join, "{label}");
+            let attempt_key = join_result_key(&w.group, &w.b.hex());
+            assert!(
+                w.b.state
+                    .pending_join_attempts
+                    .lock()
+                    .unwrap()
+                    .contains_key(&attempt_key),
+                "{label}: previous attempt must be registered again"
+            );
+        }
+    }
+}
+
+/// Helium part 11 finding 2 / Neon part 11 finding 1: a `refused` carrying a
+/// historical removal commit at or below `last_seat_revision` must be rejected
+/// even while `Joining` with no local `GroupInfo` record.
+#[tokio::test(start_paused = true)]
+async fn a_stale_historical_removal_below_last_seat_revision_is_rejected() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    w.isolate(&w.b);
+    // Capture a valid admin removal of `b` at an early revision (rev 2).
+    w.remove_through(&w.a, &w.b).await;
+    let early_rev = w.head(&w.a).await.0;
+    let early_removal = {
+        let logs = w.a.state.treekem_event_log.read().await;
+        logs.get(&w.group)
+            .into_iter()
+            .flatten()
+            .find(|event| {
+                matches!(
+                    event,
+                    NamedGroupMetadataEvent::MemberRemoved {
+                        agent_id,
+                        commit: Some(c),
+                        ..
+                    } if agent_id == &w.b.hex() && c.revision == early_rev
+                )
+            })
+            .cloned()
+            .expect("logged early removal")
+    };
+
+    // Put `b` into `Joining` on an open join (`info` is `None`) with
+    // `last_seat_revision` strictly above `early_rev`.
+    let _leave = w.leave().await;
+    let (status, body) = w.open_join(&w.a).await;
+    assert!(status.is_success(), "{status} {body}");
+    wait(1).await;
+    assert!(
+        w.info(&w.b).await.is_none(),
+        "open join has no local record"
+    );
+    let mut entry = w.entry().await;
+    assert_eq!(entry.phase, Phase::Joining);
+    entry.last_seat_revision = early_rev + 5;
+    w.b.state.rejoin.save(&entry).await.unwrap();
+    let seq = entry.last_seq;
+
+    // Deliver `Refused` carrying the stale rev 2 removal from addressed admin `a`.
+    // `b` must NOT treat it as a valid removal (must NOT enter `Left`); instead
+    // it treats it as an event-less refusal and advances to `d` or `Withdrawing`.
+    let answer = RejoinAnswer {
+        query_id: None,
+        reply: RejoinReply::Refused {
+            seq,
+            event: Some(Box::new(early_removal)),
+        },
+    };
+    super::receive_answer(&w.b.state, &w.a.id(), &w.group, answer).await;
+    let after = w.entry().await;
+    assert_ne!(
+        after.phase,
+        Phase::Left,
+        "stale removal below last_seat_revision must not end the attempt in Left"
+    );
+}
+
+/// Neon part 4: (a) an active-member open-join rejoin must never fall through
+/// to sealing if the member is removed concurrently during `gate_join`;
+/// (b) on a permitted `AllowSeal` rejoin, `admission_may_seal` must re-verify
+/// the Section 3 table and `highest_withdraw_seq` on the freshly re-read `info`.
+#[tokio::test(start_paused = true)]
+async fn open_join_active_rejoin_never_falls_through_to_seal_and_rechecks_table() {
+    // (a) Active-member open-join with `rejoin` (`check: true`, `needs: Seat`):
+    // member removed concurrently during `gate_join` must NOT fall through to seal.
+    {
+        let w = World::new(Plane::Public).await;
+        w.isolate(&w.d);
+        w.leave().await;
+        w.join(Via::Open).await;
+        wait(30).await;
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+        let statement = w.entry().await.statement.unwrap();
+        let b_hex = w.b.hex();
+        let a_hex = w.a.hex();
+
+        w.a.state.rejoin.on_next_gate_join_ordinary(move |live| {
+            live.remove_member(&b_hex, Some(a_hex));
+        });
+        let rejoin = super::wire::JoinRejoin {
+            statement,
+            check: true,
+            needs: Some(super::wire::RejoinNeeds::Seat),
+        };
+        handle_open_join_request(
+            Arc::clone(&w.a.state),
+            w.b.id(),
+            w.group.clone(),
+            None,
+            Some(Box::new(rejoin)),
+        )
+        .await;
+        assert!(
+            !w.lists_b(&w.a).await,
+            "active-member rejoin must never fall through to sealing an unapproved add"
+        );
+    }
+
+    // (b) Permitted `AllowSeal` open-join: if a same-`seq` statement + uncovered
+    // removal appears on the freshly re-read `info` after `gate_join`,
+    // `admission_may_seal` must re-check the Section 3 table and refuse to seal.
+    {
+        let w = World::new(Plane::Public).await;
+        w.isolate(&w.d);
+        let leave = w.leave().await;
+        w.deliver(&leave, &w.b, &w.a).await;
+        assert!(!w.lists_b(&w.a).await);
+
+        let b_hex = w.b.hex();
+        let a_kp_bytes = w.a.state.agent.identity().agent_keypair().to_bytes();
+        let b_kp_bytes = w.b.state.agent.identity().agent_keypair().to_bytes();
+        let group_id = w.group.clone();
+        w.a.state.rejoin.on_next_gate_join_ordinary(move |live| {
+            // Re-add and deliberately remove `b` with an admin commit so the
+            // ending commit is no longer covered, and store a high-seq statement.
+            let a_kp =
+                crate::identity::AgentKeypair::from_bytes(&a_kp_bytes.0, &a_kp_bytes.1).unwrap();
+            let b_kp =
+                crate::identity::AgentKeypair::from_bytes(&b_kp_bytes.0, &b_kp_bytes.1).unwrap();
+            let now = live.updated_at.saturating_add(10);
+            live.add_member(b_hex.clone(), GroupRole::Member, None, None);
+            live.seal_commit(&a_kp, now).unwrap();
+            let high_stmt = crate::groups::rejoin::RejoinStatementV1::sign(
+                group_id,
+                u64::MAX - 1,
+                vec![crate::groups::rejoin::LeaveRef {
+                    leave_digest: "ab".repeat(32),
+                    leave_revision: 1,
+                }],
+                &b_kp,
+            )
+            .unwrap();
+            assert!(live.store_member_rejoin(&high_stmt, now + 1).is_held());
+            live.remove_member(&b_hex, None);
+            live.seal_commit(&a_kp, now + 2).unwrap();
+        });
+        w.join(Via::Open).await;
+        wait(30).await;
+        assert!(
+            !w.lists_b(&w.a).await,
+            "admission_may_seal must re-check Section 3 table on refreshed info before sealing"
+        );
+    }
+}
+
+/// Neon part 11 finding 2: `apply_leave_named_by_add` must reject commits for
+/// a different `group_id` or from an unauthorized actor.
+#[tokio::test(start_paused = true)]
+async fn apply_leave_named_by_add_rejects_mismatched_group_id_and_unauthorized_actor() {
+    let w = World::new(Plane::Public).await;
+    w.isolate(&w.d);
+    let leave = w.leave().await;
+    w.join(Via::Open).await;
+    wait(30).await;
+    w.assert_converged(&w.a, GroupRole::Admin).await;
+    let before = w.head(&w.b).await;
+
+    let leave_commit = match &leave {
+        NamedGroupMetadataEvent::MemberRemoved {
+            commit: Some(c), ..
+        } => c.clone(),
+        _ => panic!("expected MemberRemoved with commit"),
+    };
+
+    // Build a structurally valid commit signed by admin `d` referencing
+    // `leave_commit` as its parent, but for a different `group_id`.
+    let mut wrong_group_info = w.info(&w.b).await.unwrap();
+    wrong_group_info.state_revision = leave_commit.revision;
+    wrong_group_info.state_hash = leave_commit.state_hash.clone();
+    if let Some(genesis) = wrong_group_info.genesis.as_mut() {
+        genesis.group_id = "other-group".into();
+    }
+    wrong_group_info.mls_group_id = "other-group".into();
+    let wrong_group_commit = wrong_group_info
+        .seal_commit(
+            w.d.state.agent.identity().agent_keypair(),
+            w.b.state.rejoin.clock().wall_ms,
+        )
+        .unwrap();
+
+    // Also build a structurally valid commit signed by non-admin member `m`.
+    let mut non_admin_info = w.info(&w.b).await.unwrap();
+    non_admin_info.state_revision = leave_commit.revision;
+    non_admin_info.state_hash = leave_commit.state_hash.clone();
+    let non_admin_commit = non_admin_info
+        .seal_commit(
+            w.m.state.agent.identity().agent_keypair(),
+            w.b.state.rejoin.clock().wall_ms,
+        )
+        .unwrap();
+
+    {
+        let membership = group_membership_lock(&w.b.state, &w.group).await;
+        let _guard = membership.lock().await;
+        assert!(
+            !super::apply_leave_named_by_add(
+                &w.b.state,
+                &w.group,
+                &w.d.hex(),
+                &wrong_group_commit,
+            )
+            .await,
+            "mismatched commit.group_id must be rejected"
+        );
+        assert!(
+            !super::apply_leave_named_by_add(&w.b.state, &w.group, &w.m.hex(), &non_admin_commit,)
+                .await,
+            "non-admin actor must be rejected"
+        );
+    }
+    assert_eq!(w.head(&w.b).await, before);
+    assert!(w.lists_b(&w.b).await);
+    assert_eq!(w.entry().await.phase, Phase::Seated);
+}
+
+/// Neon part 11 finding 3: when `current_entry` reconciles `Withdrawing` back
+/// to `Seated` and runs `resume`, it must return the post-`resume` entry from
+/// the store (with expired `deadline_ms` cleared), not the stale pre-`resume`
+/// snapshot.
+#[tokio::test(start_paused = true)]
+async fn current_entry_returns_post_resume_entry_after_reconciliation() {
+    let w = unacknowledged(Plane::Public).await;
+    let mut entry = w.entry().await;
+    // Simulate an interrupted DELETE from `Seated, unacknowledged` whose
+    // 10-minute deadline has already passed.
+    entry.phase = Phase::Withdrawing;
+    entry.pending_drop_head = None;
+    entry.deadline_ms = Some(w.b.state.rejoin.clock().wall_ms.saturating_sub(1_000));
+    w.b.state.rejoin.save(&entry).await.unwrap();
+
+    let returned = {
+        let membership = group_membership_lock(&w.b.state, &w.group).await;
+        let _guard = membership.lock().await;
+        runtime::current_entry(&w.b.state, &w.group)
+            .await
+            .expect("reconciled entry")
+    };
+    let stored = w.entry().await;
+    assert_eq!(returned.phase, Phase::Seated);
+    assert!(!returned.acknowledged);
+    assert_eq!(
+        returned.deadline_ms, None,
+        "current_entry must return the post-resume entry with expired deadline cleared"
+    );
+    assert_eq!(returned, stored);
+}

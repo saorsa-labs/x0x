@@ -159,6 +159,9 @@ pub(crate) fn decide_removal(
     leave: Option<&GroupStateCommit>,
     check: CatchUpCheck,
 ) -> RemovalAction {
+    if info.secure_plane != crate::mls::SecureGroupPlane::Gss {
+        return RemovalAction::Silent;
+    }
     if info.state_revision < min_revision {
         return RemovalAction::CatchUp;
     }
@@ -199,7 +202,8 @@ pub(crate) fn accepts_withdraw(
             .commit_log
             .iter()
             .any(|link| link.roster.contains_key(member) || link.commit.committed_by == member);
-    sender == member
+    info.secure_plane == crate::mls::SecureGroupPlane::Gss
+        && sender == member
         && known
         && !info.is_banned(member)
         && !info.withdrawn
@@ -549,7 +553,17 @@ mod tests {
             RemovalAction,
         );
         let forked = quarantined(&w.base);
+        let mut treekem = w.base.clone();
+        treekem.secure_plane = crate::mls::SecureGroupPlane::TreeKem;
         let rows: Vec<Row> = vec![
+            (
+                "treekem plane",
+                &treekem,
+                head,
+                None,
+                Clear,
+                RemovalAction::Silent,
+            ),
             (
                 "head below the floor",
                 &w.base,
@@ -667,9 +681,12 @@ mod tests {
         let mut gone = w.base.clone();
         gone.withdrawn = true;
         let forked = quarantined(&w.base);
+        let mut treekem = w.base.clone();
+        treekem.secure_plane = crate::mls::SecureGroupPlane::TreeKem;
 
         type Row<'a> = (&'a str, &'a GroupInfo, &'a str, &'a str, u64, bool, bool);
         let rows: Vec<Row> = vec![
+            ("treekem", &treekem, &member, &member, 5, false, false),
             ("member", &w.base, &member, &member, 5, false, true),
             (
                 "another agent",

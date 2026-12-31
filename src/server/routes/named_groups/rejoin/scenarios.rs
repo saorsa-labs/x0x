@@ -38,18 +38,61 @@ async fn a_statement_at_another_admin_cancels_the_removal() {
     for (plane, path) in PATHS {
         let w = World::new(plane).await;
         let leave = w.leave().await;
+        // `a` signs the displacing commit at `parent + 1`, so
+        // `choose_displaced_self_leave_actor` selects `a` as the sole actor.
+        // `d` then signs the head commit so `d` can serve an OpenJoin snapshot
+        // while `a` remains the chosen actor for `leave`. `b` rejoins through
+        // `d`, so `a` has no local copy of the statement and must query `d`.
         w.rename(&w.a).await;
         w.sync(&w.a, &w.d).await;
-        w.join(path).await;
+        w.rename(&w.d).await;
+        w.sync(&w.d, &w.a).await;
+        let before = w.info(&w.a).await.unwrap();
+        w.join_through(path, &w.d).await;
         wait(60).await;
-        w.assert_converged(&w.a, GroupRole::Admin).await;
+        w.assert_converged(&w.d, GroupRole::Admin).await;
+        assert!(
+            w.info(&w.d)
+                .await
+                .unwrap()
+                .member_rejoins
+                .contains_key(&w.b.hex()),
+            "{plane:?} {path:?}: d must hold b's statement"
+        );
+        assert!(
+            !w.info(&w.a)
+                .await
+                .unwrap()
+                .member_rejoins
+                .contains_key(&w.b.hex()),
+            "{plane:?} {path:?}: a must not already hold b's statement"
+        );
 
         w.isolate(&w.b);
-        w.deliver(&leave, &w.b, &w.d).await;
+        w.deliver(&leave, &w.b, &w.a).await;
         wait(120).await;
-        assert_eq!(w.role_of_b(&w.d).await, Some(GroupRole::Admin));
+        assert!(
+            w.sent(&w.a, |m| want(m) == Some("status"))
+                .iter()
+                .any(|sent| sent.to == w.d.id()),
+            "{plane:?} {path:?}: chosen actor a must query d for status"
+        );
+        assert!(
+            w.sent(&w.d, |m| answer(m) == Some("rejoined"))
+                .iter()
+                .any(|sent| sent.to == w.a.id()),
+            "{plane:?} {path:?}: d must answer rejoined to a"
+        );
         let (a, d) = (w.info(&w.a).await.unwrap(), w.info(&w.d).await.unwrap());
+        assert!(
+            a.member_rejoins.contains_key(&w.b.hex()),
+            "{plane:?} {path:?}: a must store the statement learned from d"
+        );
+        assert_eq!(w.role_of_b(&w.a).await, Some(GroupRole::Admin));
+        assert_eq!(w.role_of_b(&w.d).await, Some(GroupRole::Admin));
+        assert_eq!(a.state_hash, before.state_hash, "{plane:?} {path:?}");
         assert_eq!(a.state_hash, d.state_hash, "{plane:?} {path:?}");
+        assert_eq!(a.secret_epoch, before.secret_epoch, "{plane:?} {path:?}");
         assert!(!a.is_fork_quarantined() && !d.is_fork_quarantined());
     }
 }

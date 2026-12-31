@@ -950,20 +950,27 @@ pub(in crate::server) fn reconcile(entry: &DepartureEntry, live: &Live, now: Clo
                 effects.push(Effect::DropGroup);
             }
         }
-        Phase::Seated => {
-            let resumes =
-                *live != Live::NoRecord && next.join.is_some() && next.statement.is_some();
-            if resumes {
+        Phase::Seated => match live {
+            Live::Record {
+                row: Row::Absent, ..
+            } if next.join.is_some() && next.statement.is_some() => {
                 enter_joining(&mut next, now);
                 effects.extend([
                     Effect::RegisterPendingJoin,
                     Effect::SendJoin { admin: None },
                 ]);
-            } else {
+            }
+            Live::Record {
+                row: Row::Removed, ..
+            } => {
+                enter_left(&mut next);
+                effects.extend([Effect::ClearPendingJoin, Effect::DropGroup]);
+            }
+            _ => {
                 enter_left(&mut next);
                 effects.push(Effect::ClearPendingJoin);
             }
-        }
+        },
         Phase::Joining => {
             let resumes = next.join.is_some()
                 && next.statement.is_some()

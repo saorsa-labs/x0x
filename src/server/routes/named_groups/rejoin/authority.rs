@@ -460,20 +460,89 @@ impl Drop for WaitingForHeads<'_> {
     }
 }
 
+/// Tracks catch-up head reports from asked admins during one [`catch_up_check`].
+///
+/// Delayed older reports must never overwrite a higher-revision or truncated
+/// report from the same peer, and every distinct head reported by a peer stays
+/// checked against the final local state.
+struct HeadCheckTracker {
+    peers: HashSet<String>,
+    latest: HashMap<String, HeadReport>,
+    seen: Vec<HeadReport>,
+}
+
+impl HeadCheckTracker {
+    fn new(peers: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            peers: peers.into_iter().collect(),
+            latest: HashMap::new(),
+            seen: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, report: HeadReport) {
+        if !self.peers.contains(&report.from) {
+            return;
+        }
+        let duplicate = self.seen.iter().any(|existing| {
+            existing.from == report.from
+                && existing.hash == report.hash
+                && existing.revision == report.revision
+        });
+        if !duplicate {
+            self.seen.push(report.clone());
+        }
+        match self.latest.get_mut(&report.from) {
+            None => {
+                self.latest.insert(report.from.clone(), report);
+            }
+            Some(current) => {
+                if Self::replaces_latest(current, &report) {
+                    *current = report;
+                }
+            }
+        }
+    }
+
+    fn replaces_latest(current: &HeadReport, incoming: &HeadReport) -> bool {
+        match (current.revision, incoming.revision) {
+            (Some(cur), Some(inc)) => {
+                inc > cur
+                    || (inc == cur
+                        && incoming.hash == current.hash
+                        && (!incoming.truncated || current.truncated))
+            }
+            (None, Some(_)) => !current.truncated || incoming.hash == current.hash,
+            (Some(_), None) => false,
+            (None, None) => incoming.hash == current.hash && !incoming.truncated,
+        }
+    }
+
+    fn all_complete(&self) -> bool {
+        self.latest.len() == self.peers.len()
+            && self.latest.values().all(|report| !report.truncated)
+    }
+
+    fn blocks(&self, info: &GroupInfo) -> bool {
+        self.seen.iter().any(|report| blocks_seal(info, report))
+    }
+}
+
 /// Ask up to eight other active admins for commits this node lacks.
 async fn catch_up_check(state: &Arc<AppState>, group_id: &str, member: &str) -> CatchUpCheck {
     let Some((_, info)) = live_record(state, group_id).await else {
         return CatchUpCheck::Blocked;
     };
-    let peers = other_admins(state, &info, member);
+    let peers: Vec<(String, AgentId)> = other_admins(state, &info, member)
+        .into_iter()
+        .filter_map(|hex| parse_agent_id_hex(&hex).ok().map(|id| (hex, id)))
+        .collect();
     if peers.is_empty() {
         return CatchUpCheck::Clear;
     }
     let (_waiting, mut received) = WaitingForHeads::listen(state, info.stable_group_id());
-    for peer in &peers {
-        let Ok(peer) = parse_agent_id_hex(peer) else {
-            continue;
-        };
+    for (_, peer) in &peers {
+        let peer = *peer;
         let task_state = Arc::clone(state);
         let group_id = group_id.to_string();
         state.spawn_detached(async move {
@@ -481,19 +550,17 @@ async fn catch_up_check(state: &Arc<AppState>, group_id: &str, member: &str) -> 
         });
     }
     let deadline = tokio::time::Instant::now() + Duration::from_millis(CATCH_UP_MS);
-    let mut latest: HashMap<String, HeadReport> = HashMap::new();
+    let mut tracker = HeadCheckTracker::new(peers.into_iter().map(|(hex, _)| hex));
     while let Ok(Some(report)) = tokio::time::timeout_at(deadline, received.recv()).await {
-        if peers.contains(&report.from) {
-            latest.insert(report.from.clone(), report);
-        }
-        if latest.len() == peers.len() && latest.values().all(|report| !report.truncated) {
+        tracker.record(report);
+        if tracker.all_complete() {
             break;
         }
     }
     let Some((_, info)) = live_record(state, group_id).await else {
         return CatchUpCheck::Blocked;
     };
-    if latest.values().any(|report| blocks_seal(&info, report)) {
+    if tracker.blocks(&info) {
         tracing::info!(group_id = %LogHexId::group(group_id), "another admin holds a head this node lacks; not sealing");
         return CatchUpCheck::Blocked;
     }
@@ -700,8 +767,14 @@ pub(in crate::server) enum JoinSource {
 /// What the join path does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::server) enum JoinGate {
-    /// Run the join as before this protocol.
+    /// No valid `rejoin` (or out-of-scope plane): run the join as before this
+    /// protocol.
     Ordinary,
+    /// Active member with a valid `rejoin`: only serve a snapshot if still
+    /// active; never seal.
+    ServeActiveOnly,
+    /// Valid `rejoin` authorised by a live `go_ahead: admit` permit.
+    AllowSeal,
     /// The join is handled.
     Stop,
 }
@@ -718,7 +791,7 @@ pub(in crate::server) async fn gate_join(
 ) -> JoinGate {
     let gate = gate_join_inner(state, group_key, info, member, rejoin, source).await;
     #[cfg(test)]
-    if gate == JoinGate::Ordinary {
+    if gate != JoinGate::Stop {
         let hook = lock(&state.rejoin.authority.gate_join_hook).take();
         if let Some(hook) = hook {
             if let Some(live) = state.named_groups.write().await.get_mut(group_key) {
@@ -740,7 +813,7 @@ async fn gate_join_inner(
     let Some(rejoin) = rejoin else {
         return JoinGate::Ordinary;
     };
-    if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
+    if info.secure_plane != x0x::mls::SecureGroupPlane::Gss {
         return JoinGate::Ordinary;
     }
     let member_hex = hex::encode(member.as_bytes());
@@ -782,7 +855,7 @@ async fn gate_join_inner(
                     && permit.ended_by == ended_by
                     && permit_is_live(state, &permit);
                 return if valid {
-                    JoinGate::Ordinary
+                    JoinGate::AllowSeal
                 } else {
                     JoinGate::Stop
                 };
@@ -804,12 +877,55 @@ fn permit_is_live(state: &AppState, permit: &AdmitPermit) -> bool {
     !permit.cancel.is_cancelled() && state.rejoin.clock().mono_ms <= permit.expires_mono_ms
 }
 
-/// The last check before a join seals. A join with no `rejoin` has no permit
-/// and is not limited.
-pub(in crate::server) fn admission_may_seal(state: &AppState) -> bool {
-    ADMIT_PERMIT
-        .try_with(|permit| permit_is_live(state, permit))
-        .unwrap_or(true)
+/// The last check before a join seals, under the membership lock against the
+/// refreshed `info`. Re-verifies the Section 3 admission table, the withdrawal
+/// fence and the live `go` permit whenever `rejoin` was honoured.
+pub(in crate::server) fn admission_may_seal(
+    state: &AppState,
+    info: &GroupInfo,
+    member_hex: &str,
+    rejoin: Option<&JoinRejoin>,
+    gate: JoinGate,
+) -> bool {
+    match gate {
+        JoinGate::Stop | JoinGate::ServeActiveOnly => false,
+        JoinGate::Ordinary => ADMIT_PERMIT
+            .try_with(|permit| permit_is_live(state, permit))
+            .unwrap_or(true),
+        JoinGate::AllowSeal => {
+            let Some(rejoin) = rejoin else {
+                return false;
+            };
+            if info.secure_plane != x0x::mls::SecureGroupPlane::Gss {
+                return false;
+            }
+            let stable = info.stable_group_id();
+            let statement = &rejoin.statement;
+            if statement
+                .verify(stable, member_hex, info.state_revision)
+                .is_err()
+            {
+                return false;
+            }
+            let now = state.rejoin.clock();
+            let fence =
+                lock(&state.rejoin.authority.fence).highest(stable, member_hex, now.mono_ms);
+            let JoinDecision::AskToAdmit { ended_by } =
+                decide_join(info, Some(statement), rejoin.check, fence)
+            else {
+                return false;
+            };
+            ADMIT_PERMIT
+                .try_with(|permit| {
+                    permit.group_id == stable
+                        && permit.member == member_hex
+                        && permit.seq == statement.seq
+                        && permit.ended_by == ended_by
+                        && permit_is_live(state, permit)
+                })
+                .unwrap_or(false)
+        }
+    }
 }
 
 async fn store_and_serve(
@@ -831,7 +947,7 @@ async fn store_and_serve(
     }
     match (source, rejoin.needs) {
         // Today's answer to a listed member is the snapshot it asks for.
-        (JoinSource::OpenJoin { .. }, Some(RejoinNeeds::Seat)) => JoinGate::Ordinary,
+        (JoinSource::OpenJoin { .. }, Some(RejoinNeeds::Seat)) => JoinGate::ServeActiveOnly,
         (
             JoinSource::Invite {
                 event,
@@ -1309,6 +1425,12 @@ impl Removal {
     }
 }
 
+fn withdraw_allowed_on(state: &AppState, info: &GroupInfo, member: &str, seq: u64) -> bool {
+    let key = (info.stable_group_id().to_string(), member.to_string());
+    let admitting = lock(&state.rejoin.authority.admissions).contains_key(&key);
+    is_local_admin(state, info) && accepts_withdraw(info, member, member, seq, admitting)
+}
+
 async fn handle_withdraw(
     state: &Arc<AppState>,
     group_id: &str,
@@ -1324,14 +1446,11 @@ async fn handle_withdraw(
         let Some((_, info)) = live_record(state, group_id).await else {
             return;
         };
-        let stable = info.stable_group_id().to_string();
-        let key = (stable.clone(), member.clone());
-        let admitting = lock(&state.rejoin.authority.admissions).contains_key(&key);
-        if !is_local_admin(state, &info)
-            || !accepts_withdraw(&info, &member, &member, seq, admitting)
-        {
+        if !withdraw_allowed_on(state, &info, &member, seq) {
             return;
         }
+        let stable = info.stable_group_id().to_string();
+        let key = (stable.clone(), member.clone());
         let now = state.rejoin.clock().mono_ms;
         lock(&state.rejoin.authority.fence).raise(&stable, &member, seq, now);
         if let Some(running) = lock(&state.rejoin.authority.admissions).get(&key) {
@@ -1358,6 +1477,9 @@ async fn handle_withdraw(
         let Some((_, info)) = live_record(state, &stable).await else {
             return;
         };
+        if !withdraw_allowed_on(state, &info, &member, seq) {
+            return;
+        }
         info
     };
     let action = request.decide(&info, check);
@@ -1373,18 +1495,26 @@ async fn handle_withdraw(
         )
         .await;
         let Some(expires) = go else { return };
-        if !remove_member(state, &stable, &request, check, expires, None, |_, _| true).await {
+        if !remove_member(state, &stable, &request, check, expires, None, |live, _| {
+            withdraw_allowed_on(state, live, &member, seq)
+        })
+        .await
+        {
             return;
         }
     } else if action != RemovalAction::Removed {
         return;
     }
-    let membership = group_membership_lock(state, &stable).await;
+    let Some(membership) = group_membership_lock_for_known_group(state, &stable).await else {
+        return;
+    };
     let _guard = membership.lock().await;
     let Some((key, info)) = live_record(state, &stable).await else {
         return;
     };
-    if request.decide(&info, CatchUpCheck::Clear) != RemovalAction::Removed {
+    if !withdraw_allowed_on(state, &info, &member, seq)
+        || request.decide(&info, CatchUpCheck::Clear) != RemovalAction::Removed
+    {
         return;
     }
     drop_statement(state, &key, &member).await;
@@ -1412,12 +1542,15 @@ async fn remove_member(
         held,
     };
     let key = {
-        let membership = group_membership_lock(state, group_id).await;
+        let Some(membership) = group_membership_lock_for_known_group(state, group_id).await else {
+            return false;
+        };
         let _guard = membership.lock().await;
         let Some((key, info)) = live_record(state, group_id).await else {
             return false;
         };
-        if !permit.is_live(&info, member, state.rejoin.clock()) {
+        let now = state.rejoin.clock();
+        if !permit.is_live(&info, member, now) || !may_commit(&info, now.wall_ms) {
             return false;
         }
         match request.decide(&info, check) {
@@ -1932,5 +2065,104 @@ mod tests {
         // An older peer reports a hash without a revision.
         assert!(!blocks(Some(&parent), None), "a known commit");
         assert!(blocks(Some(&other), None), "an unknown commit");
+    }
+
+    #[test]
+    fn head_check_tracker_does_not_let_stale_reports_overwrite_higher_or_forked_heads() {
+        let w = World::new();
+        let info = &w.base;
+        let peer = w.admin_id();
+        let parent = info.commit_log[0].commit.state_hash.clone();
+        let higher = "ab".repeat(32);
+        let fork = "cd".repeat(32);
+        let at = info.state_revision;
+
+        // A delayed lower-revision non-truncated report arriving after a
+        // truncated higher-revision report must neither mark the peer complete
+        // nor erase the blocking higher head.
+        let mut tracker = HeadCheckTracker::new([peer.clone()]);
+        tracker.record(HeadReport {
+            from: peer.clone(),
+            hash: Some(higher.clone()),
+            revision: Some(at + 1),
+            truncated: true,
+        });
+        tracker.record(HeadReport {
+            from: peer.clone(),
+            hash: Some(parent.clone()),
+            revision: Some(at - 1),
+            truncated: false,
+        });
+        assert!(
+            !tracker.all_complete(),
+            "delayed lower-revision report must not clear truncated flag"
+        );
+        assert!(
+            tracker.blocks(info),
+            "delayed lower-revision report must not erase blocking higher head"
+        );
+        // The final page for the same higher head completes the peer.
+        tracker.record(HeadReport {
+            from: peer.clone(),
+            hash: Some(higher),
+            revision: Some(at + 1),
+            truncated: false,
+        });
+        assert!(tracker.all_complete());
+        assert!(tracker.blocks(info));
+
+        // A delayed lower-revision report must not erase a same-revision fork.
+        let mut forked = HeadCheckTracker::new([peer.clone()]);
+        forked.record(HeadReport {
+            from: peer.clone(),
+            hash: Some(fork),
+            revision: Some(at),
+            truncated: false,
+        });
+        forked.record(HeadReport {
+            from: peer,
+            hash: Some(parent),
+            revision: Some(at - 1),
+            truncated: false,
+        });
+        assert!(forked.blocks(info));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catch_up_check_ignores_delayed_lower_report_after_truncated_higher_head() {
+        use super::super::world::{Plane, World};
+        let w = World::new(Plane::Public).await;
+        w.isolate(&w.d);
+        let info = w.info(&w.a).await.unwrap();
+        let parent_hash = info.commit_log[0].commit.state_hash.clone();
+        let at = info.state_revision;
+        let state = Arc::clone(&w.a.state);
+        let stable = info.stable_group_id().to_string();
+        let peer_hex = w.d.hex();
+
+        let injector = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(HeadReporter::new(
+                &state,
+                &peer_hex,
+                &stable,
+                Some("ef".repeat(32)),
+                Some(at + 1),
+                true,
+            ));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(HeadReporter::new(
+                &state,
+                &peer_hex,
+                &stable,
+                Some(parent_hash),
+                Some(at.saturating_sub(1)),
+                false,
+            ));
+        });
+
+        let result = catch_up_check(&w.a.state, &w.group, &w.b.hex()).await;
+        injector.await.unwrap();
+        assert_eq!(result, CatchUpCheck::Blocked);
     }
 }

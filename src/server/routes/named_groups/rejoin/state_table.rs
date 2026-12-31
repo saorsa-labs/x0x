@@ -849,9 +849,23 @@ fn every_reconciliation_row() {
         (
             "6 acknowledged, resumes",
             entry(Phase::Seated, true),
-            removed(),
+            absent(),
             1,
             "joining: save register send",
+        ),
+        (
+            "6 unacknowledged, removed row completes teardown",
+            entry(Phase::Seated, false),
+            removed(),
+            1,
+            "left: save clear drop-group",
+        ),
+        (
+            "6 acknowledged, removed row completes teardown",
+            entry(Phase::Seated, true),
+            removed(),
+            1,
+            "left: save clear drop-group",
         ),
         (
             "6 cannot resume",

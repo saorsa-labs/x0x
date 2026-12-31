@@ -10776,6 +10776,12 @@ pub(in crate::server) enum SaveFault {
     /// them; the folded arm states their contract: every refusal shape
     /// reports `NotReplaced`.
     PreflightRefusedAfterRename = 9,
+    /// Test-only: consume one unfaulted save (e.g. dropping an earlier stub)
+    /// and arm [`SaveFault::ReplacedNotDurableAfterWrite`] for the next save.
+    SkipOneThenReplacedNotDurableAfterWrite = 10,
+    /// Test-only: consume one unfaulted save and fail the next save once with
+    /// `Err`, then clear back to `0` so a rollback save can run unfaulted.
+    SkipOneThenOneShotError = 11,
 }
 
 // #470 — per-instance fault helpers; all `#[cfg(test)]` so no trace in
@@ -10798,10 +10804,12 @@ fn save_fault_short_circuit(state: &AppState) -> Option<AtomicWriteOutcome> {
 
 #[cfg(test)]
 fn save_fault_legacy_write_fails(state: &AppState) -> bool {
-    state
-        .named_groups_save_fault
-        .load(std::sync::atomic::Ordering::SeqCst)
-        == 2
+    let ordering = std::sync::atomic::Ordering::SeqCst;
+    state.named_groups_save_fault.load(ordering) == 2
+        || state
+            .named_groups_save_fault
+            .compare_exchange(12, 0, ordering, ordering)
+            .is_ok()
 }
 
 /// #477 (r8 item 1): one-shot post-rename fault — fires once, then clears
@@ -10815,6 +10823,14 @@ fn save_fault_after_write_not_durable(state: &AppState) -> bool {
         .named_groups_save_fault
         .compare_exchange(6, 5, ordering, ordering)
         .is_ok()
+        || state
+            .named_groups_save_fault
+            .compare_exchange(10, 4, ordering, ordering)
+            .is_ok()
+        || state
+            .named_groups_save_fault
+            .compare_exchange(11, 12, ordering, ordering)
+            .is_ok()
     {
         return false;
     }
@@ -26010,16 +26026,18 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             let listed = info.has_active_member(&member_agent_id);
             let rejoin = rejoin.filter(|_| self_delivered);
             if listed
-                && Box::pin(rejoin::gate_join(
-                    state,
-                    &resolved_group_key,
-                    &info,
-                    sender,
-                    rejoin.as_ref(),
-                    source.clone(),
-                ))
-                .await
-                    == rejoin::JoinGate::Stop
+                && matches!(
+                    Box::pin(rejoin::gate_join(
+                        state,
+                        &resolved_group_key,
+                        &info,
+                        sender,
+                        rejoin.as_ref(),
+                        source.clone(),
+                    ))
+                    .await,
+                    rejoin::JoinGate::Stop | rejoin::JoinGate::ServeActiveOnly
+                )
             {
                 state
                     .groups_diagnostics
@@ -26108,7 +26126,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 }
             };
 
-            if Box::pin(rejoin::gate_join(
+            let gate = Box::pin(rejoin::gate_join(
                 state,
                 &resolved_group_key,
                 &info,
@@ -26116,9 +26134,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 rejoin.as_ref(),
                 source,
             ))
-            .await
-                == rejoin::JoinGate::Stop
-            {
+            .await;
+            if matches!(
+                gate,
+                rejoin::JoinGate::Stop | rejoin::JoinGate::ServeActiveOnly
+            ) {
                 return ApplyMetadataResult::REJECTED;
             }
             let Some(info) = state
@@ -26206,7 +26226,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 return ApplyMetadataResult::REJECTED;
             }
 
-            if !rejoin::admission_may_seal(state) {
+            if !rejoin::admission_may_seal(state, &info, &member_agent_id, rejoin.as_ref(), gate) {
                 return ApplyMetadataResult::REJECTED;
             }
 
@@ -32785,9 +32805,9 @@ async fn handle_open_join_request(
         display_name: display_name.clone(),
         rejoin: rejoin.clone(),
     };
-    if rejoin::gate_join(&state, &group_key, &info, sender, rejoin.as_deref(), source).await
-        == rejoin::JoinGate::Stop
-    {
+    let gate =
+        rejoin::gate_join(&state, &group_key, &info, sender, rejoin.as_deref(), source).await;
+    if gate == rejoin::JoinGate::Stop {
         return;
     }
     // The gate may have stored a statement in the record.
@@ -32831,6 +32851,9 @@ async fn handle_open_join_request(
         }
         return;
     }
+    if gate == rejoin::JoinGate::ServeActiveOnly {
+        return;
+    }
     let entries = x0x::groups::state_commit::roster_projection_digest_only(&info.members_v2).len();
     if entries >= x0x::groups::invite::MAX_CHUNKED_BASE_ROSTER_ENTRIES {
         tracing::warn!(
@@ -32840,7 +32863,7 @@ async fn handle_open_join_request(
         );
         return;
     }
-    if !rejoin::admission_may_seal(&state) {
+    if !rejoin::admission_may_seal(&state, &info, &sender_hex, rejoin.as_deref(), gate) {
         return;
     }
     let mut next = info;
@@ -33939,6 +33962,14 @@ pub(super) async fn join_group_via_invite_inner(
             let base_seats_joiner = base_lists_joiner
                 && (info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem || local_keys_held);
             let installed_attempt_id = join_attempt_id_from_resend(&member_joined_resend);
+            let mut replaced_stub = if matches!(rejoin_start, rejoin::InviteStart::ReplacesAttempt)
+            {
+                let groups = state.named_groups.read().await;
+                crate::server::resolve_group_entry_locked(&groups, &rejoin_group_id)
+                    .map(|(k, info)| (k.to_string(), info.clone()))
+            } else {
+                None
+            };
             let mut rejoin_attempt = if matches!(rejoin_start, rejoin::InviteStart::Ordinary) {
                 None
             } else {
@@ -34019,6 +34050,13 @@ pub(super) async fn join_group_via_invite_inner(
                         && !confirm_named_groups_durability_unlocked(&state).await
                     {
                         tracing::error!(group_id = %group_id_hex, "join install: the pending roster durability confirmation did not succeed; refusing to install");
+                        if let Some((prev_key, prev_info)) = replaced_stub.take() {
+                            let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
+                                groups.insert(prev_key, prev_info);
+                                true
+                            })
+                            .await;
+                        }
                         drop(_persistence_guard);
                         if let Some(attempt) = rejoin_attempt.take() {
                             Box::pin(attempt.rollback(&state)).await;
@@ -34033,6 +34071,13 @@ pub(super) async fn join_group_via_invite_inner(
                             .await
                     {
                         tracing::error!(group_id = %group_id_hex, "join install: cannot record the install marker durably: {e}");
+                        if let Some((prev_key, prev_info)) = replaced_stub.take() {
+                            let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
+                                groups.insert(prev_key, prev_info);
+                                true
+                            })
+                            .await;
+                        }
                         drop(_persistence_guard);
                         if let Some(attempt) = rejoin_attempt.take() {
                             Box::pin(attempt.rollback(&state)).await;
@@ -34042,13 +34087,14 @@ pub(super) async fn join_group_via_invite_inner(
                             "named-group state is not directory-durable",
                         );
                     }
+                    let mut previous_record: Option<x0x::groups::GroupInfo> = None;
                     let outcome = match persist_named_groups_mutation_epoch_checked_unlocked(
                         &state,
                         &group_id_hex,
                         joining_epoch_token.as_ref(),
                         EpochScope::Full,
                         |groups| {
-                            groups.insert(group_id_hex.clone(), info.clone());
+                            previous_record = groups.insert(group_id_hex.clone(), info.clone());
                             true
                         },
                     )
@@ -34080,6 +34126,13 @@ pub(super) async fn join_group_via_invite_inner(
                                 "ADR-0066 §4: refusing join install — the group's lifecycle \
                                  epoch moved between authorization and the persist lock"
                             );
+                            if let Some((prev_key, prev_info)) = replaced_stub.take() {
+                                let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
+                                    groups.insert(prev_key, prev_info);
+                                    true
+                                })
+                                .await;
+                            }
                             drop(_persistence_guard);
                             if let Some(attempt) = rejoin_attempt.take() {
                                 Box::pin(attempt.rollback(&state)).await;
@@ -34103,29 +34156,65 @@ pub(super) async fn join_group_via_invite_inner(
                         // not) and the helper deliberately keeps the live
                         // map matching it. Roll back BOTH: remove exactly
                         // the record this join inserted (CAS on full record
-                        // equality), then re-save the rolled-back roster so
-                        // the on-disk view excludes the failed join too (a
-                        // restart must not reload it). The corrective save
-                        // is `confirm_named_groups_durability_unlocked` —
-                        // it clears the raised durability flag (and the
-                        // install marker) on success; if it fails as well,
-                        // or the process stops first, the DURABLE install
-                        // marker written above makes the startup loader
-                        // exclude the group (r9 item 1) and the flag stays
-                        // raised so the next roster mutation re-persists.
-                        {
-                            let mut groups = state.named_groups.write().await;
-                            if groups.get(&group_id_hex) == Some(&info) {
-                                groups.remove(&group_id_hex);
+                        // equality), restoring any replaced stub, then re-save
+                        // the rolled-back roster so the on-disk view excludes
+                        // the failed join too (a restart must not reload it).
+                        // The corrective save is
+                        // `confirm_named_groups_durability_unlocked` — it
+                        // clears the raised durability flag (and the install
+                        // marker) on success; if it fails as well, or the
+                        // process stops first, the DURABLE install marker
+                        // written above makes the startup loader exclude the
+                        // group (r9 item 1) and the flag stays raised so the
+                        // next roster mutation re-persists.
+                        let replaced_not_durable =
+                            matches!(outcome, Ok(AtomicWriteOutcome::ReplacedNotDurable));
+                        if replaced_not_durable {
+                            {
+                                let mut groups = state.named_groups.write().await;
+                                if groups.get(&group_id_hex) == Some(&info) {
+                                    match previous_record.take() {
+                                        Some(prev) => {
+                                            groups.insert(group_id_hex.clone(), prev);
+                                        }
+                                        None => {
+                                            groups.remove(&group_id_hex);
+                                            if let Some((prev_key, prev_info)) =
+                                                replaced_stub.take()
+                                            {
+                                                groups.insert(prev_key, prev_info);
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }
-                        if matches!(outcome, Ok(AtomicWriteOutcome::ReplacedNotDurable))
-                            && !confirm_named_groups_durability_unlocked(&state).await
-                        {
-                            tracing::error!(
-                                group_id = %group_id_hex,
-                                "join install rollback: the corrective roster re-save did not confirm durability; the install marker keeps the failed join excluded at startup until the next durable save"
-                            );
+                            if !confirm_named_groups_durability_unlocked(&state).await {
+                                tracing::error!(
+                                    group_id = %group_id_hex,
+                                    "join install rollback: the corrective roster re-save did not confirm durability; the install marker keeps the failed join excluded at startup until the next durable save"
+                                );
+                            }
+                        } else {
+                            {
+                                let mut groups = state.named_groups.write().await;
+                                if groups.get(&group_id_hex) == Some(&info) {
+                                    match previous_record.take() {
+                                        Some(prev) => {
+                                            groups.insert(group_id_hex.clone(), prev);
+                                        }
+                                        None => {
+                                            groups.remove(&group_id_hex);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some((prev_key, prev_info)) = replaced_stub.take() {
+                                let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
+                                    groups.insert(prev_key, prev_info);
+                                    true
+                                })
+                                .await;
+                            }
                         }
                         drop(_persistence_guard);
                         if let Some(attempt) = rejoin_attempt.take() {
@@ -34139,8 +34228,9 @@ pub(super) async fn join_group_via_invite_inner(
                 } else if rejoining {
                     // Unlike a first join, a rejoin resumes after a restart,
                     // so its stub is saved.
+                    let mut previous_record: Option<x0x::groups::GroupInfo> = None;
                     let saved = persist_named_groups_mutation_unlocked(&state, |groups| {
-                        groups.insert(group_id_hex.clone(), info.clone());
+                        previous_record = groups.insert(group_id_hex.clone(), info.clone());
                         true
                     })
                     .await;
@@ -34149,10 +34239,28 @@ pub(super) async fn join_group_via_invite_inner(
                             {
                                 let mut groups = state.named_groups.write().await;
                                 if groups.get(&group_id_hex) == Some(&info) {
-                                    groups.remove(&group_id_hex);
+                                    match previous_record.take() {
+                                        Some(prev) => {
+                                            groups.insert(group_id_hex.clone(), prev);
+                                        }
+                                        None => {
+                                            groups.remove(&group_id_hex);
+                                            if let Some((prev_key, prev_info)) =
+                                                replaced_stub.take()
+                                            {
+                                                groups.insert(prev_key, prev_info);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             let _ = confirm_named_groups_durability_unlocked(&state).await;
+                        } else if let Some((prev_key, prev_info)) = replaced_stub.take() {
+                            let _ = persist_named_groups_mutation_unlocked(&state, |groups| {
+                                groups.insert(prev_key, prev_info);
+                                true
+                            })
+                            .await;
                         }
                         drop(_persistence_guard);
                         if let Some(attempt) = rejoin_attempt.take() {
@@ -35364,6 +35472,12 @@ async fn commit_non_treekem_member_removal_locked(
     // #1166 S3: the admin trio runs in the group-access core, under
     // this lock take (after the TreeKEM pre-dispatch above).
     let info = group_access::admit_admin_group_route(&named_groups, id, local_agent_hex)?;
+    if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "TreeKEM groups require TreeKEM member removal",
+        ));
+    }
     if !info.has_member(agent_id_hex) {
         return Err(not_found("member not found"));
     }
@@ -35620,7 +35734,10 @@ async fn commit_confirmed_member_removal(
         return false;
     }
 
-    let membership_lock = group_membership_lock(state, group_key).await;
+    let Some(membership_lock) = group_membership_lock_for_known_group(state, group_key).await
+    else {
+        return false;
+    };
     let membership_guard = membership_lock.lock().await;
     if revocation_eviction::s4_exclusion_cancelled_under_lock(state, group_key, member_agent_id)
         .await
@@ -35643,7 +35760,9 @@ async fn commit_confirmed_member_removal(
         .read()
         .await
         .get(group_key)
-        .is_some_and(|info| still_valid(info, now_ms));
+        .is_some_and(|info| {
+            info.secure_plane == x0x::mls::SecureGroupPlane::Gss && still_valid(info, now_ms)
+        });
     if !valid {
         return false;
     }
@@ -41566,7 +41685,8 @@ pub(in crate::server) async fn leave_group(
         commit: Some(commit),
     };
     drop(groups);
-    let Ok(departure) = Box::pin(rejoin::remember_leave(&state, &delivery_roster, &event)).await
+    let Ok(mut departure) =
+        Box::pin(rejoin::remember_leave(&state, &delivery_roster, &event)).await
     else {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -41574,14 +41694,24 @@ pub(in crate::server) async fn leave_group(
         );
     };
 
-    if !matches!(
-        persist_named_group_info(&state, &id, next).await,
-        Ok(AtomicWriteOutcome::Durable)
-    ) {
+    let persist_outcome = persist_named_group_info(&state, &id, next).await;
+    if !matches!(persist_outcome, Ok(AtomicWriteOutcome::Durable)) {
+        if matches!(persist_outcome, Ok(AtomicWriteOutcome::ReplacedNotDurable)) {
+            if let Some(mut departure) = departure {
+                departure.clear_pending_join(&state).await;
+            }
+        } else if let Some(departure) = departure {
+            Box::pin(departure.rollback(&state)).await;
+        } else {
+            rejoin::rollback_first_leave(&state, delivery_roster.stable_group_id()).await;
+        }
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "named-group state is not directory-durable",
         );
+    }
+    if let Some(ref mut departure) = departure {
+        departure.clear_pending_join(&state).await;
     }
     if !drop_initial_volley(&event) {
         publish_named_group_metadata_event(&state, &metadata_topic, &event).await;

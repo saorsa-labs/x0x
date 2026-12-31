@@ -393,10 +393,18 @@ impl Transition {
         self.finish(state).await
     }
 
+    /// Clear any pending join once the route's own leave save has replaced
+    /// the local record.
+    pub(in crate::server) async fn clear_pending_join(&mut self, state: &AppState) {
+        clear_pending_join(state, &self.entry).await;
+    }
+
     /// Restore the pre-transition departure record if the caller failed to
     /// save its own local stub or seat.
     pub(in crate::server) async fn rollback(self, state: &Arc<AppState>) {
-        let _ = state.rejoin.save(&self.before).await;
+        if state.rejoin.save(&self.before).await.is_ok() && self.before.phase == Phase::Joining {
+            let _ = register_pending_join(state, &self.before).await;
+        }
     }
 }
 
@@ -519,6 +527,14 @@ pub(in crate::server) async fn current_entry(
     state: &Arc<AppState>,
     id: &str,
 ) -> Option<DepartureEntry> {
+    current_entry_inner(state, id, true).await
+}
+
+async fn current_entry_inner(
+    state: &Arc<AppState>,
+    id: &str,
+    run_resume: bool,
+) -> Option<DepartureEntry> {
     let entry = state.rejoin.entry(id).await?;
     let record = live_record(state, &entry.group_id).await;
     if record.as_ref().is_some_and(|(_, info)| info.withdrawn) {
@@ -553,8 +569,12 @@ pub(in crate::server) async fn current_entry(
         .await
         .ok()?;
     let after = state.rejoin.entry(&entry.group_id).await?;
-    if after.phase == Phase::Seated && matches!(entry.phase, Phase::Left | Phase::Withdrawing) {
+    if run_resume
+        && after.phase == Phase::Seated
+        && matches!(entry.phase, Phase::Left | Phase::Withdrawing)
+    {
         resume(state, &after).await;
+        return state.rejoin.entry(&entry.group_id).await;
     }
     Some(after)
 }
@@ -629,7 +649,7 @@ pub(super) async fn resume_all(state: &Arc<AppState>) {
     for id in state.rejoin.group_ids().await {
         let membership = group_membership_lock(state, &id).await;
         let _guard = membership.lock().await;
-        if let Some(entry) = Box::pin(current_entry(state, &id)).await {
+        if let Some(entry) = Box::pin(current_entry_inner(state, &id, false)).await {
             resume(state, &entry).await;
         }
     }
@@ -1065,7 +1085,9 @@ fn is_valid_removal(
     else {
         return false;
     };
-    let head = info.map_or(0, |info| info.state_revision);
+    let head = info
+        .map_or(0, |info| info.state_revision)
+        .max(entry.last_seat_revision);
     let signed_by_admin = entry.phase == Phase::Joining
         || info.is_some_and(|info| {
             info.caller_role(&commit.committed_by)
@@ -1199,15 +1221,20 @@ pub(in crate::server) async fn remember_leave(
     };
     let mut transition = begin(state, &stable, &event).await.ok_or(Failed)?;
     transition
-        .run_to(state, |effect| {
-            matches!(effect, Effect::PublishLeave { .. })
-        })
+        .run_to(state, |effect| matches!(effect, Effect::ClearPendingJoin))
         .await?;
-    // The route publishes the leave and drops the group itself.
+    // The route clears pending joins after its leave save lands, publishes the
+    // leave and drops the group itself.
     transition
         .effects
-        .retain(|effect| !matches!(effect, Effect::DropGroup));
+        .retain(|effect| !matches!(effect, Effect::PublishLeave { .. } | Effect::DropGroup));
     Ok(Some(transition))
+}
+
+/// Remove a brand-new departure entry created by [`remember_leave`] when the
+/// route's own leave save failed without replacing the local group record.
+pub(in crate::server) async fn rollback_first_leave(state: &AppState, stable_group_id: &str) {
+    let _ = state.rejoin.delete(stable_group_id).await;
 }
 
 /// The seal time for a new leave: `now_ms`, or the next millisecond that no
@@ -1272,7 +1299,22 @@ pub(in crate::server) async fn apply_leave_named_by_add(
     let Some(entry) = Box::pin(current_entry(state, stable_group_id)).await else {
         return false;
     };
-    if commit.committed_by != actor || commit.verify_structure().is_err() {
+    let local = local_id(state);
+    let authorized = live_record(state, &entry.group_id)
+        .await
+        .is_some_and(|(_, info)| {
+            info.secure_plane == x0x::mls::SecureGroupPlane::Gss
+                && info
+                    .caller_role(actor)
+                    .is_some_and(|role| role.at_least(GroupRole::Admin))
+        });
+    if !authorized
+        || actor == local
+        || commit.group_id != entry.group_id
+        || commit.withdrawn
+        || commit.committed_by != actor
+        || commit.verify_structure().is_err()
+    {
         return false;
     }
     let named = entry.leaves.iter().rev().find(|leave| {

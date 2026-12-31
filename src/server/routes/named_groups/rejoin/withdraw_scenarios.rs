@@ -753,3 +753,229 @@ async fn a_clock_moved_back_does_not_shorten_the_wait_for_another_admin() {
         w.assert_converged(&w.d, GroupRole::Member).await;
     }
 }
+
+/// Opus finding 1: W2 `withdraw` and `commit_confirmed_member_removal` must
+/// refuse TreeKEM groups so an ordinary member cannot overwrite a TreeKEM
+/// `security_binding` with a GSS epoch or split the chain.
+#[tokio::test(start_paused = true)]
+async fn withdraw_is_refused_on_a_treekem_group() {
+    let w = World::new(Plane::Gss).await;
+    for node in w.nodes() {
+        let mut info = w.info(node).await.unwrap();
+        info.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+        info.security_binding = Some("treekem:epoch=1".into());
+        info.secret_epoch = 0;
+        w.put(node, info).await;
+    }
+    let before = w.info(&w.a).await.unwrap();
+
+    // Simulate a modified client on `b` that sends W2 `withdraw` and answers
+    // `go` to any `go_ahead` question `a` sends.
+    w.ask(
+        &w.b,
+        &w.a,
+        &w.b,
+        RejoinWant::Withdraw {
+            seq: 1,
+            min_revision: before.state_revision,
+            leave: None,
+        },
+    );
+    let mut answered = 0usize;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asks = w.sent(&w.a, |m| want(m) == Some("go_ahead"));
+        for ask in asks.into_iter().skip(answered) {
+            answered += 1;
+            if let Some(qid) = ask.message["rejoin_query"]["query_id"].as_str() {
+                let go = super::wire::RejoinAnswer {
+                    query_id: Some(qid.to_string()),
+                    reply: super::wire::RejoinReply::Go,
+                };
+                driver::send_answer(&w.b.state, &w.group, w.a.id(), None, go);
+            }
+        }
+    }
+    wait(10).await;
+
+    assert!(
+        w.sent(&w.a, |m| want(m) == Some("go_ahead")).is_empty(),
+        "TreeKEM group must not ask go_ahead for withdraw"
+    );
+    assert!(
+        w.sent(&w.a, is_removed).is_empty(),
+        "TreeKEM group must not reply removed for withdraw"
+    );
+    let after = w.info(&w.a).await.unwrap();
+    assert_eq!(after.state_revision, before.state_revision);
+    assert_eq!(after.state_hash, before.state_hash);
+    assert_eq!(after.security_binding, before.security_binding);
+    assert_eq!(after.secret_epoch, before.secret_epoch);
+    assert_eq!(after.secure_plane, x0x::mls::SecureGroupPlane::TreeKem);
+    assert!(after.has_active_member(&w.b.hex()));
+
+    // Direct check on `commit_confirmed_member_removal` under the lock.
+    assert!(
+        !commit_confirmed_member_removal(&w.a.state, &w.group, &w.b.hex(), |_, _| true).await,
+        "commit_confirmed_member_removal must refuse TreeKEM groups"
+    );
+    let after_direct = w.info(&w.a).await.unwrap();
+    assert_eq!(after_direct.state_hash, before.state_hash);
+    assert_eq!(after_direct.security_binding, before.security_binding);
+    assert!(after_direct.has_active_member(&w.b.hex()));
+}
+
+/// Neon part 6 findings 1 & 2: `handle_withdraw` must re-check admin role,
+/// ban, withdrawal and stored statement `seq` after `catch_up_check` and
+/// `ask_go_ahead`, and `remove_member` must run `may_commit` before taking
+/// the `ApplyLeave` path or dropping a stored statement.
+#[tokio::test(start_paused = true)]
+async fn withdraw_rechecks_authority_ban_and_newer_statement_after_awaits() {
+    // (a) Admin demoted during `catch_up_check` with a carried leave that
+    // extends the head: must neither ask `go_ahead`, apply the leave nor reply `removed`.
+    {
+        let w = World::new(Plane::Public).await;
+        w.leave().await;
+        w.join(Via::Open).await;
+        wait(30).await;
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+        assert_eq!(leave_status(&w).await, StatusCode::OK);
+        let leave2 = w.entry().await.leaves.last().unwrap().event().clone();
+        let entry = w.entry().await;
+        let before = w.head(&w.a).await;
+
+        w.isolate(&w.d);
+        w.ask(
+            &w.b,
+            &w.a,
+            &w.b,
+            RejoinWant::Withdraw {
+                seq: entry.last_seq,
+                min_revision: entry.last_seat_revision,
+                leave: Some(Box::new(leave2)),
+            },
+        );
+        wait(1).await;
+        let mut info = w.info(&w.a).await.unwrap();
+        info.members_v2.get_mut(&w.a.hex()).unwrap().role = GroupRole::Member;
+        w.put(&w.a, info).await;
+        wait(20).await;
+
+        assert!(w.lists_b(&w.a).await, "demoted admin must not apply leave");
+        assert_eq!(w.head(&w.a).await, before);
+        assert!(w.sent(&w.a, |m| want(m) == Some("go_ahead")).is_empty());
+        assert!(w.sent(&w.a, is_removed).is_empty());
+    }
+
+    // (b) Newer `seq + 1` statement stored and `b` absent above `min_revision`
+    // during `catch_up_check`: must not drop the newer statement or reply `removed`.
+    {
+        let w = World::new(Plane::Public).await;
+        w.leave().await;
+        w.join(Via::Open).await;
+        wait(30).await;
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+        assert_eq!(leave_status(&w).await, StatusCode::OK);
+        let leave2 = w.entry().await.leaves.last().unwrap().event().clone();
+        let entry = w.entry().await;
+        let newer_stmt = crate::groups::rejoin::RejoinStatementV1::sign(
+            w.group.clone(),
+            entry.last_seq + 1,
+            entry.leave_refs(),
+            w.b.state.agent.identity().agent_keypair(),
+        )
+        .unwrap();
+
+        w.isolate(&w.d);
+        w.ask(
+            &w.b,
+            &w.a,
+            &w.b,
+            RejoinWant::Withdraw {
+                seq: entry.last_seq,
+                min_revision: entry.last_seat_revision,
+                leave: None,
+            },
+        );
+        wait(1).await;
+        // Store the newer `seq + 1` statement while `b` is still active on `a`,
+        // then apply `leave2` so `b` is absent above `min_revision` before
+        // `catch_up_check` finishes.
+        let mut info = w.info(&w.a).await.unwrap();
+        let now_ms = w.a.state.rejoin.clock().wall_ms;
+        assert!(info.store_member_rejoin(&newer_stmt, now_ms).is_held());
+        w.put(&w.a, info).await;
+        w.deliver(&leave2, &w.b, &w.a).await;
+        wait(20).await;
+
+        let after = w.info(&w.a).await.unwrap();
+        assert_eq!(
+            after
+                .member_rejoins
+                .get(&w.b.hex())
+                .map(|held| held.statement.seq),
+            Some(entry.last_seq + 1),
+            "older withdraw must not drop a newer statement"
+        );
+        assert!(w.sent(&w.a, is_removed).is_empty());
+    }
+
+    // (c) Admin demoted during `ask_go_ahead` on the `ApplyLeave` path:
+    // `remove_member` must run `may_commit` before dropping the stored
+    // statement or applying the carried leave.
+    {
+        let w = World::new(Plane::Public).await;
+        w.leave().await;
+        w.join(Via::Open).await;
+        wait(30).await;
+        w.assert_converged(&w.a, GroupRole::Admin).await;
+        assert!(w
+            .info(&w.a)
+            .await
+            .unwrap()
+            .member_rejoins
+            .contains_key(&w.b.hex()));
+        assert_eq!(leave_status(&w).await, StatusCode::OK);
+        let leave2 = w.entry().await.leaves.last().unwrap().event().clone();
+        let entry = w.entry().await;
+        let before = w.head(&w.a).await;
+
+        // Hold back `b`'s `go` so we can demote `a` right after `go_ahead` goes out.
+        w.b.state
+            .rejoin
+            .link
+            .deliver_only(|_, m| answer(m) != Some("go"));
+        w.ask(
+            &w.b,
+            &w.a,
+            &w.b,
+            RejoinWant::Withdraw {
+                seq: entry.last_seq,
+                min_revision: entry.last_seat_revision,
+                leave: Some(Box::new(leave2)),
+            },
+        );
+        let asked = w
+            .next_sent(&w.a, 0, 15, |m| want(m) == Some("go_ahead"))
+            .await;
+        let go_sent = w.next_sent(&w.b, 0, 10, is_go).await;
+        let _ = asked;
+        let mut info = w.info(&w.a).await.unwrap();
+        info.members_v2.get_mut(&w.a.hex()).unwrap().role = GroupRole::Member;
+        w.put(&w.a, info).await;
+        w.inject(&w.b, &w.a, go_sent.message).await;
+        wait(10).await;
+
+        let after = w.info(&w.a).await.unwrap();
+        assert!(
+            after.has_active_member(&w.b.hex()),
+            "ApplyLeave must honour may_commit and refuse after demotion"
+        );
+        assert_eq!(w.head(&w.a).await, before);
+        assert!(
+            after.member_rejoins.contains_key(&w.b.hex()),
+            "ApplyLeave must not drop stored statement when may_commit fails"
+        );
+        assert!(w.sent(&w.a, is_removed).is_empty());
+    }
+}
