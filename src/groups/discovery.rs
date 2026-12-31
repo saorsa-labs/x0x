@@ -915,11 +915,20 @@ impl DirectoryShardCache {
     /// Remove a group from a specific shard. Idempotent.
     pub fn remove(&mut self, kind: ShardKind, shard: u32, group_id: &str) {
         let key = (kind, shard);
-        let removed_signer = self
-            .shards
-            .get_mut(&key)
-            .and_then(|slot| slot.remove(group_id))
-            .map(|card| signer_key(&card));
+        let (removed_signer, shard_empty) = match self.shards.get_mut(&key) {
+            Some(slot) => {
+                let signer = slot.remove(group_id).map(|card| signer_key(&card));
+                (signer, slot.is_empty())
+            }
+            None => (None, false),
+        };
+        if shard_empty {
+            self.shards.remove(&key);
+            self.trust.remove(&key);
+            self.recency.remove(&key);
+            self.signer_counts.remove(&key);
+            return;
+        }
         if let Some(signer) = removed_signer {
             self.dec_signer_count(&key, &signer);
         }
@@ -2043,5 +2052,125 @@ mod tests {
         let decoded: DigestEntry = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, proven);
         assert!(decoded.proven);
+    }
+
+    #[test]
+    fn remove_last_card_drops_empty_shard_from_all_maps() {
+        let mut cache = DirectoryShardCache::default();
+        let key = (ShardKind::Tag, 7);
+        assert!(cache.insert(ShardKind::Tag, 7, make_card("g1", 1, false)));
+        cache.pin_group_id("g1");
+
+        assert_eq!(cache.shard_count(), 1);
+        assert!(cache.shards.contains_key(&key));
+        assert!(cache.trust.contains_key(&key));
+        assert!(cache.recency.contains_key(&key));
+        assert!(cache.signer_counts.contains_key(&key));
+
+        cache.remove(ShardKind::Tag, 7, "g1");
+
+        assert_eq!(cache.shard_count(), 0);
+        assert!(!cache.shards.contains_key(&key));
+        assert!(!cache.trust.contains_key(&key));
+        assert!(!cache.recency.contains_key(&key));
+        assert!(!cache.signer_counts.contains_key(&key));
+        assert!(cache.is_pinned("g1"));
+        assert!(cache.shard_cards(ShardKind::Tag, 7).is_empty());
+        assert!(cache.shard_digest(ShardKind::Tag, 7).is_empty());
+        assert!(cache.get_in_shard(ShardKind::Tag, 7, "g1").is_none());
+        assert!(cache.get("g1").is_none());
+        assert_eq!(cache.total_unique_groups(), 0);
+
+        let now = 100 * 60 * 60 * 1_000;
+        let pruned_key = (ShardKind::Name, 3);
+        let mut expiring = make_card("g-exp", 1, false);
+        expiring.expires_at = now - crate::groups::MAX_CLOCK_SKEW_MS - 1;
+        assert!(cache.insert(ShardKind::Name, 3, expiring));
+        assert_eq!(cache.shard_count(), 1);
+        cache.prune_expired(now);
+        assert_eq!(cache.shard_count(), 0);
+        assert!(!cache.shards.contains_key(&pruned_key));
+        assert!(!cache.trust.contains_key(&pruned_key));
+        assert!(!cache.recency.contains_key(&pruned_key));
+        assert!(!cache.signer_counts.contains_key(&pruned_key));
+    }
+
+    #[test]
+    fn remove_keeps_shard_when_other_group_remains() {
+        let mut cache = DirectoryShardCache::default();
+        let key = (ShardKind::Tag, 7);
+        assert!(cache.insert(ShardKind::Tag, 7, make_card("g1", 1, false)));
+        assert!(cache.insert(ShardKind::Tag, 7, make_card("g2", 1, false)));
+
+        cache.remove(ShardKind::Tag, 7, "g1");
+
+        assert_eq!(cache.shard_count(), 1);
+        assert!(cache.shards.contains_key(&key));
+        assert!(cache.trust.contains_key(&key));
+        assert!(cache.recency.contains_key(&key));
+        assert!(cache.signer_counts.contains_key(&key));
+        assert!(cache.get_in_shard(ShardKind::Tag, 7, "g1").is_none());
+        assert!(cache.get_in_shard(ShardKind::Tag, 7, "g2").is_some());
+
+        cache.remove(ShardKind::Tag, 7, "g2");
+
+        assert_eq!(cache.shard_count(), 0);
+        assert!(!cache.shards.contains_key(&key));
+        assert!(!cache.trust.contains_key(&key));
+        assert!(!cache.recency.contains_key(&key));
+        assert!(!cache.signer_counts.contains_key(&key));
+    }
+
+    #[test]
+    fn reinsert_into_emptied_shard_works() {
+        let mut cache = DirectoryShardCache::default();
+        let key = (ShardKind::Tag, 7);
+        assert!(cache.insert(ShardKind::Tag, 7, make_card("g1", 1, false)));
+        cache.remove(ShardKind::Tag, 7, "g1");
+        assert_eq!(cache.shard_count(), 0);
+
+        assert!(cache.insert(ShardKind::Tag, 7, make_card("g1", 1, false)));
+        assert!(cache.insert(ShardKind::Tag, 7, make_card("g2", 1, false)));
+        assert_eq!(cache.shard_count(), 1);
+        assert!(cache.shards.contains_key(&key));
+        assert!(cache.trust.contains_key(&key));
+        assert!(cache.recency.contains_key(&key));
+        assert!(cache.signer_counts.contains_key(&key));
+        assert!(cache.get_in_shard(ShardKind::Tag, 7, "g1").is_some());
+        assert!(cache.get_in_shard(ShardKind::Tag, 7, "g2").is_some());
+        let digest_ids: Vec<String> = cache
+            .shard_digest(ShardKind::Tag, 7)
+            .into_iter()
+            .map(|e| e.group_id)
+            .collect();
+        assert_eq!(digest_ids, vec!["g1", "g2"]);
+    }
+
+    #[test]
+    fn per_signer_cap_enforced_after_shard_emptied_and_recreated() {
+        let mut cache = DirectoryShardCache::with_per_signer_cap(16, 2);
+        let key = (ShardKind::Tag, 7);
+        let signer_a = "aa".repeat(32);
+        let signer_b = "bb".repeat(32);
+        let card_for = |gid: &str, signer: &str| {
+            let mut card = make_card(gid, 1, false);
+            card.owner_agent_id = signer.to_string();
+            card.authority_agent_id = signer.to_string();
+            card
+        };
+
+        assert!(cache.insert(ShardKind::Tag, 7, card_for("g1", &signer_a)));
+        assert!(cache.insert(ShardKind::Tag, 7, card_for("g2", &signer_a)));
+        assert!(!cache.insert(ShardKind::Tag, 7, card_for("g3", &signer_a)));
+
+        cache.remove(ShardKind::Tag, 7, "g1");
+        cache.remove(ShardKind::Tag, 7, "g2");
+        assert_eq!(cache.shard_count(), 0);
+        assert!(!cache.signer_counts.contains_key(&key));
+
+        assert!(cache.insert(ShardKind::Tag, 7, card_for("g4", &signer_a)));
+        assert!(cache.insert(ShardKind::Tag, 7, card_for("g5", &signer_a)));
+        assert!(!cache.insert(ShardKind::Tag, 7, card_for("g6", &signer_a)));
+        assert!(cache.insert(ShardKind::Tag, 7, card_for("g7", &signer_b)));
     }
 }
