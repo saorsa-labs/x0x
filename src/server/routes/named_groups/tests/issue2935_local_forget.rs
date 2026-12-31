@@ -908,6 +908,146 @@ async fn reseat_phases_unreadable_sidecar_unrestored_failed_swap_and_held_back_r
     Ok(())
 }
 
+struct FaultCaseResources {
+    gid: String,
+    kv_topic: String,
+    attempt_key: String,
+}
+
+async fn seed_fault_case_resources(
+    state: &Arc<AppState>,
+    foreign: &x0x::identity::AgentKeypair,
+    gid_byte: u8,
+    name: &str,
+    token: u64,
+) -> Result<FaultCaseResources> {
+    let gid = format!("{gid_byte:02x}").repeat(32);
+    let gid_bytes = hex::decode(&gid)?;
+    let info = make_foreign_group(
+        foreign,
+        &gid,
+        &gid,
+        name,
+        x0x::groups::GroupPolicyPreset::PrivateSecure,
+        x0x::mls::SecureGroupPlane::TreeKem,
+    );
+    install_and_save(state, &gid, info).await?;
+
+    let kv_topic = format!("x0x/group/{gid}/kv/data");
+    let kv = state.agent.create_kv_store("data", &kv_topic).await?;
+    state.kv_stores.write().await.insert(kv_topic.clone(), kv);
+
+    let meta_task = tokio::spawn(std::future::pending::<()>());
+    state.group_metadata_tasks.write().await.insert(
+        gid.clone(),
+        crate::server::routes::ListenerRegistration {
+            token,
+            handle: meta_task,
+        },
+    );
+    let pub_task = tokio::spawn(std::future::pending::<()>());
+    state
+        .public_message_tasks
+        .write()
+        .await
+        .insert(gid.clone(), pub_task);
+
+    let attempt_key = join_result_key(&gid, &local_hex(state));
+    state.pending_join_attempts.lock().unwrap().insert(
+        attempt_key.clone(),
+        PendingJoinAttempt {
+            attempt_id: format!("att-{gid_byte:02x}"),
+            local_group_key: gid.clone(),
+            invite_fingerprint: format!("fp-{gid_byte:02x}"),
+            invite_group_id: gid.clone(),
+            inviter_public_key_b64: String::new(),
+            stored_resend: None,
+            polls: vec![tokio::spawn(std::future::pending::<()>())],
+            tasks: Vec::new(),
+            listener_token: None,
+            held_pending_notice: None,
+            artifact_failure: None,
+            local_wait: LocalWaitState::new(),
+        },
+    );
+
+    let mls_group = x0x::mls::MlsGroup::new(gid_bytes.clone(), foreign.agent_id()).await?;
+    state
+        .mls_groups
+        .write()
+        .await
+        .insert(gid.clone(), mls_group);
+
+    let tk_group =
+        x0x::mls::TreeKemMlsGroup::create(gid_bytes, foreign.agent_id(), &[gid_byte; 32])?;
+    state
+        .treekem_groups
+        .write()
+        .await
+        .insert(gid.clone(), Arc::new(tokio::sync::Mutex::new(tk_group)));
+
+    Ok(FaultCaseResources {
+        gid,
+        kv_topic,
+        attempt_key,
+    })
+}
+
+async fn assert_fault_case_resources_present(
+    state: &AppState,
+    res: &FaultCaseResources,
+    expected: bool,
+    context: &str,
+) {
+    assert_eq!(
+        state.named_groups.read().await.contains_key(&res.gid),
+        expected,
+        "{context}: named_groups"
+    );
+    assert_eq!(
+        state.kv_stores.read().await.contains_key(&res.kv_topic),
+        expected,
+        "{context}: kv_stores"
+    );
+    assert_eq!(
+        state
+            .group_metadata_tasks
+            .read()
+            .await
+            .contains_key(&res.gid),
+        expected,
+        "{context}: group_metadata_tasks"
+    );
+    assert_eq!(
+        state
+            .public_message_tasks
+            .read()
+            .await
+            .contains_key(&res.gid),
+        expected,
+        "{context}: public_message_tasks"
+    );
+    assert_eq!(
+        state
+            .pending_join_attempts
+            .lock()
+            .unwrap()
+            .contains_key(&res.attempt_key),
+        expected,
+        "{context}: pending_join_attempts"
+    );
+    assert_eq!(
+        state.mls_groups.read().await.contains_key(&res.gid),
+        expected,
+        "{context}: mls_groups"
+    );
+    assert_eq!(
+        state.treekem_groups.read().await.contains_key(&res.gid),
+        expected,
+        "{context}: treekem_groups"
+    );
+}
+
 #[tokio::test]
 async fn pre_commit_and_post_commit_faults_and_replaced_not_durable_no_deadlock() -> Result<()> {
     let foreign = x0x::identity::AgentKeypair::generate()?;
@@ -915,221 +1055,65 @@ async fn pre_commit_and_post_commit_faults_and_replaced_not_durable_no_deadlock(
     // 1. Pre-commit PreAbsenceFsync -> 503, live state untouched, retry succeeds and clears all
     {
         let (state, _dir) = networked_test_state("issue2935-precommit").await?;
-        let gid = "71".repeat(32);
-        let gid_bytes = hex::decode(&gid)?;
-        let info = make_foreign_group(
-            &foreign,
-            &gid,
-            &gid,
-            "PreCommit Fsync",
-            x0x::groups::GroupPolicyPreset::PrivateSecure,
-            x0x::mls::SecureGroupPlane::TreeKem,
-        );
-        install_and_save(&state, &gid, info).await?;
-        let kv_topic = format!("x0x/group/{gid}/kv/data");
-        let kv = state.agent.create_kv_store("data", &kv_topic).await?;
-        state.kv_stores.write().await.insert(kv_topic.clone(), kv);
-
-        let meta_task = tokio::spawn(std::future::pending::<()>());
-        state.group_metadata_tasks.write().await.insert(
-            gid.clone(),
-            crate::server::routes::ListenerRegistration {
-                token: 11,
-                handle: meta_task,
-            },
-        );
-        let pub_task = tokio::spawn(std::future::pending::<()>());
-        state
-            .public_message_tasks
-            .write()
-            .await
-            .insert(gid.clone(), pub_task);
-        let attempt_key = join_result_key(&gid, &local_hex(&state));
-        state.pending_join_attempts.lock().unwrap().insert(
-            attempt_key.clone(),
-            PendingJoinAttempt {
-                attempt_id: "att-precommit".to_string(),
-                local_group_key: gid.clone(),
-                invite_fingerprint: "fp-precommit".to_string(),
-                invite_group_id: gid.clone(),
-                inviter_public_key_b64: String::new(),
-                stored_resend: None,
-                polls: vec![tokio::spawn(std::future::pending::<()>())],
-                tasks: Vec::new(),
-                listener_token: None,
-                held_pending_notice: None,
-                artifact_failure: None,
-                local_wait: LocalWaitState::new(),
-            },
-        );
-        let mls_group = x0x::mls::MlsGroup::new(gid_bytes.clone(), foreign.agent_id()).await?;
-        state
-            .mls_groups
-            .write()
-            .await
-            .insert(gid.clone(), mls_group);
-        let tk_group =
-            x0x::mls::TreeKemMlsGroup::create(gid_bytes, foreign.agent_id(), &[0x71; 32])?;
-        state
-            .treekem_groups
-            .write()
-            .await
-            .insert(gid.clone(), Arc::new(tokio::sync::Mutex::new(tk_group)));
+        let res = seed_fault_case_resources(&state, &foreign, 0x71, "PreCommit Fsync", 11).await?;
 
         {
             let _fault = set_delete_fault(Some(DeleteFault::PreAbsenceFsync));
-            let (st, _) = call_delete(&state, durable_actor(), &gid).await?;
+            let (st, _) = call_delete(&state, durable_actor(), &res.gid).await?;
             assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         }
-        assert!(state.named_groups.read().await.contains_key(&gid));
-        assert!(state.kv_stores.read().await.contains_key(&kv_topic));
-        assert!(state.group_metadata_tasks.read().await.contains_key(&gid));
-        assert!(state.public_message_tasks.read().await.contains_key(&gid));
-        assert!(state
-            .pending_join_attempts
-            .lock()
-            .unwrap()
-            .contains_key(&attempt_key));
-        assert!(state.mls_groups.read().await.contains_key(&gid));
-        assert!(state.treekem_groups.read().await.contains_key(&gid));
+        assert_fault_case_resources_present(&state, &res, true, "PreAbsenceFsync pre-commit").await;
 
-        let (st, body) = call_delete(&state, durable_actor(), &gid).await?;
+        let (st, body) = call_delete(&state, durable_actor(), &res.gid).await?;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["forgotten"], true);
-        assert!(!state.named_groups.read().await.contains_key(&gid));
-        assert!(!state.kv_stores.read().await.contains_key(&kv_topic));
-        assert!(!state.group_metadata_tasks.read().await.contains_key(&gid));
-        assert!(!state.public_message_tasks.read().await.contains_key(&gid));
-        assert!(!state
-            .pending_join_attempts
-            .lock()
-            .unwrap()
-            .contains_key(&attempt_key));
-        assert!(!state.mls_groups.read().await.contains_key(&gid));
-        assert!(!state.treekem_groups.read().await.contains_key(&gid));
+        assert_fault_case_resources_present(&state, &res, false, "PreAbsenceFsync retry").await;
+        shutdown_test_state(&state).await;
     }
 
-    // 2. Pre-commit SaveFault::NotReplaced -> 503, retry succeeds
+    // 2. Pre-commit SaveFault::NotReplaced -> 503, live state untouched, retry succeeds and clears all
     {
-        let (state, _dir) = secure_endpoint_test_state().await?;
-        let gid = "72".repeat(32);
-        let info = make_foreign_group(
-            &foreign,
-            &gid,
-            &gid,
-            "PreCommit Save",
-            x0x::groups::GroupPolicyPreset::PublicOpen,
-            x0x::mls::SecureGroupPlane::Gss,
-        );
-        install_and_save(&state, &gid, info).await?;
+        let (state, _dir) = networked_test_state("issue2935-savefault").await?;
+        let res = seed_fault_case_resources(&state, &foreign, 0x72, "PreCommit Save", 12).await?;
         {
             let _fault = set_save_fault(&state, SaveFault::NotReplaced);
-            let (st, _) = call_delete(&state, durable_actor(), &gid).await?;
+            let (st, _) = call_delete(&state, durable_actor(), &res.gid).await?;
             assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         }
-        assert!(state.named_groups.read().await.contains_key(&gid));
-        let (st, body) = call_delete(&state, durable_actor(), &gid).await?;
+        assert_fault_case_resources_present(&state, &res, true, "NotReplaced pre-commit").await;
+
+        let (st, body) = call_delete(&state, durable_actor(), &res.gid).await?;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["forgotten"], true);
+        assert_fault_case_resources_present(&state, &res, false, "NotReplaced retry").await;
+        shutdown_test_state(&state).await;
     }
 
     // 3. Post-commit SnapshotCleanup -> 200 with cleanup_incomplete=["treekem_snapshot"], live state gone
     {
-        let (state, _dir) = secure_endpoint_test_state().await?;
-        let gid = "73".repeat(32);
-        let gid_bytes = hex::decode(&gid)?;
-        let info = make_foreign_group(
-            &foreign,
-            &gid,
-            &gid,
-            "SnapFail",
-            x0x::groups::GroupPolicyPreset::PrivateSecure,
-            x0x::mls::SecureGroupPlane::TreeKem,
-        );
-        install_and_save(&state, &gid, info).await?;
-        let meta_task = tokio::spawn(std::future::pending::<()>());
-        state.group_metadata_tasks.write().await.insert(
-            gid.clone(),
-            crate::server::routes::ListenerRegistration {
-                token: 13,
-                handle: meta_task,
-            },
-        );
-        let pub_task = tokio::spawn(std::future::pending::<()>());
-        state
-            .public_message_tasks
-            .write()
-            .await
-            .insert(gid.clone(), pub_task);
-        let attempt_key = join_result_key(&gid, &local_hex(&state));
-        state.pending_join_attempts.lock().unwrap().insert(
-            attempt_key.clone(),
-            PendingJoinAttempt {
-                attempt_id: "att-snapfail".to_string(),
-                local_group_key: gid.clone(),
-                invite_fingerprint: "fp-snapfail".to_string(),
-                invite_group_id: gid.clone(),
-                inviter_public_key_b64: String::new(),
-                stored_resend: None,
-                polls: vec![tokio::spawn(std::future::pending::<()>())],
-                tasks: Vec::new(),
-                listener_token: None,
-                held_pending_notice: None,
-                artifact_failure: None,
-                local_wait: LocalWaitState::new(),
-            },
-        );
-        let mls_group = x0x::mls::MlsGroup::new(gid_bytes.clone(), foreign.agent_id()).await?;
-        state
-            .mls_groups
-            .write()
-            .await
-            .insert(gid.clone(), mls_group);
-        let tk_group =
-            x0x::mls::TreeKemMlsGroup::create(gid_bytes, foreign.agent_id(), &[0x73; 32])?;
-        state
-            .treekem_groups
-            .write()
-            .await
-            .insert(gid.clone(), Arc::new(tokio::sync::Mutex::new(tk_group)));
+        let (state, _dir) = networked_test_state("issue2935-snapfail").await?;
+        let res = seed_fault_case_resources(&state, &foreign, 0x73, "SnapFail", 13).await?;
 
         let _fault = set_delete_fault(Some(DeleteFault::SnapshotCleanup));
-        let (st, body) = call_delete(&state, durable_actor(), &gid).await?;
+        let (st, body) = call_delete(&state, durable_actor(), &res.gid).await?;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body["forgotten"], true);
         assert_eq!(
             body["cleanup_incomplete"],
             serde_json::json!(["treekem_snapshot"])
         );
-        assert!(!state.named_groups.read().await.contains_key(&gid));
-        assert!(!state.group_metadata_tasks.read().await.contains_key(&gid));
-        assert!(!state.public_message_tasks.read().await.contains_key(&gid));
-        assert!(!state
-            .pending_join_attempts
-            .lock()
-            .unwrap()
-            .contains_key(&attempt_key));
-        assert!(!state.mls_groups.read().await.contains_key(&gid));
-        assert!(!state.treekem_groups.read().await.contains_key(&gid));
+        assert_fault_case_resources_present(&state, &res, false, "SnapshotCleanup committed").await;
+        shutdown_test_state(&state).await;
     }
 
     // 4. ReplacedNotDurable with confirmation succeeding (under timeout -> no self-deadlock)
     {
-        let (state, _dir) = secure_endpoint_test_state().await?;
-        let gid = "74".repeat(32);
-        let info = make_foreign_group(
-            &foreign,
-            &gid,
-            &gid,
-            "RND Confirm Ok",
-            x0x::groups::GroupPolicyPreset::PublicOpen,
-            x0x::mls::SecureGroupPlane::Gss,
-        );
-        install_and_save(&state, &gid, info).await?;
+        let (state, _dir) = networked_test_state("issue2935-rnd-ok").await?;
+        let res = seed_fault_case_resources(&state, &foreign, 0x74, "RND Confirm Ok", 14).await?;
         let _fault = set_save_fault(&state, SaveFault::ReplacedNotDurableAfterWrite);
         let (st, body) = tokio::time::timeout(
             Duration::from_secs(5),
-            call_delete(&state, durable_actor(), &gid),
+            call_delete(&state, durable_actor(), &res.gid),
         )
         .await
         .expect("must not self-deadlock on ReplacedNotDurable confirmation")?;
@@ -1139,26 +1123,19 @@ async fn pre_commit_and_post_commit_faults_and_replaced_not_durable_no_deadlock(
             body.get("cleanup_incomplete").is_none(),
             "confirmed durability must not report roster_durability: {body}"
         );
-        assert!(!state.named_groups.read().await.contains_key(&gid));
+        assert_fault_case_resources_present(&state, &res, false, "ReplacedNotDurable confirmed")
+            .await;
+        shutdown_test_state(&state).await;
     }
 
     // 5. ReplacedNotDurable with confirmation failing (under timeout -> no self-deadlock)
     {
-        let (state, _dir) = secure_endpoint_test_state().await?;
-        let gid = "75".repeat(32);
-        let info = make_foreign_group(
-            &foreign,
-            &gid,
-            &gid,
-            "RND Confirm Fail",
-            x0x::groups::GroupPolicyPreset::PublicOpen,
-            x0x::mls::SecureGroupPlane::Gss,
-        );
-        install_and_save(&state, &gid, info).await?;
+        let (state, _dir) = networked_test_state("issue2935-rnd-fail").await?;
+        let res = seed_fault_case_resources(&state, &foreign, 0x75, "RND Confirm Fail", 15).await?;
         let _fault = set_save_fault(&state, SaveFault::ReplacedNotDurableAfterWriteThenError);
         let (st, body) = tokio::time::timeout(
             Duration::from_secs(5),
-            call_delete(&state, durable_actor(), &gid),
+            call_delete(&state, durable_actor(), &res.gid),
         )
         .await
         .expect("must not self-deadlock on failed ReplacedNotDurable confirmation")?;
@@ -1171,7 +1148,9 @@ async fn pre_commit_and_post_commit_faults_and_replaced_not_durable_no_deadlock(
             items.iter().any(|v| v == "roster_durability"),
             "body: {body}"
         );
-        assert!(!state.named_groups.read().await.contains_key(&gid));
+        assert_fault_case_resources_present(&state, &res, false, "ReplacedNotDurable unconfirmed")
+            .await;
+        shutdown_test_state(&state).await;
     }
 
     Ok(())
@@ -1557,7 +1536,6 @@ async fn banned_space_stops_listeners_authority_still_refuses_and_post_unban_rej
     assert!(banned_snapshot.is_banned(&member_hex));
     install_and_save(&member_state, &gid, banned_snapshot.clone()).await?;
 
-    // Register a metadata listener and public-message task to verify both stop on forget.
     let meta_task = tokio::spawn(std::future::pending::<()>());
     member_state.group_metadata_tasks.write().await.insert(
         gid.clone(),
@@ -1648,7 +1626,6 @@ async fn banned_space_stops_listeners_authority_still_refuses_and_post_unban_rej
         .read()
         .await
         .contains_key(&join_result_key(&stable, &member_hex)));
-    // Clean up the pending join stub created by the refused attempt.
     let (clean_st, _) = call_delete(&member_state, durable_actor(), &gid).await?;
     assert_eq!(clean_st, StatusCode::OK);
 
@@ -1811,7 +1788,10 @@ async fn stale_inputs_after_forget_do_not_resurrect_and_bootstrap_requires_activ
 ) -> Result<()> {
     let (state, _dir) = secure_endpoint_test_state().await?;
     let foreign = x0x::identity::AgentKeypair::generate()?;
+    let foreign_hex = hex::encode(foreign.agent_id().as_bytes());
+    let local = local_hex(&state);
     let gid = "d1".repeat(32);
+    let kept_gid = "d2".repeat(32);
     let info = make_foreign_group(
         &foreign,
         &gid,
@@ -1820,13 +1800,64 @@ async fn stale_inputs_after_forget_do_not_resurrect_and_bootstrap_requires_activ
         x0x::groups::GroupPolicyPreset::PublicOpen,
         x0x::mls::SecureGroupPlane::Gss,
     );
+    let kept_info = make_foreign_group(
+        &foreign,
+        &kept_gid,
+        &kept_gid,
+        "KeptControl",
+        x0x::groups::GroupPolicyPreset::PublicOpen,
+        x0x::mls::SecureGroupPlane::Gss,
+    );
     install_and_save(&state, &gid, info.clone()).await?;
+    install_and_save(&state, &kept_gid, kept_info.clone()).await?;
+
+    let make_log_add_event = |group_id: &str,
+                              base: &x0x::groups::GroupInfo,
+                              ts: u64|
+     -> Result<NamedGroupMetadataEvent> {
+        let mut next = base.clone();
+        let peer = x0x::identity::AgentKeypair::generate()?;
+        let peer_hex = hex::encode(peer.agent_id().as_bytes());
+        next.add_member(
+            peer_hex.clone(),
+            x0x::groups::GroupRole::Member,
+            Some(foreign_hex.clone()),
+            None,
+        );
+        let commit = next.seal_commit(&foreign, ts)?;
+        Ok(NamedGroupMetadataEvent::MemberAdded {
+            group_id: group_id.to_string(),
+            revision: next.roster_revision,
+            actor: foreign_hex.clone(),
+            agent_id: peer_hex,
+            display_name: None,
+            treekem_commit_b64: None,
+            treekem_welcome_b64: None,
+            welcome_ref: None,
+            treekem_epoch: None,
+            treekem_key_package_hash: None,
+            member_joined_recovery: None,
+            member_recovery_history: Vec::new(),
+            certificate_b64: None,
+            owner_mandate: None,
+            reseat_mandate: None,
+            commit: Some(commit),
+            roster_certificates_b64: Vec::new(),
+        })
+    };
+    let gid_log_ev = make_log_add_event(&gid, &info, 1_700_000_027_000)?;
+    let kept_log_ev = make_log_add_event(&kept_gid, &kept_info, 1_700_000_028_000)?;
+    remember_treekem_membership_event(&state, &gid_log_ev).await;
+    remember_treekem_membership_event(&state, &kept_log_ev).await;
+    let gid_log_path = treekem_catchup_log_path(&state, &gid);
+    let kept_log_path = treekem_catchup_log_path(&state, &kept_gid);
+    assert!(gid_log_path.exists());
+    assert!(kept_log_path.exists());
+
     let (st, _) = call_delete(&state, durable_actor(), &gid).await?;
     assert_eq!(st, StatusCode::OK);
 
     // 1. Metadata event (JoinRequestApproved) declined as unknown group
-    let foreign_hex = hex::encode(foreign.agent_id().as_bytes());
-    let local = local_hex(&state);
     let approve_ev = NamedGroupMetadataEvent::JoinRequestApproved {
         group_id: gid.clone(),
         request_id: "req-1".to_string(),
@@ -1990,7 +2021,37 @@ async fn stale_inputs_after_forget_do_not_resurrect_and_bootstrap_requires_activ
     .await;
     assert!(!state.named_groups.read().await.contains_key(&gid));
 
-    // 6. Bootstrap exception: non-member snapshot does NOT install; Active seat from trusted contact DOES install
+    // 6. Startup catch-up log load removes the forgotten group's retained log
+    //    without resurrecting it, while preserving the control group's log.
+    assert!(
+        gid_log_path.exists(),
+        "forget retains on-disk catch-up log until startup load"
+    );
+    assert!(kept_log_path.exists());
+    state.treekem_event_log.write().await.clear();
+    restore_treekem_catchup_logs(&state).await;
+    assert!(
+        !gid_log_path.exists(),
+        "startup load must delete retained catch-up log for forgotten group"
+    );
+    assert!(!state.treekem_event_log.read().await.contains_key(&gid));
+    assert!(!state.named_groups.read().await.contains_key(&gid));
+    assert!(
+        kept_log_path.exists(),
+        "startup load must retain catch-up log for existing group"
+    );
+    assert!(
+        state
+            .treekem_event_log
+            .read()
+            .await
+            .get(&kept_gid)
+            .is_some_and(|log| !log.is_empty()),
+        "startup load must restore catch-up log for existing group"
+    );
+    assert!(state.named_groups.read().await.contains_key(&kept_gid));
+
+    // 7. Bootstrap exception: non-member snapshot does NOT install; Active seat from trusted contact DOES install
     let non_member_snapshot =
         signed_public_bootstrap_snapshot(info.clone()).expect("signed public snapshot");
     let boot_non_member = PublicGroupBootstrap {
@@ -2412,13 +2473,11 @@ async fn push_event_group_updated_forgotten_reaches_durable_sse_and_not_session_
     let mut durable_stream = connect(durable_token).await?;
     let mut session_stream = connect(session_token).await?;
 
-    // Wait a turn so both broadcast subscribers are registered.
     tokio::task::yield_now().await;
 
     let (st, body) = call_delete(&state, durable_actor(), &gid).await?;
     assert_eq!(st, StatusCode::OK, "{body}");
 
-    // Read the forgotten event from the durable SSE stream.
     let mut durable_buf = String::new();
     let durable_event = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -2457,7 +2516,6 @@ async fn push_event_group_updated_forgotten_reaches_durable_sse_and_not_session_
     assert_eq!(payload["local_only"], true);
     assert_eq!(payload["state_revision"], expected_rev);
 
-    // Session SSE stream must NOT receive the forgotten event.
     let session_got = tokio::time::timeout(Duration::from_millis(200), session_stream.next()).await;
     if let Ok(Some(Ok(chunk))) = session_got {
         let text = String::from_utf8_lossy(&chunk);
@@ -2610,7 +2668,6 @@ async fn race_with_inflight_apply_seating_member_active_transitions_to_leave_arm
     );
     install_and_save(&state, &gid, info).await?;
 
-    // Hold lock(stable_id) to simulate an in-flight apply that seats us Active.
     let lock = group_membership_lock(&state, &gid).await;
     let guard = lock.lock().await;
 
@@ -2624,7 +2681,6 @@ async fn race_with_inflight_apply_seating_member_active_transitions_to_leave_arm
         "forget waits for in-flight apply"
     );
 
-    // In-flight apply seats the local agent as an active Member before releasing lock.
     {
         let mut groups = state.named_groups.write().await;
         let g = groups.get_mut(&gid).unwrap();
@@ -2715,8 +2771,6 @@ async fn forget_with_live_treekem_store_completes_without_drain_deadlock() -> Re
         .cloned()
         .expect("live TreeKEM store registered");
 
-    // Transition local seat to Removed so DELETE takes the local-forget arm while
-    // the live TreeKEM store and ratchet are still resident.
     {
         let mut groups = state.named_groups.write().await;
         let g = groups.get_mut(&gid).unwrap();
