@@ -42,6 +42,9 @@ pub mod harness_workdir;
 /// Shared `/health` detail redaction rules.
 pub mod health_verdict;
 
+/// Local API socket/named-pipe endpoint derivation, directory policy, and peer checks.
+pub mod local_endpoint;
+
 /// Pure DNS-label and `[agent:|machine:]<label>.<owner>` name parser and error types.
 pub mod names;
 
@@ -56,3 +59,6 @@ pub mod plugins;
 
 /// The `x0xd service --version` probe line shared by x0xd and the x0x CLI.
 pub mod service_contract;
+
+/// Shared UTC RFC 3339 millisecond timestamp formatting and parsing.
+pub mod timestamp;

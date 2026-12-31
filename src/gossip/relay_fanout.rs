@@ -1,3 +1,4 @@
+use super::group_delivery::GroupDeliveryPolicy;
 use saorsa_gossip_pubsub::{TopicValidator, ValidationAction};
 use saorsa_gossip_types::TopicId;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -367,6 +368,7 @@ pub(crate) struct RelayFanout {
             Arc<std::sync::atomic::AtomicBool>,
         )>,
     >,
+    group_delivery: std::sync::OnceLock<Arc<GroupDeliveryPolicy>>,
 }
 
 fn is_unsigned_inner_v1(payload: &[u8]) -> bool {
@@ -392,6 +394,25 @@ fn signed_inner_topic_name(payload: &[u8]) -> Option<&[u8]> {
     take()?;
     take()?;
     take()
+}
+
+/// The topic name of a signed (V2 or V3) inner payload.
+fn versioned_topic_name(payload: &[u8]) -> Option<&[u8]> {
+    matches!(payload.first(), Some(0x02 | 0x03))
+        .then(|| signed_inner_topic_name(payload))
+        .flatten()
+}
+
+/// The topic name in the signed payload of an EAGER frame that nobody has
+/// verified yet. Legacy and key-cache v3 frames both start with the header and
+/// the optional payload.
+pub(super) fn eager_frame_topic_name(frame: &[u8]) -> Option<&[u8]> {
+    use crate::network::upload_cap::{strip_pubsub_priority_hint, SG_KEY_CACHE_V3_MARKER};
+    let frame = strip_pubsub_priority_hint(frame)?;
+    let body = frame.strip_prefix(SG_KEY_CACHE_V3_MARKER).unwrap_or(frame);
+    let (_, rest) = postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(body).ok()?;
+    let (payload, _) = postcard::take_from_bytes::<Option<&[u8]>>(rest).ok()?;
+    versioned_topic_name(payload?)
 }
 
 /// #2487: the DM bus and DM inbox topics never feed `leaf_push_tap`. A
@@ -455,6 +476,7 @@ impl RelayFanout {
             relayed_inbox_priority_hook: std::sync::OnceLock::new(),
             relayed_inbox_priority_saturated: AtomicU64::new(0),
             leaf_push_tap: std::sync::Mutex::new(None),
+            group_delivery: std::sync::OnceLock::new(),
         })
     }
 
@@ -562,6 +584,10 @@ impl RelayFanout {
             *topics.per_sender.entry(sender).or_default() += 1;
         }
         hook(*topic);
+    }
+
+    pub(crate) fn set_group_delivery(&self, policy: Arc<GroupDeliveryPolicy>) {
+        let _ = self.group_delivery.set(policy);
     }
 
     pub(crate) fn install_leaf_push_tap(
@@ -743,9 +769,17 @@ impl RelayFanout {
                 return action;
             }
         }
+        let group_delivery = self.group_delivery.get();
+        if let Some(policy) = group_delivery {
+            if versioned_topic_name(payload).is_some_and(|name| !policy.observe_frame(name, *topic))
+            {
+                return ValidationAction::Drop;
+            }
+        }
         if matches!(payload.first(), Some(0x02 | 0x03))
             && *topic != self.dm_bus_topic
             && !is_dm_topic_frame(payload)
+            && !group_delivery.is_some_and(|policy| policy.withholds_from_leaf_filter(topic))
         {
             if let Some((tap, dropped, has_subscribers)) = self
                 .leaf_push_tap

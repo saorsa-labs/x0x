@@ -74,13 +74,28 @@ anyhow = "1.0"
 # GSO, and relay-IP candidate fixes.
 # 0.37.4 (ant-quic #453/#454/#456 on top of 0.37.3) ships relay/direct
 # migration and reconnect hardening.
-# saorsa-gossip 0.7.13 pins ant-quic ~0.37.3; saorsa-webrtc-core 0.7.0 (voice
+# 0.37.5 (ant-quic #463/#464 on top of 0.37.4) ships PLPMTUD backoff at a fixed
+# MTU ceiling, larger macOS UDP buffers, and truthful transport-class and loss
+# metrics. Its own lockfile also takes fips204 0.5.2; ours already resolves that.
+# 0.37.6 (ant-quic #465/#466/#468 on top of 0.37.5) keeps relay addresses out of
+# external_addrs, advertises observed addresses only after two live direct peers
+# confirm them, and fixes standby relay failover under steady traffic.
+# saorsa-gossip 0.7.14 (sg #173/#174 on top of 0.7.13) ships SWIM ping pacing on
+# an unanswered direct path and RTT-aware PlumTree GRAFT timers. Until both
+# `NetworkNode` and `PubSubTransport` provide `GossipTransport::peer_rtt`, the
+# primary delay is a flat 250 ms (80 ms in 0.7.13).
+# saorsa-gossip 0.7.15 (sg #175/#177/#179 on top of 0.7.14) ships Wave-2
+# handshake recovery and 300 ms coalesced signed IHAVE reduction for legacy
+# peers (x0x #2468), and preserves unserved PRUNE backoff across reconnects.
+# saorsa-gossip 0.7.16 (sg #178/#180 on top of 0.7.15) adds the opt-in
+# per-topic peer admission filter (x0x #2872; no-op unless installed).
+# saorsa-gossip 0.7.16 pins ant-quic ~0.37.3; saorsa-webrtc-core 0.7.0 (voice
 # only) still uses 0.28.
 # src/voice/link_transport.rs routes voice datagrams through LinkConn (#2188 F2);
 # x0x defaults relay forward mode to `Hybrid`, `auto_migrate`,
 # `standby_relay_failover`, `nat64_synthesis` to `true`, and `keep_alive_policy`
 # to `PathAdaptive` (all individually opt-out via `[network]`).
-ant-quic = "=0.37.4"
+ant-quic = "=0.37.6"
 # CI pin (2026-09-03): tinyvec 1.13.0 (published 2026-09-03) fails to compile on the
 # pinned rustc 1.95.0 ("cannot find macro `vec`"). Cargo.lock is now tracked, but
 # keep the bound so a `cargo update` or a downstream fresh resolve cannot pick it
@@ -98,25 +113,28 @@ dirs = "5.0"
 postcard = { version = "1.1", features = ["use-std"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 hex = "0.4"
+icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 if-addrs = "0.13"
 axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
 axum-extra = { version = "0.9", features = ["typed-header"] }
-hyper = { version = "0.14", features = ["server", "http1", "tcp"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 rand = "0.8"
-saorsa-gossip-coordinator = "=0.7.13"
-saorsa-gossip-crdt-sync = "=0.7.13"
-saorsa-gossip-groups = "=0.7.13"
-saorsa-gossip-identity = "=0.7.13"
-saorsa-gossip-membership = "=0.7.13"
-saorsa-gossip-presence = "=0.7.13"
-saorsa-gossip-pubsub = "=0.7.13"
-saorsa-gossip-rendezvous = "=0.7.13"
-saorsa-gossip-runtime = "=0.7.13"
-saorsa-gossip-transport = "=0.7.13"
-saorsa-gossip-types = "=0.7.13"
+saorsa-gossip-coordinator = "=0.7.16"
+saorsa-gossip-crdt-sync = "=0.7.16"
+saorsa-gossip-groups = "=0.7.16"
+saorsa-gossip-identity = "=0.7.16"
+saorsa-gossip-membership = "=0.7.16"
+saorsa-gossip-presence = "=0.7.16"
+saorsa-gossip-pubsub = "=0.7.16"
+saorsa-gossip-rendezvous = "=0.7.16"
+saorsa-gossip-runtime = "=0.7.16"
+saorsa-gossip-transport = "=0.7.16"
+saorsa-gossip-types = "=0.7.16"
 saorsa-pqc = "0.5"
 serde = { version = "1.0", features = ["derive"] }
 # Push signatures cover re-serialised JSON, so parsed floats must be exact.

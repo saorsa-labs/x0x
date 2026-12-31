@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 275,
+  "endpoint_count": 276,
   "endpoints": [
     {
       "category": "status",
@@ -1514,7 +1514,21 @@
       "method": "GET",
       "path": "/diagnostics/gossip",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "api-only",
+            "in": "query",
+            "name": "limit",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "query",
+            "name": "offset",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -4541,6 +4555,30 @@
             "cli": "default",
             "in": "query",
             "name": "include_typing",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "websocket",
+      "cli_name": "ws webrtc",
+      "description": "Owner-only raw binary WebRtcV1 data lane to one peer (no call; not WebRTC signalling)",
+      "method": "GET",
+      "path": "/ws/webrtc",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "peer",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "type",
             "required": false
           }
         ],

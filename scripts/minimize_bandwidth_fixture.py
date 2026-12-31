@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from bandwidth_baseline_analyze import require_all_topics
+
 PARTICIPATION_KEYS = (
     "mode",
     "reason",
@@ -178,6 +180,7 @@ def minimize_snapshot_pair(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     before = unwrap_snapshot(before_raw)
     after = unwrap_snapshot(after_raw)
+    require_all_topics(before, after)
     ps0 = before.get("pubsub_stages", {})
     ps1 = after.get("pubsub_stages", {})
 

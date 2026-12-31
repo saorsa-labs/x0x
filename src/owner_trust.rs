@@ -78,6 +78,23 @@ pub(crate) enum NonblockingEval<T> {
     Busy,
 }
 
+/// Four-outcome read-only own-machine trust check for contact naming (#2977).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnMachineOutcome {
+    /// Verified own agent on the queried machine with a current enrolment.
+    Trusted { cert_not_after: Option<u64> },
+    /// A concrete check failed (no owner/device store, resync required, other
+    /// machine, expired/wrong-owner cert, revocation, suspended/superseded
+    /// evidence, or missing/tombstoned enrolment). A persisted hint must not
+    /// be used.
+    DefiniteNegative,
+    /// No negative check fired, and no authenticated binding, usable evidence
+    /// record, or certificate is currently present.
+    Absent,
+    /// The evidence store is still loading or contended.
+    Busy,
+}
+
 /// What an agent's `AgentCertificate` says about its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnerCertificate {
@@ -751,7 +768,7 @@ impl OwnerTrust {
         *slot = Some(store);
     }
 
-    fn device_store(&self) -> Option<Arc<OwnerSyncStore>> {
+    pub(crate) fn device_store(&self) -> Option<Arc<OwnerSyncStore>> {
         self.devices
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1173,6 +1190,15 @@ impl OwnerTrust {
         if let Some(binding) = bound {
             return NonblockingEval::Done(Some(binding.machine_id));
         }
+        self.try_evidence_machine(agent_id)
+    }
+
+    /// The evidence half of [`Self::try_authority_machine`], for a caller whose
+    /// bound machine is revoked or moved.
+    pub(crate) fn try_evidence_machine(
+        &self,
+        agent_id: &AgentId,
+    ) -> NonblockingEval<Option<MachineId>> {
         let Some(runtime) = self.evidence() else {
             return NonblockingEval::Done(None);
         };
@@ -1589,6 +1615,144 @@ impl OwnerTrust {
             return NonblockingEval::Done(false);
         }
         NonblockingEval::Done(devices.is_enrolled(machine_id, &owner).await)
+    }
+
+    /// Read-only four-outcome own-machine trust check for contact display
+    /// naming (#2977). Keeps `is_owner_trusted_eval` and all trust gates
+    /// untouched while distinguishing absent evidence from a definite negative.
+    pub(crate) async fn own_machine_trust_eval(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+    ) -> OwnMachineOutcome {
+        let Some(owner) = self.local_owner else {
+            return OwnMachineOutcome::DefiniteNegative;
+        };
+        let Some(devices) = self.device_store() else {
+            return OwnMachineOutcome::DefiniteNegative;
+        };
+        {
+            let revoked = revocation_set.read().await;
+            if revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(agent_id)
+                || revoked.is_machine_revoked(machine_id)
+                || revoked.is_binding_revoked(agent_id, machine_id)
+            {
+                return OwnMachineOutcome::DefiniteNegative;
+            }
+        }
+        if !devices.is_enrolled(machine_id, &owner).await {
+            return OwnMachineOutcome::DefiniteNegative;
+        }
+        let attested = self.bindings.read().await.peek(agent_id);
+        let announced = match self.announced_bindings() {
+            Some(store) => store.read().await.peek(agent_id),
+            None => None,
+        };
+        if crate::identity_authority::authority_machine(announced, attested)
+            .is_some_and(|bound| bound != *machine_id)
+        {
+            return OwnMachineOutcome::DefiniteNegative;
+        }
+        let now_secs = self.now_unix_secs();
+        let now_ms = now_secs.saturating_mul(1000);
+        let cached_cert = {
+            let cache = discovery_cache.read().await;
+            cache
+                .get(agent_id)
+                .and_then(|entry| entry.agent_certificate.clone())
+        };
+        if let Some(ref cert) = cached_cert {
+            if !certificate_chains_to_owner(&owner, agent_id, cert, false, now_secs) {
+                return OwnMachineOutcome::DefiniteNegative;
+            }
+        }
+        let mut evidence_view: Option<Arc<crate::peer_evidence::EvidenceView>> = None;
+        let mut evidence_checked = false;
+        match attested.map(|b| b.machine_id) {
+            Some(bound) if bound == *machine_id => {}
+            Some(_) => return OwnMachineOutcome::DefiniteNegative,
+            None => {
+                evidence_checked = true;
+                match self.evidence() {
+                    None => return OwnMachineOutcome::Absent,
+                    Some(runtime) => {
+                        match runtime.try_usable_classified(*agent_id, *machine_id, now_ms) {
+                            crate::peer_evidence::TryUsableOutcome::Usable(view) => {
+                                evidence_view = Some(view);
+                            }
+                            crate::peer_evidence::TryUsableOutcome::Missing => {
+                                return OwnMachineOutcome::Absent;
+                            }
+                            crate::peer_evidence::TryUsableOutcome::DefiniteNegative => {
+                                return OwnMachineOutcome::DefiniteNegative;
+                            }
+                            crate::peer_evidence::TryUsableOutcome::Busy => {
+                                return OwnMachineOutcome::Busy;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cert = match cached_cert {
+            Some(cert) => Some(cert),
+            None if evidence_checked => evidence_view.and_then(|v| v.certificate.clone()),
+            None => match self.evidence() {
+                None => None,
+                Some(runtime) => {
+                    match runtime.try_usable_classified(*agent_id, *machine_id, now_ms) {
+                        crate::peer_evidence::TryUsableOutcome::Usable(view) => {
+                            view.certificate.clone()
+                        }
+                        crate::peer_evidence::TryUsableOutcome::Missing => None,
+                        crate::peer_evidence::TryUsableOutcome::DefiniteNegative => {
+                            return OwnMachineOutcome::DefiniteNegative;
+                        }
+                        crate::peer_evidence::TryUsableOutcome::Busy => {
+                            return OwnMachineOutcome::Busy;
+                        }
+                    }
+                }
+            },
+        };
+        let Some(cert) = cert else {
+            return OwnMachineOutcome::Absent;
+        };
+        let revoked = {
+            let revoked = revocation_set.read().await;
+            revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(agent_id)
+                || revoked.is_machine_revoked(machine_id)
+                || revoked.is_binding_revoked(agent_id, machine_id)
+        };
+        if !certificate_chains_to_owner(&owner, agent_id, &cert, revoked, now_secs) {
+            return OwnMachineOutcome::DefiniteNegative;
+        }
+        OwnMachineOutcome::Trusted {
+            cert_not_after: cert.not_after(),
+        }
+    }
+
+    /// Whether a live authority binding places `agent_id` on a machine other
+    /// than `expected`. Used to reject stale own-machine hints on `Busy`.
+    pub(crate) async fn authority_binds_other_machine(
+        &self,
+        agent_id: &AgentId,
+        expected: &MachineId,
+    ) -> bool {
+        let attested = self.bindings.read().await.peek(agent_id);
+        let announced = match self.announced_bindings() {
+            Some(store) => store.read().await.peek(agent_id),
+            None => None,
+        };
+        if attested.is_some_and(|b| b.machine_id != *expected) {
+            return true;
+        }
+        crate::identity_authority::authority_machine(announced, attested)
+            .is_some_and(|bound| bound != *expected)
     }
 
     /// Evaluate trust for a pair with the owner-trust input applied, in the

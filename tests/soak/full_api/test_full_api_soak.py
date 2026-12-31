@@ -89,6 +89,8 @@ class FakeDaemons:
             return self.task_list(method, parts[1:], body)
         if parts[0] == "groups":
             return self.group(node, method, parts[1:], body)
+        if parts[0] == "mls":
+            return self.mls(method, parts[1:])
         if path == "/direct/send":
             return self.direct_send(node, body)
         if path == "/agent":
@@ -113,7 +115,7 @@ class FakeDaemons:
             self.stores[body["topic"]] = {}
             self.joined[(node, body["topic"])] = 0.0
             return 201, {"ok": True, "id": body["topic"]}
-        sid = parts[0]
+        sid = parts[0].replace("%2F", "/")
         if len(parts) == 1:
             if not self.new_routes:
                 return 404, {"_text": ""}
@@ -188,6 +190,11 @@ class FakeDaemons:
             self.withdrawn.add(gid)
             self.members[gid].clear()
             return 200, {"ok": True}
+        if parts[-1] == "stores" and method == "POST":
+            topic = f"x0x/group/{gid}/kv/{body.get('name', 'soak')}"
+            self.stores[topic] = {}
+            self.joined[(node, topic)] = 0.0
+            return 201, {"ok": True, "id": topic, "store_id": "ee" * 32, "topic": topic}
         if len(parts) == 1 and method == "DELETE":
             if gid in self.withdrawn:
                 return 409, {"ok": False, "error": "group is withdrawn"}
@@ -195,6 +202,14 @@ class FakeDaemons:
                 return 409, {"ok": False, "error": "last admin"}
             self.members[gid].discard(node)
             return 200, {"ok": True}
+        return 200, {"ok": True}
+
+    def mls(self, method, parts):
+        if parts == ["groups"] and method == "POST":
+            self.mls_created = getattr(self, "mls_created", 0) + 1
+            return 201, {"ok": True, "group_id": f"mls-{self.mls_created}"}
+        if len(parts) >= 3 and parts[2] in ("encrypt", "decrypt", "welcome"):
+            return 410, {"ok": False, "error": "gone"}
         return 200, {"ok": True}
 
 
@@ -246,19 +261,35 @@ class FullCycle(SoakCase):
         daemons = self.run_cycles(new_routes=False)
         for route in ("DELETE /stores/:id", "DELETE /task-lists/:id", "POST /stores/:id/join (wait_ms)", "POST /grants/:id/renew (supersedes)"):
             self.assertEqual(self.outcomes(route), ["skip", "skip"], route)
-        self.assertEqual((len(daemons.stores), len(daemons.lists)), (1, 1))
+        non_group_stores = [s for s in daemons.stores if not s.startswith("x0x/group/")]
+        self.assertEqual((len(non_group_stores), len(daemons.lists)), (1, 1))
         self.assertEqual(self.outcomes("E2E store value replicated to peer"), ["pass", "pass"])
 
     def test_new_routes_are_exercised_and_leave_nothing_behind(self):
         daemons = self.run_cycles(new_routes=True)
         for route, count in (("DELETE /stores/:id", 4), ("DELETE /task-lists/:id", 2), ("POST /stores/:id/join (wait_ms)", 2), ("POST /grants/:id/renew (supersedes)", 2)):
             self.assertEqual(self.outcomes(route), ["pass"] * count, route)
-        self.assertEqual({sid for _, sid in daemons.joined}, {s for s in daemons.stores if "throwaway" not in s})
+        self.assertEqual({sid for _, sid in daemons.joined}, {s for s in daemons.stores if "throwaway" not in s and not s.startswith("x0x/group/")})
         self.assertEqual(len(daemons.lists), 1)
+        self.assertEqual(self.outcomes("POST /mls/groups"), ["pass"])
+        self.assertEqual(self.outcomes("GET /mls/groups/:id"), ["pass", "pass"])
+        self.assertEqual(self.outcomes("POST /mls/groups/:id/encrypt"), ["pass", "pass"])
 
     def test_fresh_mode_keeps_the_xx311_load_of_one_store_per_cycle(self):
         daemons = self.run_cycles(new_routes=False, object_mode="fresh")
-        self.assertEqual(len(daemons.stores), 2)
+        non_group_stores = [s for s in daemons.stores if not s.startswith("x0x/group/")]
+        self.assertEqual(len(non_group_stores), 2)
+
+    def test_fresh_mode_with_delete_routes_cleans_up_stores_lists_and_reuses_mls_group(self):
+        daemons = self.run_cycles(new_routes=True, object_mode="fresh")
+        self.assertEqual(daemons.joined, {})
+        self.assertEqual(daemons.lists, set())
+        self.assertEqual(self.outcomes("POST /mls/groups"), ["pass"])
+        self.assertEqual(self.outcomes("GET /mls/groups/:id"), ["pass", "pass"])
+        self.assertEqual(self.outcomes("POST /mls/groups/:id/members"), ["pass", "pass"])
+        self.assertEqual(self.outcomes("DELETE /mls/groups/:id/members/:agent_id"), ["pass", "pass"])
+        for retired in ("encrypt", "decrypt", "welcome"):
+            self.assertEqual(self.outcomes(f"POST /mls/groups/:id/{retired}"), ["pass", "pass"])
 
     def test_member_leaves_before_the_owner_deletes_so_no_group_is_left(self):
         daemons = self.run_cycles(new_routes=False)

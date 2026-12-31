@@ -8,6 +8,7 @@
 //! #292 invariant A: [`crate::network::NetworkNode::peer_admission`] is the
 //! predicate for every gossip-affecting decision, never transport truth.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -16,7 +17,11 @@ use saorsa_gossip_transport::GossipTransport;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::network::{NetworkNode, PeerAdmission, PLANE_HELLO_RETRY_INTERVAL, PLANE_LEGACY_GRACE};
+use crate::network::{
+    normalize_v4_mapped_addr, NetworkNode, PeerAdmission, SeedPeerPin, PLANE_HELLO_RETRY_INTERVAL,
+    PLANE_LEGACY_GRACE,
+};
+use crate::seed_links::{SeedDialReport, SeedIndex, PRIMARY_SEED_PORT};
 
 pub(crate) const JOIN_SEED_VERDICT_WAIT: Duration =
     PLANE_LEGACY_GRACE.saturating_add(PLANE_HELLO_RETRY_INTERVAL);
@@ -56,17 +61,45 @@ pub(crate) struct JoinSeedPlan {
 pub(crate) fn plan_join_seeds(
     candidates: &[(SocketAddr, ant_quic::PeerId)],
     verdicts: &[PeerAdmission],
+    seeds: &SeedIndex,
 ) -> JoinSeedPlan {
     let mut plan = JoinSeedPlan::default();
-    let mut admitted: Vec<ant_quic::PeerId> = Vec::new();
+    let mut admitted: Vec<(SocketAddr, ant_quic::PeerId)> = Vec::new();
     for ((addr, peer), verdict) in candidates.iter().zip(verdicts) {
         match verdict {
             PeerAdmission::Admitted => {
-                if !plan.seeds.contains(addr) {
+                if let Some(pos) = plan
+                    .seeds
+                    .iter()
+                    .position(|existing| seeds.same_seed_host(*existing, *addr))
+                {
+                    if addr.port() == PRIMARY_SEED_PORT
+                        && plan.seeds[pos].port() != PRIMARY_SEED_PORT
+                    {
+                        let replaced = plan.seeds[pos];
+                        plan.seeds[pos] = *addr;
+                        if let Some(idx) = admitted
+                            .iter()
+                            .position(|(existing_addr, _)| *existing_addr == replaced)
+                        {
+                            if admitted
+                                .iter()
+                                .enumerate()
+                                .any(|(i, (_, existing_peer))| i != idx && existing_peer == peer)
+                            {
+                                admitted.remove(idx);
+                            } else {
+                                admitted[idx] = (*addr, *peer);
+                            }
+                        }
+                    }
+                } else {
                     plan.seeds.push(*addr);
                 }
-                if !admitted.contains(peer) {
-                    admitted.push(*peer);
+                if !admitted.iter().any(|(existing_addr, existing_peer)| {
+                    existing_peer == peer || seeds.same_seed_host(*existing_addr, *addr)
+                }) {
+                    admitted.push((*addr, *peer));
                 }
             }
             PeerAdmission::Suppressed => plan.suppressed += 1,
@@ -136,16 +169,60 @@ struct Candidate {
 pub(crate) struct JoinCandidates {
     connected: Vec<Candidate>,
     refused: Vec<SocketAddr>,
+    /// Seed addresses Phase 2 has dialled in this join, whatever the result.
+    dialled: HashSet<SocketAddr>,
+    /// Seed addresses that failed every Phase 2 retry round in this join.
+    exhausted: HashSet<SocketAddr>,
     ledger: JoinLedger,
+    seeds: SeedIndex,
 }
 
 impl JoinCandidates {
+    pub(crate) fn for_bootstrap(bootstrap_nodes: &[SocketAddr]) -> Self {
+        Self::with_seed_index(SeedIndex::new(
+            bootstrap_nodes,
+            crate::network::dial_pin_table(),
+        ))
+    }
+
+    pub(crate) fn with_seed_index(seeds: SeedIndex) -> Self {
+        Self {
+            seeds,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn register_bootstrap_seeds(
+        &mut self,
+        bootstrap_nodes: &[SocketAddr],
+        pins: &'static [SeedPeerPin],
+    ) {
+        self.seeds.extend_bootstrap(bootstrap_nodes, pins);
+    }
+
+    /// Record connected `(addr, peer)` answers. Both `:443` and `:5483`
+    /// listeners on a seed host are kept as distinct candidates so an
+    /// unadmitted, lost, or refused `:443` record never discards a working
+    /// `:5483` fallback; deduplication happens when counting, planning, and
+    /// filtering live hosts.
     pub(crate) fn extend(
         &mut self,
         dialled: impl IntoIterator<Item = (SocketAddr, ant_quic::PeerId)>,
     ) {
         for (addr, peer) in dialled {
-            match self.connected.iter_mut().find(|known| known.addr == addr) {
+            let norm = normalize_v4_mapped_addr(addr);
+            if self
+                .refused
+                .iter()
+                .any(|refused| normalize_v4_mapped_addr(*refused) == norm)
+            {
+                continue;
+            }
+            match self
+                .connected
+                .iter_mut()
+                .find(|known| normalize_v4_mapped_addr(known.addr) == norm)
+            {
                 Some(record) => record.peer = peer,
                 None => self.connected.push(Candidate { addr, peer }),
             }
@@ -156,13 +233,138 @@ impl JoinCandidates {
         self.connected.len()
     }
 
-    pub(crate) fn contains_addr(&self, addr: &SocketAddr) -> bool {
-        self.refused.contains(addr) || self.connected.iter().any(|known| known.addr == *addr)
+    /// Filter `bootstrap_nodes` to listeners Phase 2 should still dial:
+    /// exclude any listener already present in `connected` or `refused`
+    /// (including dual-stack siblings on the same seed port), any address
+    /// that already failed every retry round, and every address on a
+    /// configured seed host that already has a live (`Admitted` or
+    /// `PlanePending`) candidate.
+    pub(crate) async fn untried_seed_addrs<A: SeedAdmission + ?Sized>(
+        &mut self,
+        admission: &A,
+        bootstrap_nodes: &[SocketAddr],
+        shutdown: &CancellationToken,
+    ) -> Option<Vec<SocketAddr>> {
+        let verdicts = self.read_verdicts(admission, false, shutdown).await?;
+        let live_addrs: Vec<SocketAddr> = verdicts
+            .iter()
+            .filter(|(_, _, verdict)| {
+                matches!(
+                    verdict,
+                    PeerAdmission::Admitted | PeerAdmission::PlanePending
+                )
+            })
+            .map(|(addr, _, _)| *addr)
+            .collect();
+        let remaining = bootstrap_nodes
+            .iter()
+            .copied()
+            .filter(|addr| {
+                let norm = normalize_v4_mapped_addr(*addr);
+                let listener_tried = self
+                    .refused
+                    .iter()
+                    .any(|r| self.seeds.same_seed_listener(*r, norm))
+                    || self
+                        .connected
+                        .iter()
+                        .any(|c| self.seeds.same_seed_listener(c.addr, norm));
+                let host_live = live_addrs
+                    .iter()
+                    .any(|live| self.seeds.same_seed_host(*live, norm));
+                !listener_tried && !host_live && !self.exhausted.contains(&norm)
+            })
+            .collect();
+        Some(remaining)
+    }
+
+    pub(crate) fn record_dialled(&mut self, addrs: impl IntoIterator<Item = SocketAddr>) {
+        self.dialled
+            .extend(addrs.into_iter().map(normalize_v4_mapped_addr));
+    }
+
+    pub(crate) fn record_exhausted(&mut self, failed: &[SocketAddr]) {
+        self.exhausted
+            .extend(failed.iter().copied().map(normalize_v4_mapped_addr));
+    }
+
+    /// Whether another Phase 2 run has a seed to reach: a host that `last` left
+    /// in its queue with retries unspent, or a never-dialled listener on a host
+    /// that is not live. Call it after [`Self::settle`], so that the fallback of a
+    /// host that stayed live does not count.
+    pub(crate) async fn can_continue_phase2<A: SeedAdmission + ?Sized>(
+        &mut self,
+        admission: &A,
+        last: Option<&SeedDialReport>,
+        bootstrap_nodes: &[SocketAddr],
+        shutdown: &CancellationToken,
+    ) -> bool {
+        let Some(last) = last else {
+            return true;
+        };
+        if last.can_continue() {
+            return true;
+        }
+        if last.dialled == 0 && last.untried > 0 {
+            return false;
+        }
+        self.untried_seed_addrs(admission, bootstrap_nodes, shutdown)
+            .await
+            .is_some_and(|remaining| {
+                remaining
+                    .into_iter()
+                    .any(|addr| !self.dialled.contains(&normalize_v4_mapped_addr(addr)))
+            })
+    }
+
+    /// Filter failed addresses for a Phase 2 retry, dropping any host that now
+    /// holds a live candidate or any listener already refused.
+    pub(crate) async fn retryable_seed_addrs<A: SeedAdmission + ?Sized>(
+        &mut self,
+        admission: &A,
+        failed: &[SocketAddr],
+        shutdown: &CancellationToken,
+    ) -> Option<Vec<SocketAddr>> {
+        let verdicts = self.read_verdicts(admission, false, shutdown).await?;
+        let live_addrs: Vec<SocketAddr> = verdicts
+            .iter()
+            .filter(|(_, _, verdict)| {
+                matches!(
+                    verdict,
+                    PeerAdmission::Admitted | PeerAdmission::PlanePending
+                )
+            })
+            .map(|(addr, _, _)| *addr)
+            .collect();
+        let retryable = failed
+            .iter()
+            .copied()
+            .filter(|addr| {
+                let norm = normalize_v4_mapped_addr(*addr);
+                let refused = self
+                    .refused
+                    .iter()
+                    .any(|r| self.seeds.same_seed_listener(*r, norm));
+                let host_live = live_addrs
+                    .iter()
+                    .any(|live| self.seeds.same_seed_host(*live, norm));
+                !refused && !host_live
+            })
+            .collect();
+        Some(retryable)
     }
 
     fn drop_candidate(&mut self, addr: SocketAddr) {
-        self.connected.retain(|known| known.addr != addr);
-        self.refused.push(addr);
+        let norm = normalize_v4_mapped_addr(addr);
+        self.connected
+            .retain(|known| normalize_v4_mapped_addr(known.addr) != norm);
+        if !self
+            .refused
+            .iter()
+            .any(|existing| normalize_v4_mapped_addr(*existing) == norm)
+        {
+            self.refused.push(addr);
+        }
     }
 
     async fn read_verdicts<A: SeedAdmission + ?Sized>(
@@ -195,14 +397,18 @@ impl JoinCandidates {
         admission: &A,
         shutdown: &CancellationToken,
     ) -> Option<usize> {
-        let mut usable: Vec<ant_quic::PeerId> = Vec::new();
-        for (_, peer, verdict) in self.read_verdicts(admission, false, shutdown).await? {
+        let mut usable: Vec<(SocketAddr, ant_quic::PeerId)> = Vec::new();
+        for (addr, peer, verdict) in self.read_verdicts(admission, false, shutdown).await? {
             let connected = matches!(
                 verdict,
                 PeerAdmission::Admitted | PeerAdmission::PlanePending
             );
-            if connected && !usable.contains(&peer) {
-                usable.push(peer);
+            if connected
+                && !usable.iter().any(|(existing_addr, existing_peer)| {
+                    *existing_peer == peer || self.seeds.same_seed_host(*existing_addr, addr)
+                })
+            {
+                usable.push((addr, peer));
             }
         }
         Some(usable.len())
@@ -231,7 +437,7 @@ impl JoinCandidates {
                     None => return JoinSeedPlan::default(),
                 }
             }
-            let plan = plan_join_seeds(&records, &verdicts);
+            let plan = plan_join_seeds(&records, &verdicts, &self.seeds);
             if settled(&plan, target, started.elapsed()) {
                 return plan;
             }
@@ -297,8 +503,11 @@ impl JoinCandidates {
                 .filter(|(_, _, verdict)| *verdict == PeerAdmission::Admitted)
                 .map(|(addr, _, _)| (*addr, self.ledger.ready_at(*addr)))
         };
-        if let Some((addr, _)) =
-            admitted().find(|(_, ready_at)| ready_at.and_then(remaining).is_none())
+        if let Some((addr, _)) = admitted()
+            .filter(|(_, ready_at)| ready_at.and_then(remaining).is_none())
+            .min_by_key(|(addr, _)| {
+                self.seeds.seed_host_key(*addr).is_some() && addr.port() != PRIMARY_SEED_PORT
+            })
         {
             return Some((addr, None));
         }

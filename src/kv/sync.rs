@@ -20046,18 +20046,15 @@ mod tests {
         joiner.start().await.expect("start joiner");
 
         // Real 30 s MAX_STORE_JOIN_WAIT_MS clamp with the real retry schedule.
-        let started = tokio::time::Instant::now();
-        let synced = joiner
-            .wait_for_initial_sync(Duration::from_millis(30_000))
-            .await;
-        let elapsed = started.elapsed();
+        let synced = tokio::time::timeout(
+            Duration::from_secs(5),
+            joiner.wait_for_initial_sync(Duration::from_millis(30_000)),
+        )
+        .await
+        .expect("expected sync on first StateRequest slot (~1 s), took 5 s or more");
         assert!(
             synced,
             "joining an empty store with a reachable owner must sync within the 30 s clamp"
-        );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "expected sync on first StateRequest slot (~1 s), took {elapsed:?}"
         );
         assert!(joiner.read().await.is_empty());
 

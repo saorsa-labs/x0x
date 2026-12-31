@@ -13,6 +13,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import gossip_diagnostics_pages as pages
+
+TOPIC_COLLECTIONS = (
+    "pubsub_stages.outbound_by_topic",
+    "pubsub_stages.ingress_by_topic",
+    "outbound_by_topic_named",
+    "subscribed_topics",
+    "inbound_by_topic",
+)
 TOPIC_KINDS = ("eager", "ihave", "iwant", "anti_entropy")
 LOCAL_UPLOAD_CLASSES = ("never_wait", "brief_wait", "hold_back")
 
@@ -30,6 +39,17 @@ def unwrap_envelope(payload: dict[str, Any]) -> dict[str, Any]:
     if isinstance(data, dict) and "pubsub_stages" in data:
         return data
     return payload
+
+
+def require_all_topics(*snapshots: dict[str, Any]) -> None:
+    """Refuse one page of a paged response: its topic deltas would be wrong."""
+    for snapshot in snapshots:
+        missing = pages.incomplete(snapshot, TOPIC_COLLECTIONS)
+        if missing:
+            raise ValueError(
+                f"snapshot holds only one page of {', '.join(missing)}; "
+                "fetch all pages with scripts/gossip_diagnostics_pages.py"
+            )
 
 
 def extract_topic_names(snapshot: dict[str, Any]) -> dict[str, str]:
@@ -88,6 +108,7 @@ def analyze_window(
 ) -> dict[str, Any]:
     before = unwrap_envelope(before_raw)
     after = unwrap_envelope(after_raw)
+    require_all_topics(before, after)
 
     uptime0 = int(before.get("uptime_secs", 0))
     uptime1 = int(after.get("uptime_secs", 0))

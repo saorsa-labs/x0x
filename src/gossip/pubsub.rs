@@ -12,6 +12,10 @@
 
 use super::config::LeafBytePolicy;
 use super::egress::{EgressMeter, PubSubTransport};
+use super::group_delivery::{
+    store_topic_group_id, Classified, GroupAdmission, GroupDelivery, GroupDeliveryPolicy,
+    GroupDeliveryStats, GroupGossipRoster, GroupStoreDelivery, PushAdmission,
+};
 use super::participation::{
     classify_outbound_relay_json, leaf_refuses_unsubscribed_passthrough, AutoPromoteTransition,
     ParticipationMode, ParticipationSnapshot, RELAY_BYTES_SEMANTICS,
@@ -1646,6 +1650,24 @@ struct GroupTopicBinding {
     active_agents: Vec<AgentId>,
 }
 
+const MAX_PINNED_MACHINES_PER_AGENT: usize = 8;
+
+/// The last roster feed and the machines resolved for its members.
+#[derive(Default)]
+struct GroupDeliveryFeed {
+    rosters: Vec<GroupGossipRoster>,
+    pins: HashMap<AgentId, PinnedMachines>,
+}
+
+/// Machines stay pinned after the binding cache evicts them, so that eviction
+/// cannot cut a member off.
+#[derive(Clone, Default)]
+struct PinnedMachines {
+    verified: Vec<MachineId>,
+    /// Used only until a live binding is seen.
+    evidence: Option<MachineId>,
+}
+
 struct GroupIdentityContext {
     bindings: crate::dm_inbox::AuthenticatedMachineBindings,
     revoked: Arc<RwLock<crate::revocation::RevocationSet>>,
@@ -1817,6 +1839,9 @@ pub struct PubSubManager {
     passthrough_refresh_runs: AtomicU64,
     topic_id_by_name: Arc<std::sync::RwLock<HashMap<String, TopicId>>>,
     group_rosters: RwLock<HashMap<String, GroupEagerRoster>>,
+    group_delivery: Arc<GroupDeliveryPolicy>,
+    group_delivery_feed: tokio::sync::Mutex<GroupDeliveryFeed>,
+    group_authority: std::sync::OnceLock<crate::owner_trust::OwnerTrust>,
     group_topic_by_id: Arc<RwLock<HashMap<TopicId, GroupTopicBinding>>>,
     group_identity: Arc<std::sync::OnceLock<GroupIdentityContext>>,
     group_preference_apply_locks: Arc<GroupTopicApplyLocks>,
@@ -1881,8 +1906,15 @@ impl PublishFanoutOutcome {
 }
 
 #[cfg(test)]
+#[path = "pubsub/group_delivery_tests.rs"]
+mod group_delivery_tests;
+
+#[cfg(test)]
 #[path = "pubsub/issue901_tests.rs"]
 mod issue901_tests;
+#[cfg(test)]
+#[path = "pubsub/revocation_relay_tests.rs"]
+mod revocation_relay_tests;
 
 #[cfg(test)]
 mod observed_fanout_controls {
@@ -2172,24 +2204,49 @@ impl PubSubManager {
     /// Replace committed group rosters. The daemon calls this after group
     /// commits and at startup; transport connection changes are read live on
     /// each ordinary peer refresh.
+    ///
+    /// Every group counts as restricted. [`Self::replace_group_rosters_with_policy`]
+    /// also takes public groups.
     pub async fn replace_group_rosters(&self, rosters: Vec<(String, String, Vec<AgentId>)>) {
-        let next = rosters
-            .into_iter()
-            .map(|(id, metadata_topic, active_agents)| {
-                (
-                    id,
-                    GroupEagerRoster {
+        self.replace_group_rosters_with_policy(
+            rosters
+                .into_iter()
+                .map(
+                    |(stable_group_id, metadata_topic, active_agents)| GroupGossipRoster {
+                        stable_group_id,
                         metadata_topic,
                         active_agents,
+                        restricted: true,
+                    },
+                )
+                .collect(),
+        )
+        .await;
+    }
+
+    /// Replace committed group rosters, each with its delivery policy.
+    pub async fn replace_group_rosters_with_policy(&self, rosters: Vec<GroupGossipRoster>) {
+        // Held to the end, so that admissions and eager preferences always come
+        // from the same call.
+        let _writer_guard = self.group_preference_apply_locks.roster_update.lock().await;
+        let next = rosters
+            .iter()
+            .map(|roster| {
+                (
+                    roster.stable_group_id.clone(),
+                    GroupEagerRoster {
+                        metadata_topic: roster.metadata_topic.clone(),
+                        active_agents: roster.active_agents.clone(),
                     },
                 )
             })
             .collect::<HashMap<_, _>>();
+        self.group_delivery_feed.lock().await.rosters = rosters;
+        self.refresh_group_admissions().await;
         self.network.upload_cap().replace_group_metadata_topics(
             next.values()
                 .map(|r| TopicId::from_entity(r.metadata_topic.as_bytes())),
         );
-        let _writer_guard = self.group_preference_apply_locks.roster_update.lock().await;
         let mut current = self.group_rosters.write().await;
         if *current == next {
             return;
@@ -2291,18 +2348,194 @@ impl PubSubManager {
         }
     }
 
+    /// The authority view that resolves a member with no live binding from its
+    /// ADR 0089 evidence.
+    pub(crate) fn set_group_authority(&self, authority: crate::owner_trust::OwnerTrust) {
+        let _ = self.group_authority.set(authority);
+    }
+
+    /// Resolve the roster feed against the current bindings, revocations and
+    /// key moves, and evict the peers that lost admission. Peers that gained
+    /// it join through the ordinary peer refresh.
+    async fn refresh_group_admissions(&self) {
+        if !self.group_delivery.tracks() {
+            return;
+        }
+        let mut feed = self.group_delivery_feed.lock().await;
+        let GroupDeliveryFeed { rosters, pins } = &mut *feed;
+        let members: HashSet<AgentId> = rosters
+            .iter()
+            .filter(|roster| roster.restricted)
+            .flat_map(|roster| roster.active_agents.iter().copied())
+            .collect();
+        pins.retain(|agent, _| members.contains(agent));
+        let mut resolved = HashMap::with_capacity(members.len());
+        if let Some(identity) = self.group_identity.get() {
+            for agent in members {
+                let pin = pins.entry(agent).or_default();
+                resolved.insert(agent, self.resolve_member(identity, agent, pin).await);
+            }
+        }
+        let groups = rosters
+            .iter()
+            .map(|roster| {
+                let mut group = GroupAdmission {
+                    restricted: roster.restricted,
+                    agents: roster.active_agents.iter().copied().collect(),
+                    ..GroupAdmission::default()
+                };
+                if roster.restricted {
+                    for agent in &roster.active_agents {
+                        match resolved.get(agent) {
+                            Some(machines) if !machines.is_empty() => {
+                                group
+                                    .machines
+                                    .extend(machines.iter().map(|m| PeerId::new(m.0)));
+                            }
+                            _ if *agent != self.signing.agent_id => {
+                                group.without_binding.insert(*agent);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (roster.stable_group_id.clone(), group)
+            })
+            .collect();
+        let changed = self.group_delivery.replace_groups(groups);
+        if self.group_delivery.enforces() {
+            for topic in changed {
+                self.plumtree.reapply_topic_peer_filter(topic).await;
+            }
+        }
+        let swept = self.group_delivery.observed_topics_to_sweep();
+        if !swept.is_empty() {
+            let known: HashSet<TopicId> = self.plumtree.all_topic_ids().await.into_iter().collect();
+            self.group_delivery
+                .forget_observed(swept.into_iter().filter(|topic| !known.contains(topic)));
+        }
+    }
+
+    async fn resolve_member(
+        &self,
+        identity: &GroupIdentityContext,
+        agent: AgentId,
+        pin: &mut PinnedMachines,
+    ) -> Vec<MachineId> {
+        let mut verified = {
+            let cache = identity.bindings.read().await;
+            let mut machines: Vec<MachineId> = cache
+                .peek(&agent)
+                .map(|binding| binding.machine_id)
+                .into_iter()
+                .collect();
+            machines.extend(cache.machines_accepted_for(&agent));
+            machines
+        };
+        verified.append(&mut pin.verified);
+        let mut seen = HashSet::new();
+        verified.retain(|machine| seen.insert(*machine));
+        // A revoked or moved machine must neither hold a pin nor hide the
+        // evidence for the machine that replaced it.
+        for machine in verified {
+            if pin.verified.len() < MAX_PINNED_MACHINES_PER_AGENT
+                && Self::group_pairing_allowed(identity, &agent, &machine).await
+            {
+                pin.verified.push(machine);
+            }
+        }
+        if !pin.verified.is_empty() {
+            pin.evidence = None;
+            return pin.verified.clone();
+        }
+        if agent != self.signing.agent_id {
+            if let Some(authority) = self.group_authority.get() {
+                if let crate::owner_trust::NonblockingEval::Done(Some(machine)) =
+                    authority.try_evidence_machine(&agent)
+                {
+                    pin.evidence = Some(machine);
+                }
+            }
+        }
+        match pin.evidence {
+            Some(machine) if Self::group_pairing_allowed(identity, &agent, &machine).await => {
+                vec![machine]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Subscribed topic ids that the Leaf Filter protocol may carry.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn leaf_filter_topic_ids(&self) -> Vec<[u8; 32]> {
+        self.group_delivery
+            .without_withheld(self.subscribed_topic_ids_snapshot())
+    }
+
+    /// Whether the Leaf Filter protocol must not carry `topic_id`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn withholds_from_leaf_filter(&self, topic_id: &[u8; 32]) -> bool {
+        self.group_delivery
+            .withholds_from_leaf_filter(&TopicId::new(*topic_id))
+    }
+
+    /// Whether `sender` may push a frame on the open topic `topic_id`. Counts
+    /// a refusal.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn admits_leaf_push(&self, topic_id: &[u8; 32], sender: &AgentId) -> bool {
+        self.leaf_push_admission(topic_id, sender) == PushAdmission::Admitted
+    }
+
+    /// [`Self::admits_leaf_push`], with a pending topic told apart.
+    pub(crate) fn leaf_push_admission(
+        &self,
+        topic_id: &[u8; 32],
+        sender: &AgentId,
+    ) -> PushAdmission {
+        self.group_delivery
+            .leaf_push_admission(&TopicId::new(*topic_id), sender)
+    }
+
+    /// Whether `sender` may have this node publish on `topic`. Counts a refusal.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn admits_lightpush(&self, topic: &str, sender: &AgentId) -> bool {
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        self.group_delivery
+            .admits_lightpush(topic, &topic_id, sender)
+    }
+
+    /// Group store delivery counters for `GET /diagnostics/gossip`.
+    #[must_use]
+    pub fn group_delivery_stats(&self) -> GroupDeliveryStats {
+        let wave2 = self.plumtree.wave2_stats();
+        let mut stats = self.group_delivery.stats();
+        stats.refused_inbound = wave2.peer_filter_inbound_dropped;
+        stats.blocked_outbound = wave2.peer_filter_outbound_blocked;
+        stats.prunes_sent = wave2.peer_filter_prune_sent;
+        stats
+    }
+
+    /// How the store topic `topic` is delivered now.
+    pub async fn group_store_delivery(&self, topic: &str) -> GroupStoreDelivery {
+        let connected = self.transport.connected_peer_ids().await;
+        self.group_delivery.store_delivery(
+            &TopicId::from_entity(topic.as_bytes()),
+            &connected,
+            &self.signing.agent_id,
+        )
+    }
+
     fn topic_affected_by_roster_change(
         name: &str,
         changed_groups: &HashSet<String>,
         changed_metadata_topics: &HashSet<String>,
     ) -> bool {
         changed_metadata_topics.contains(name)
-            || name
-                .strip_prefix("x0x/group/")
-                .and_then(|rest| rest.split_once("/kv/"))
-                .is_some_and(|(id, store)| {
-                    !id.is_empty() && !store.is_empty() && changed_groups.contains(id)
-                })
+            || store_topic_group_id(name).is_some_and(|id| changed_groups.contains(id))
     }
 
     async fn register_group_topic(&self, name: &str, topic_id: TopicId) {
@@ -2315,14 +2548,14 @@ impl PubSubManager {
     }
 
     async fn register_group_topic_locked(&self, name: &str, topic_id: TopicId) {
-        let kv_group_id = name
-            .strip_prefix("x0x/group/")
-            .and_then(|rest| rest.split_once("/kv/"))
-            .filter(|(id, store)| !id.is_empty() && !store.is_empty())
-            .map(|(id, _)| id.to_string());
+        if self.group_delivery.note_opened(name, topic_id) == Classified::NewlyLimited
+            && self.group_delivery.enforces()
+        {
+            self.plumtree.reapply_topic_peer_filter(topic_id).await;
+        }
         let rosters = self.group_rosters.read().await;
-        let binding = match kv_group_id {
-            Some(id) => rosters.get(&id).map(|roster| roster.active_agents.clone()),
+        let binding = match store_topic_group_id(name) {
+            Some(id) => rosters.get(id).map(|roster| roster.active_agents.clone()),
             None => Self::sole_metadata_roster(&rosters, name),
         };
         #[cfg(test)]
@@ -2388,7 +2621,14 @@ impl PubSubManager {
         }
     }
 
+    #[cfg(test)]
     async fn preferred_roster_peers(&self, topic: TopicId, connected: &[PeerId]) -> Vec<PeerId> {
+        let mut ranked = self.ranked_roster_peers(topic, connected).await;
+        ranked.truncate(self.group_preferred_eager_cap());
+        ranked
+    }
+
+    async fn ranked_roster_peers(&self, topic: TopicId, connected: &[PeerId]) -> Vec<PeerId> {
         let agents = self
             .group_topic_by_id
             .read()
@@ -2424,11 +2664,7 @@ impl PubSubManager {
             }
         }
         ranked.sort_unstable_by_key(|(rank, peer)| (*rank, *peer.as_bytes()));
-        ranked
-            .into_iter()
-            .take(self.group_preferred_eager_cap())
-            .map(|(_, peer)| peer)
-            .collect()
+        ranked.into_iter().map(|(_, peer)| peer).collect()
     }
 
     async fn group_pairing_allowed(
@@ -2874,6 +3110,15 @@ impl PubSubManager {
             })));
     }
 
+    fn install_topic_peer_filter(&self) {
+        let policy = Arc::clone(&self.group_delivery);
+        self.plumtree
+            .set_topic_peer_filter(policy.enforces().then(|| {
+                Arc::new(move |topic: &TopicId, peer: &PeerId| policy.admits(topic, peer))
+                    as saorsa_gossip_pubsub::TopicPeerFilter
+            }));
+    }
+
     /// Topics sg drops pre-verify and answers with a rate-limited wire PRUNE
     /// (#2487). The closure reads the skip flag and the subscribed set live;
     /// participation changes re-install it through
@@ -2958,7 +3203,35 @@ impl PubSubManager {
             Arc::clone(&subscribed_topic_ids),
             Arc::clone(network.upload_cap()),
         );
-        crate::storm_control::register_announce_validators(plumtree.as_ref(), &relay_fanout);
+        let group_delivery = GroupDeliveryPolicy::new(GroupDelivery::default());
+        relay_fanout.set_group_delivery(Arc::clone(&group_delivery));
+        {
+            let plumtree = Arc::downgrade(&plumtree);
+            group_delivery.set_reapply_hook(move |topic| {
+                if let Some(plumtree) = plumtree.upgrade() {
+                    tokio::spawn(async move { plumtree.reapply_topic_peer_filter(topic).await });
+                }
+            });
+        }
+        let group_identity = Arc::new(std::sync::OnceLock::<GroupIdentityContext>::new());
+        let waits_for_resync = {
+            let group_identity = Arc::clone(&group_identity);
+            Arc::new(move |carrier| {
+                group_identity.get().is_some_and(|context| {
+                    // A validator cannot await. Delivery is the safe answer
+                    // while a writer holds the set.
+                    context
+                        .revoked
+                        .try_read()
+                        .map_or(true, |set| set.carrier_closed(carrier))
+                })
+            })
+        };
+        crate::storm_control::register_announce_validators(
+            plumtree.as_ref(),
+            &relay_fanout,
+            waits_for_resync,
+        );
         {
             let registry_plumtree = Arc::downgrade(&plumtree);
             relay_fanout.set_relayed_inbox_priority_hook(move |topic| {
@@ -3034,8 +3307,11 @@ impl PubSubManager {
             passthrough_refresh_runs: AtomicU64::new(0),
             topic_id_by_name: Arc::new(std::sync::RwLock::new(HashMap::new())),
             group_rosters: RwLock::new(HashMap::new()),
+            group_delivery,
+            group_delivery_feed: tokio::sync::Mutex::new(GroupDeliveryFeed::default()),
+            group_authority: std::sync::OnceLock::new(),
             group_topic_by_id: Arc::new(RwLock::new(HashMap::new())),
-            group_identity: Arc::new(std::sync::OnceLock::new()),
+            group_identity,
             group_preference_apply_locks: Arc::new(GroupTopicApplyLocks::new()),
             #[cfg(test)]
             drop_completed: Arc::new(AtomicU64::new(0)),
@@ -3094,6 +3370,8 @@ impl PubSubManager {
         self.egress_config = config.clone();
         self.egress_config.participation = self.participation();
         self.install_inbound_topic_filter();
+        self.group_delivery.set_mode(config.group_delivery);
+        self.install_topic_peer_filter();
         if let Some(warning) = self.egress_config.normalize_egress_budget() {
             tracing::warn!("{warning}");
         }
@@ -3434,6 +3712,8 @@ impl PubSubManager {
             epidemic_forward_msgs: metering.epidemic_forward_msgs,
             own_publish_bytes: metering.own_publish_bytes,
             own_publish_msgs: metering.own_publish_msgs,
+            repair_bytes: metering.repair_bytes,
+            repair_msgs: metering.repair_msgs,
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
             auto_promote_public: self.auto_promote_public.load(Ordering::Relaxed),
             auto_promoted: self.auto_promoted.load(Ordering::Relaxed),
@@ -3475,6 +3755,19 @@ impl PubSubManager {
         decoded: &PubSubMessage,
         encoded: Bytes,
     ) -> crate::error::NetworkResult<()> {
+        self.inject_verified(topic_id_bytes, decoded, encoded, None)
+            .await
+    }
+
+    /// `lightpush_requester` is the sender of a LightPush request, who need not
+    /// be the author of the envelope.
+    pub(crate) async fn inject_verified(
+        &self,
+        topic_id_bytes: &[u8; 32],
+        decoded: &PubSubMessage,
+        encoded: Bytes,
+        lightpush_requester: Option<&AgentId>,
+    ) -> crate::error::NetworkResult<()> {
         if !decoded.verified {
             return Err(NetworkError::ConnectionFailed(
                 "carrier envelope not verified".to_string(),
@@ -3511,6 +3804,20 @@ impl PubSubManager {
         }
 
         let topic_id = TopicId::new(*topic_id_bytes);
+        let fits = match lightpush_requester {
+            Some(requester) => {
+                self.group_delivery
+                    .observe_lightpush(&decoded.topic, topic_id, requester)
+            }
+            None => self
+                .group_delivery
+                .observe_frame(decoded.topic.as_bytes(), topic_id),
+        };
+        if !fits {
+            return Err(NetworkError::ConnectionFailed(
+                "group store topic table is full".to_string(),
+            ));
+        }
         self.register_dynamic_topic_priority(&decoded.topic, topic_id);
         self.initialize_topic_peers(topic_id).await;
 
@@ -3549,14 +3856,15 @@ impl PubSubManager {
     }
 
     fn relay_metering(&self) -> super::participation::RelayMetering {
-        let stages = serde_json::to_value(self.plumtree.stage_stats()).unwrap_or_default();
+        let stages = self.plumtree.stage_stats();
         classify_outbound_relay_json(
-            stages
-                .get("outbound_by_topic")
-                .unwrap_or(&serde_json::Value::Null),
+            &serde_json::to_value(&stages.outbound_by_topic).unwrap_or_default(),
             &self.subscribed_topic_keys(),
             &self.local_publish_topics.keys(),
         )
+        .split_by_origin(super::participation::NodeOutboundMeters::from_stages(
+            &stages,
+        ))
     }
 
     /// Snapshot of drop-detection counters for the gossip pipeline.
@@ -4543,7 +4851,20 @@ impl PubSubManager {
         // subscribe/unsubscribe) gets the lazy-forward verdict — sg creates
         // topic state from inbound frames directly. One read-locked set
         // lookup per frame; the write path runs once per topic.
-        if let Some(header) = ordinary_frame {
+        //
+        // sg drops a frame from a peer outside the group's roster and prunes
+        // the sender. That frame must not install a validator or make the
+        // sender count as a mesh neighbour.
+        let foreign = ordinary_frame.is_some_and(|header| {
+            header.kind == MessageKind::Eager
+                && self.group_delivery.may_be_foreign(&header.topic)
+                && super::relay_fanout::eager_frame_topic_name(&data)
+                    .is_some_and(|name| self.group_delivery.is_foreign(name, &header.topic, &peer))
+        });
+        let peer_refused = (foreign && self.group_delivery.enforces())
+            || ordinary_frame
+                .is_some_and(|header| !self.group_delivery.admits_inbound(&header.topic, &peer));
+        if let Some(header) = ordinary_frame.filter(|_| !peer_refused) {
             self.relay_fanout
                 .ensure_registered(self.plumtree.as_ref(), header.topic);
         }
@@ -4564,7 +4885,12 @@ impl PubSubManager {
         } else if let Some(topic) = ordinary_frame.map(|header| header.topic) {
             let frame = self.live_topic_delivery(topic).map(|_| Bytes::clone(&data));
             let mut drain = self.producer_drain(topic, frame);
-            let result = self.dispatch_inbound(peer, session, data).await;
+            let dispatch = self.dispatch_inbound(peer, session, data);
+            let result = if foreign {
+                self.group_delivery.as_foreign(topic, peer, dispatch).await
+            } else {
+                dispatch.await
+            };
             #[cfg(test)]
             Self::wait_test_pause(&self.after_producer_pause).await;
             // `Ok` is not admission. A replay, a post-verify duplicate, and
@@ -4580,7 +4906,11 @@ impl PubSubManager {
                 "Failed to handle PlumTree pubsub message from {}: {e}",
                 crate::logging::LogPeerId::from(peer)
             );
-        } else {
+        } else if !peer_refused
+            // The dispatch may have classified the topic, or the roster changed.
+            && ordinary_frame
+                .is_none_or(|header| self.group_delivery.admits(&header.topic, &peer))
+        {
             let is_mesh_peer = {
                 let sub = self
                     .subscribed_topic_ids
@@ -4604,7 +4934,7 @@ impl PubSubManager {
         session: Option<saorsa_gossip_transport::AuthenticatedSession>,
         data: Bytes,
     ) -> Result<(), anyhow::Error> {
-        match session {
+        let result = match session {
             Some(session) if session.peer == peer => {
                 self.plumtree
                     .handle_authenticated_message(session, data)
@@ -4616,7 +4946,10 @@ impl PubSubManager {
                 peer
             )),
             None => self.plumtree.handle_message(peer, data).await,
-        }
+        };
+        #[cfg(test)]
+        self.transport.test_event_notify.notify_waiters();
+        result
     }
 
     async fn dispatch_and_drain_recovered(
@@ -4922,6 +5255,7 @@ impl PubSubManager {
     }
 
     pub(crate) async fn refresh_topic_peers_with_active_view(&self, active_view: &[PeerId]) {
+        self.refresh_group_admissions().await;
         let peers: Vec<PeerId> = self.transport.connected_peer_ids().await;
 
         let subscribed: Vec<String> = self.topic_ref_counts.read().await.keys().cloned().collect();
@@ -5079,13 +5413,14 @@ impl PubSubManager {
         let peers: Vec<PeerId> = self.transport.connected_peer_ids().await;
         let membership = self.topic_membership(peers).await;
         if self.participation().forwards_passthrough() {
+            let membership = self.admitted_membership(topic, membership);
             let _topic_guard = self.group_preference_apply_locks.shard(topic).lock().await;
             // Add-only seed: a publish never prunes members or their
             // IWANT/cooling state.
             self.plumtree
                 .initialize_topic_peers(topic, membership.into_pre_807_order())
                 .await;
-            self.apply_group_preference_locked(topic, None).await;
+            self.apply_group_preference_locked(topic, &[], &[]).await;
             return;
         }
         self.apply_topic_membership(topic, membership).await;
@@ -5235,12 +5570,28 @@ impl PubSubManager {
         }
     }
 
+    /// Drop peers outside the roster, so that a refused bootstrap peer never
+    /// takes a preferred eager seat.
+    fn admitted_membership(
+        &self,
+        topic_id: TopicId,
+        mut membership: TopicMembership,
+    ) -> TopicMembership {
+        if self.group_delivery.enforces() {
+            for peers in [&mut membership.full, &mut membership.preferred_candidates] {
+                peers.retain(|peer| self.group_delivery.admits(&topic_id, peer));
+            }
+        }
+        membership
+    }
+
     /// saorsa-gossip's health and cooling choices win: x0x must never retry
     /// a cooling preferred peer destructively. When the primary candidate
     /// stays lazy (cooling or score-ineligible), fall back down the ranked
     /// connected Full/bootstrap candidates so Leaf DM/ACK publishes do not
     /// lose their relay eager seat to Leaf bystanders.
     async fn apply_topic_membership(&self, topic_id: TopicId, membership: TopicMembership) {
+        let membership = self.admitted_membership(topic_id, membership);
         let _topic_guard = self
             .group_preference_apply_locks
             .shard(topic_id)
@@ -5250,32 +5601,30 @@ impl PubSubManager {
             self.plumtree
                 .set_topic_peers(topic_id, membership.into_pre_807_order())
                 .await;
-            self.apply_group_preference_locked(topic_id, None).await;
+            self.apply_group_preference_locked(topic_id, &[], &[]).await;
             return;
         }
         let owner = self.dm_inbox_owner_on_plane(topic_id, &membership.full);
+        let mut candidates = Vec::with_capacity(
+            membership.preferred_candidates.len() + usize::from(owner.is_some()),
+        );
+        if let Some(owner) = owner {
+            candidates.push(owner);
+        }
+        for peer in membership.preferred_candidates {
+            if !candidates.contains(&peer) {
+                candidates.push(peer);
+            }
+        }
         if self.group_topic_by_id.read().await.contains_key(&topic_id) {
-            let preferred = owner.or_else(|| membership.preferred());
-            // The singular SG wrapper replaces the entire persistent set.
-            // Preserve an existing roster preference through membership
-            // refresh, then atomically replace it with bootstrap + roster.
+            // Refresh membership without a preference so the stored roster
+            // preference survives until the group preference is applied.
             self.plumtree
-                .set_topic_peers(topic_id, membership.full)
+                .set_topic_peers(topic_id, membership.full.clone())
                 .await;
-            self.apply_group_preference_locked(topic_id, preferred)
+            self.apply_group_preference_locked(topic_id, &candidates, &membership.full)
                 .await;
         } else {
-            let mut candidates = Vec::with_capacity(
-                membership.preferred_candidates.len() + usize::from(owner.is_some()),
-            );
-            if let Some(owner) = owner {
-                candidates.push(owner);
-            }
-            for peer in membership.preferred_candidates {
-                if !candidates.contains(&peer) {
-                    candidates.push(peer);
-                }
-            }
             if candidates.is_empty() {
                 self.plumtree
                     .set_topic_peers_with_preferred_eager(topic_id, membership.full, None)
@@ -5323,29 +5672,81 @@ impl PubSubManager {
         }
     }
 
-    async fn apply_group_preference_locked(&self, topic_id: TopicId, bootstrap: Option<PeerId>) {
+    /// `bootstrap` is ranked. The first candidate that saorsa-gossip holds
+    /// eager shares the capped preference with the roster; if none is eligible
+    /// the primary keeps the preference.
+    async fn apply_group_preference_locked(
+        &self,
+        topic_id: TopicId,
+        bootstrap: &[PeerId],
+        members: &[PeerId],
+    ) {
         if !self.group_topic_by_id.read().await.contains_key(&topic_id) {
             return;
         }
         let cap = self.group_preferred_eager_cap();
         let connected = self.transport.connected_peer_ids().await;
-        let roster = self.preferred_roster_peers(topic_id, &connected).await;
-        let mut preferred = Vec::with_capacity(cap);
-        if let Some(bootstrap) = bootstrap.filter(|peer| connected.contains(peer)) {
-            if preferred.len() < cap {
-                preferred.push(bootstrap);
+        let roster = self.ranked_roster_peers(topic_id, &connected).await;
+        let candidates: Vec<PeerId> = bootstrap
+            .iter()
+            .copied()
+            .filter(|peer| connected.contains(peer))
+            .collect();
+        let preference = |bootstrap: Option<PeerId>, rejected: &[PeerId]| {
+            let mut preferred = Vec::with_capacity(cap);
+            for peer in bootstrap.into_iter().chain(
+                roster
+                    .iter()
+                    .copied()
+                    .filter(|peer| !rejected.contains(peer)),
+            ) {
+                if preferred.len() >= cap {
+                    break;
+                }
+                if !preferred.contains(&peer) {
+                    preferred.push(peer);
+                }
             }
+            preferred
+        };
+        let primary = preference(candidates.first().copied(), &[]);
+        self.plumtree
+            .set_topic_preferred_eager_set(topic_id, &primary)
+            .await;
+        if cap == 0 || candidates.len() < 2 {
+            return;
         }
-        for peer in roster {
-            if preferred.len() >= cap {
-                break;
+        for (index, candidate) in candidates.iter().copied().enumerate() {
+            let preferred = preference(Some(candidate), &candidates[..index]);
+            if index > 0 {
+                self.plumtree
+                    .set_topic_preferred_eager_set(topic_id, &preferred)
+                    .await;
             }
-            if !preferred.contains(&peer) {
-                preferred.push(peer);
+            // Only the singular call reports whether a peer is eager, and it
+            // overwrites the preferred set. Candidate and roster are seated
+            // first so that it causes no churn; the full set is then put back.
+            let is_eager = self
+                .plumtree
+                .set_topic_peers_with_preferred_eager(topic_id, members.to_vec(), Some(candidate))
+                .await;
+            if is_eager {
+                self.plumtree
+                    .set_topic_preferred_eager_set(topic_id, &preferred)
+                    .await;
+                if index > 0 {
+                    tracing::debug!(
+                        topic = ?topic_id,
+                        primary = ?(*candidates[0].as_bytes()),
+                        fallback = ?(*candidate.as_bytes()),
+                        "group topic primary Full/bootstrap peer stays lazy (cooling/eligibility); promoted fallback"
+                    );
+                }
+                return;
             }
         }
         self.plumtree
-            .set_topic_preferred_eager_set(topic_id, &preferred)
+            .set_topic_preferred_eager_set(topic_id, &primary)
             .await;
     }
 }
@@ -5383,10 +5784,6 @@ impl DmInboxOwnerRegistry {
 }
 
 impl TopicMembership {
-    fn preferred(&self) -> Option<PeerId> {
-        self.preferred_candidates.first().copied()
-    }
-
     fn into_pre_807_order(self) -> Vec<PeerId> {
         let mut peers = self.full;
         if let Some(preferred) = self.preferred_candidates.first().copied() {
@@ -7049,7 +7446,7 @@ mod tests {
     /// recorded synchronously before detached forward tasks are spawned, so a
     /// delta taken after `handle_incoming` / publish returns is the settle
     /// target for the test recorder — not a guessed minimum.
-    fn eager_outbound_attempt_msgs(manager: &PubSubManager) -> u64 {
+    pub(super) fn eager_outbound_attempt_msgs(manager: &PubSubManager) -> u64 {
         manager
             .stage_stats()
             .outbound_by_kind
@@ -7103,7 +7500,7 @@ mod tests {
     /// `msg_id` has hit the test recorder (complete per-message recipient set).
     /// `attempted == 0` settles immediately as the legitimate empty forward set
     /// (e.g. D=1 inbound from the sole selected peer).
-    async fn await_eager_settled_for_msg(
+    pub(super) async fn await_eager_settled_for_msg(
         manager: &PubSubManager,
         msg_id: [u8; 32],
         attempted: usize,
@@ -7446,6 +7843,132 @@ mod tests {
         assert_eq!(snap.relay_bytes, 0);
         assert_eq!(snap.relay_msgs, 0);
         assert_eq!(snap.epidemic_forward_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn own_publish_on_subscribed_topic_is_not_metered_as_epidemic_forward() {
+        let manager = slice1_manager(2, false).await;
+        let name = "x0x/test/own-publish-subscribed";
+        let _sub = manager.subscribe(name.into()).await;
+        manager
+            .publish(name.into(), Bytes::from_static(b"own-publish-subscribed"))
+            .await
+            .unwrap();
+
+        let snap = manager.participation_snapshot();
+        let eager = manager.stage_stats().outbound_by_kind["eager"].clone();
+        assert!(eager.bytes > 0, "the publish must reach the wire meter");
+        assert_eq!(snap.own_publish_bytes, eager.bytes);
+        assert_eq!(snap.own_publish_msgs, eager.msgs);
+        assert_eq!(snap.epidemic_forward_bytes, 0);
+        assert_eq!(snap.epidemic_forward_msgs, 0);
+        assert_eq!(snap.relay_bytes, 0);
+    }
+
+    /// An anti-entropy push is repair, even when the message is this node's
+    /// own. saorsa-gossip books its bytes as a local publish, so a node that
+    /// has sent no publish and no forward must still agree on both units.
+    #[tokio::test]
+    async fn anti_entropy_push_of_an_own_message_is_metered_as_repair() {
+        #[derive(serde::Serialize)]
+        enum AntiEntropyPayload {
+            Digest { msg_ids: Vec<[u8; 32]> },
+        }
+
+        let manager = slice1_manager(2, false).await;
+        manager
+            .transport
+            .recorder
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .peers
+            .clear();
+        let name = "x0x/test/anti-entropy-own";
+        let _sub = manager.subscribe(name.into()).await;
+        manager
+            .publish(name.into(), Bytes::from_static(b"nobody-is-connected"))
+            .await
+            .unwrap();
+        assert_eq!(eager_outbound_attempt_msgs(&manager), 0);
+
+        let digest = slice1_signed_frame(
+            MessageKind::AntiEntropy,
+            TopicId::from_entity(name.as_bytes()),
+            postcard::to_stdvec(&AntiEntropyPayload::Digest { msg_ids: vec![] })
+                .unwrap()
+                .into(),
+            [0; 32],
+        );
+        manager
+            .handle_incoming(PeerId::new([7; 32]), None, digest)
+            .await;
+
+        let stages = manager.stage_stats();
+        assert_eq!(stages.eager_send_causes.anti_entropy_push, 1);
+        assert!(stages.outbound_publish_origin.local_bytes > 0);
+        let eager = &stages.outbound_by_kind["eager"];
+        let snap = manager.participation_snapshot();
+        assert_eq!((snap.own_publish_msgs, snap.own_publish_bytes), (0, 0));
+        assert_eq!(
+            (snap.epidemic_forward_msgs, snap.epidemic_forward_bytes),
+            (0, 0)
+        );
+        assert!(snap.repair_msgs >= eager.msgs);
+        assert!(snap.repair_bytes >= eager.bytes);
+    }
+
+    #[tokio::test]
+    async fn forwards_and_iwant_replies_agree_in_messages_and_bytes() {
+        let manager = slice1_manager(2, false).await;
+        let name = "x0x/test/forward-and-serve";
+        let topic = TopicId::from_entity(name.as_bytes());
+        let _sub = manager.subscribe(name.into()).await;
+        let id = [0x51; 32];
+        manager
+            .handle_incoming(
+                PeerId::new([8; 32]),
+                None,
+                slice1_signed_frame(
+                    MessageKind::Eager,
+                    topic,
+                    remote_signed_inner(name, Bytes::from_static(b"remote")),
+                    id,
+                ),
+            )
+            .await;
+        let forwarded = manager.stage_stats().outbound_by_kind["eager"].clone();
+        assert!(forwarded.msgs > 0, "the message must be forwarded");
+        await_eager_settled_for_msg(&manager, id, forwarded.msgs as usize).await;
+        let snap = manager.participation_snapshot();
+        assert_eq!(
+            (snap.epidemic_forward_msgs, snap.epidemic_forward_bytes),
+            (forwarded.msgs, forwarded.bytes)
+        );
+
+        let request = slice1_signed_frame(
+            MessageKind::IWant,
+            topic,
+            postcard::to_stdvec(&vec![id]).unwrap().into(),
+            [0; 32],
+        );
+        manager
+            .handle_incoming(PeerId::new([7; 32]), None, request)
+            .await;
+        let stages = manager.stage_stats();
+        assert_eq!(stages.eager_send_causes.iwant_reply, 1);
+        let served = stages.outbound_by_kind["eager"].bytes - forwarded.bytes;
+        assert!(served > 0);
+        let after = manager.participation_snapshot();
+        assert_eq!(
+            (after.epidemic_forward_msgs, after.epidemic_forward_bytes),
+            (forwarded.msgs, forwarded.bytes),
+            "a reply to an IWANT is not a forward"
+        );
+        assert_eq!((after.own_publish_msgs, after.own_publish_bytes), (0, 0));
+        assert!(after.repair_msgs > snap.repair_msgs);
+        assert!(after.repair_bytes >= snap.repair_bytes + served);
     }
 
     #[tokio::test]
@@ -7951,6 +8474,15 @@ mod tests {
             .get(&topic.to_string())
             .and_then(|by_peer| by_peer.get(&PeerId::new(peer).to_string()))
             .map_or_else(|| "absent".to_string(), |row| row.role.clone())
+    }
+
+    fn score_for(manager: &PubSubManager, topic: TopicId, peer: [u8; 32]) -> f64 {
+        manager
+            .stage_stats()
+            .peer_scores_by_topic
+            .get(&topic.to_string())
+            .and_then(|by_peer| by_peer.get(&PeerId::new(peer).to_string()))
+            .map_or(0.0, |row| row.score)
     }
 
     fn set_plane(manager: &PubSubManager, plane: Vec<[u8; 32]>) {
@@ -12165,6 +12697,236 @@ mod tests {
             2,
             "eager degree must remain filled by healthy peers when all relays are cooled: {roles:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn issue2456_group_topic_cooling_primary_falls_back_and_keeps_roster() {
+        let bystanders = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
+        let primary = [7; 32];
+        let fallback = [8; 32];
+        let roster = [9; 32];
+        let mut initial_plane = bystanders.to_vec();
+        initial_plane.extend([primary, roster]);
+        let oracle = Arc::new(TestHealthOracle::default());
+        let manager = membership_manager_with_pinned(
+            2,
+            &[primary, fallback],
+            initial_plane.iter().copied().map(PeerId::new).collect(),
+            Arc::clone(&oracle),
+        )
+        .await;
+        let identity = group_identity_for_test(&manager);
+        let member = AgentId([0x39; 32]);
+        authorize_group_peer_for_test(&identity.bindings, member, MachineId(roster)).await;
+        let group_id = "ac".repeat(32);
+        let name = format!("x0x/group/{group_id}/kv/{}", "bd".repeat(32));
+        let topic = TopicId::from_entity(name.as_bytes());
+        manager
+            .replace_group_rosters(vec![(group_id, String::new(), vec![member])])
+            .await;
+        tokio::time::pause();
+        let _sub = manager.subscribe(name.clone()).await;
+        manager.refresh_topic_peers().await;
+        assert_eq!(role_for(&manager, topic, primary), "eager");
+        assert_eq!(role_for(&manager, topic, roster), "eager");
+
+        cool_peer_via_publish_timeouts(&manager, &oracle, &name, topic, primary).await;
+        manager.refresh_topic_peers().await;
+
+        let mut full_plane = initial_plane;
+        full_plane.push(fallback);
+        set_plane(&manager, full_plane.clone());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        manager.refresh_topic_peers().await;
+
+        let assert_fallback_seated = |stage: &str| {
+            let roles = plane_roles(&manager, topic, &full_plane);
+            assert_eq!(role_for(&manager, topic, primary), "cooled", "{stage}");
+            let eager: HashSet<[u8; 32]> = roles
+                .iter()
+                .filter(|(_, role)| role == "eager")
+                .map(|(peer, _)| *peer)
+                .collect();
+            assert_eq!(
+                eager,
+                HashSet::from([fallback, roster]),
+                "{stage}: {roles:?}"
+            );
+        };
+        assert_fallback_seated("after the primary cooled");
+
+        let before = manager.stage_stats().message_kinds;
+        manager.refresh_topic_peers().await;
+        manager.refresh_topic_peers().await;
+        assert_fallback_seated("after steady refreshes");
+        let after = manager.stage_stats().message_kinds;
+        assert_eq!(after.prune, before.prune, "steady refresh must not prune");
+        assert_eq!(after.graft, before.graft, "steady refresh must not graft");
+
+        recorded_eager(&manager);
+        manager
+            .publish(name.clone(), Bytes::from_static(b"group-after-cool"))
+            .await
+            .expect("group publish");
+        let sent: HashSet<[u8; 32]> = recorded_eager(&manager)
+            .into_iter()
+            .map(|(peer, _)| *peer.as_bytes())
+            .collect();
+        assert_eq!(sent, HashSet::from([fallback, roster]));
+
+        // A ceiling of 1 keeps two seats only while two preferences remain
+        // stored (catching a singular overwrite); bouncing each peer through
+        // `set_topic_peers` leaves the stored set untouched and proves both
+        // identities are in it.
+        manager.plumtree.set_eager_degree_ceiling(1).await;
+        assert_fallback_seated("with a configured ceiling of 1");
+        manager.plumtree.set_eager_degree_ceiling(2).await;
+        let full_ids: Vec<PeerId> = full_plane.iter().copied().map(PeerId::new).collect();
+        for peer in [fallback, roster] {
+            let without: Vec<PeerId> = full_plane
+                .iter()
+                .copied()
+                .filter(|candidate| *candidate != peer)
+                .map(PeerId::new)
+                .collect();
+            manager.plumtree.set_topic_peers(topic, without).await;
+            manager
+                .plumtree
+                .set_topic_peers(topic, full_ids.clone())
+                .await;
+            assert_fallback_seated("after reconnecting a stored preferred peer");
+        }
+
+        cool_peer_via_publish_timeouts(&manager, &oracle, &name, topic, fallback).await;
+        manager.refresh_topic_peers().await;
+        assert_eq!(role_for(&manager, topic, primary), "cooled");
+        assert_eq!(role_for(&manager, topic, fallback), "cooled");
+        assert_eq!(role_for(&manager, topic, roster), "eager");
+        let roles = plane_roles(&manager, topic, &full_plane);
+        assert_eq!(
+            roles.iter().filter(|(_, role)| role == "eager").count(),
+            2,
+            "healthy peers fill the eager degree when every relay is cooled: {roles:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue2456_group_topic_cooling_roster_primary_keeps_healthy_roster_peer() {
+        let bystander = [1; 32];
+        let bystanders = [bystander, [2; 32], [3; 32], [4; 32], [5; 32], [6; 32]];
+        let primary = [7; 32];
+        let fallback = [8; 32];
+        let healthy_roster = [9; 32];
+        let mut initial_plane = bystanders.to_vec();
+        initial_plane.extend([primary, healthy_roster]);
+        let oracle = Arc::new(TestHealthOracle::default());
+        let manager = membership_manager_with_pinned(
+            2,
+            &[primary, fallback],
+            initial_plane.iter().copied().map(PeerId::new).collect(),
+            Arc::clone(&oracle),
+        )
+        .await;
+        let identity = group_identity_for_test(&manager);
+        let primary_member = AgentId([0x37; 32]);
+        let healthy_member = AgentId([0x39; 32]);
+        authorize_group_peer_for_test(&identity.bindings, primary_member, MachineId(primary)).await;
+        authorize_group_peer_for_test(
+            &identity.bindings,
+            healthy_member,
+            MachineId(healthy_roster),
+        )
+        .await;
+
+        let local = manager.transport.local_peer_id();
+        let group_id = "ad".repeat(32);
+        let (name, topic) = (0u32..1024)
+            .find_map(|suffix| {
+                let name = format!("x0x/group/{group_id}/kv/{suffix:064x}");
+                let topic = TopicId::from_entity(name.as_bytes());
+                let rank = |peer: [u8; 32]| {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(topic.as_bytes());
+                    hasher.update(local.as_bytes());
+                    hasher.update(&peer);
+                    *hasher.finalize().as_bytes()
+                };
+                (rank(primary) < rank(healthy_roster)).then_some((name, topic))
+            })
+            .expect("topic where primary ranks ahead of healthy_roster");
+        manager
+            .replace_group_rosters(vec![(
+                group_id,
+                String::new(),
+                vec![primary_member, healthy_member],
+            )])
+            .await;
+
+        tokio::time::pause();
+        let _sub = manager.subscribe(name.clone()).await;
+        manager.refresh_topic_peers().await;
+        let connected = manager.transport.connected_peer_ids().await;
+        assert_eq!(
+            manager.preferred_roster_peers(topic, &connected).await,
+            vec![PeerId::new(primary), PeerId::new(healthy_roster)],
+            "primary must rank ahead of healthy_roster in the group roster"
+        );
+        assert_eq!(role_for(&manager, topic, primary), "eager");
+        assert_eq!(role_for(&manager, topic, healthy_roster), "eager");
+
+        cool_peer_via_publish_timeouts(&manager, &oracle, &name, topic, primary).await;
+        let delivery = slice1_signed_frame(
+            MessageKind::Eager,
+            topic,
+            remote_signed_inner(&name, Bytes::from_static(b"bystander-delivery")),
+            [0xab; 32],
+        );
+        manager
+            .handle_incoming(PeerId::new(bystander), None, delivery)
+            .await;
+        manager.refresh_topic_peers().await;
+        assert_eq!(role_for(&manager, topic, healthy_roster), "eager");
+        assert_eq!(role_for(&manager, topic, bystander), "eager");
+
+        let mut full_plane = initial_plane;
+        full_plane.push(fallback);
+        set_plane(&manager, full_plane.clone());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        manager.refresh_topic_peers().await;
+
+        let bystander_score = score_for(&manager, topic, bystander);
+        let roster_score = score_for(&manager, topic, healthy_roster);
+        let fallback_score = score_for(&manager, topic, fallback);
+        assert!(
+            bystander_score > roster_score && bystander_score > fallback_score,
+            "bystander must hold the highest score: bystander={bystander_score} roster={roster_score} fallback={fallback_score}"
+        );
+
+        let assert_seated = |stage: &str| {
+            let roles = plane_roles(&manager, topic, &full_plane);
+            assert_eq!(role_for(&manager, topic, primary), "cooled", "{stage}");
+            let eager: HashSet<[u8; 32]> = roles
+                .iter()
+                .filter(|(_, role)| role == "eager")
+                .map(|(peer, _)| *peer)
+                .collect();
+            assert_eq!(
+                eager,
+                HashSet::from([fallback, healthy_roster]),
+                "{stage}: {roles:?}"
+            );
+        };
+        assert_seated("after fallback with primary ranked first in the roster");
+
+        let before = manager.stage_stats().message_kinds;
+        manager.refresh_topic_peers().await;
+        manager.refresh_topic_peers().await;
+        assert_seated("after repeated refreshes");
+        let after = manager.stage_stats().message_kinds;
+        assert_eq!(after.prune, before.prune, "repeated refresh must not prune");
+        assert_eq!(after.graft, before.graft, "repeated refresh must not graft");
     }
 
     #[tokio::test]
@@ -16541,6 +17303,193 @@ mod publish_with_target_tests {
             .expect("sub B open");
         assert_eq!(delivered.payload, statement);
         assert!(delivered.verified);
+    }
+
+    #[tokio::test]
+    async fn peer_rtt_reaches_plumtree_graft_timer_on_loopback() {
+        async fn wait_for_event(pubsub: &PubSubManager, mut predicate: impl FnMut() -> bool) {
+            loop {
+                let notified = pubsub.transport.test_event_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if predicate() {
+                    return;
+                }
+                notified.await;
+            }
+        }
+
+        let node_a = loopback_node().await;
+        let node_b = loopback_node().await;
+        let mut addr_b = node_b.bound_addr().await.expect("node_b bound");
+        if addr_b.ip().is_unspecified() {
+            addr_b.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        let peer_b = PeerId::new(node_b.peer_id().0);
+
+        // Connect before creating the gossip runtimes so the initial
+        // connected-peers snapshot refresh observes the peer immediately.
+        node_a.connect_addr(addr_b).await.expect("loopback connect");
+
+        let runtime_a = crate::gossip::GossipRuntime::new(
+            GossipConfig::default(),
+            Arc::clone(&node_a),
+            test_support::signing_context(),
+        )
+        .await
+        .expect("runtime a");
+        let runtime_b = crate::gossip::GossipRuntime::new(
+            GossipConfig::default(),
+            Arc::clone(&node_b),
+            test_support::signing_context(),
+        )
+        .await
+        .expect("runtime b");
+        runtime_a.start().await.expect("start a");
+        runtime_b.start().await.expect("start b");
+
+        let topic = "x0x.test.peer-rtt.graft".to_string();
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        let mut sub_a = runtime_a.pubsub().subscribe(topic.clone()).await;
+        let _sub_b = runtime_b.pubsub().subscribe(topic.clone()).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for_event(runtime_a.pubsub(), || {
+                runtime_a
+                    .pubsub()
+                    .transport
+                    .peer_rtt_queries
+                    .load(Ordering::Acquire)
+                    > 0
+            }),
+        )
+        .await
+        .expect("runtime A connected-peers snapshot did not observe peer RTT within 4s");
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for_event(runtime_b.pubsub(), || {
+                runtime_b
+                    .pubsub()
+                    .transport
+                    .peer_rtt_queries
+                    .load(Ordering::Acquire)
+                    > 0
+            }),
+        )
+        .await
+        .expect("runtime B connected-peers snapshot did not observe peer RTT within 4s");
+
+        runtime_b
+            .pubsub()
+            .publish(topic.clone(), Bytes::from_static(b"wave2-warmup"))
+            .await
+            .expect("warmup publish");
+        let _warmup = tokio::time::timeout(Duration::from_secs(4), sub_a.recv())
+            .await
+            .expect("peer A receives warmup")
+            .expect("sub A open");
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_event(runtime_a.pubsub(), || {
+                runtime_a.pubsub().confirmed_wave2_session_count() > 0
+            }),
+        )
+        .await
+        .expect("Wave 2 capability handshake did not confirm within 5s");
+
+        let measured_rtt = GossipTransport::peer_rtt(runtime_a.pubsub().transport.as_ref(), peer_b)
+            .expect("live loopback peer must report QUIC SRTT");
+        assert!(
+            measured_rtt > Duration::ZERO && measured_rtt < Duration::from_secs(5),
+            "expected finite positive loopback RTT, got {measured_rtt:?}"
+        );
+
+        let before_stats = runtime_a.pubsub().wave2_stats();
+
+        // Baseline (before peer_rtt wiring): transport reports None -> 250 ms default delay.
+        runtime_a
+            .pubsub()
+            .transport
+            .suppress_peer_rtt
+            .store(true, Ordering::Relaxed);
+        runtime_a
+            .pubsub()
+            .plumtree
+            .handle_ihave(peer_b, topic_id, vec![[0x41; 32]])
+            .await
+            .expect("handle_ihave baseline");
+        assert_eq!(
+            runtime_a.pubsub().wave2_stats().graft_timer_armed,
+            before_stats.graft_timer_armed + 1
+        );
+        let baseline_target = before_stats.graft_timer_primary_fired + 1;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                wait_for_event(runtime_a.pubsub(), || {
+                    runtime_a.pubsub().wave2_stats().graft_timer_primary_fired >= baseline_target
+                }),
+            )
+            .await
+            .is_err(),
+            "baseline without peer_rtt must wait for the 250 ms default and not fire within 200 ms"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_event(runtime_a.pubsub(), || {
+                runtime_a.pubsub().wave2_stats().graft_timer_primary_fired >= baseline_target
+            }),
+        )
+        .await
+        .expect("baseline GRAFT timer did not fire within 1.2s");
+
+        // Live peer_rtt path: loopback SRTT clamps primary GRAFT delay to the 80 ms floor.
+        runtime_a
+            .pubsub()
+            .transport
+            .suppress_peer_rtt
+            .store(false, Ordering::Relaxed);
+        runtime_a
+            .pubsub()
+            .plumtree
+            .handle_ihave(peer_b, topic_id, vec![[0x42; 32]])
+            .await
+            .expect("handle_ihave with rtt");
+        assert_eq!(
+            runtime_a.pubsub().wave2_stats().graft_timer_armed,
+            before_stats.graft_timer_armed + 2
+        );
+        let rtt_target = before_stats.graft_timer_primary_fired + 2;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                wait_for_event(runtime_a.pubsub(), || {
+                    runtime_a.pubsub().wave2_stats().graft_timer_primary_fired >= rtt_target
+                }),
+            )
+            .await
+            .is_err(),
+            "RTT-aware GRAFT timer must respect the 80 ms floor and not fire within 50 ms"
+        );
+        tokio::time::timeout(
+            Duration::from_millis(150),
+            wait_for_event(runtime_a.pubsub(), || {
+                runtime_a.pubsub().wave2_stats().graft_timer_primary_fired >= rtt_target
+            }),
+        )
+        .await
+        .expect(
+            "RTT-aware GRAFT timer must fire within 200 ms (near 80 ms floor, before 250 ms baseline)",
+        );
+
+        eprintln!(
+            "peer_rtt loopback proof: srtt={measured_rtt:?}, baseline_fired_window=>200ms..<=1200ms (250ms default), rtt_fired_window=>50ms..<=200ms (80ms floor)"
+        );
+
+        runtime_a.shutdown().await.expect("shutdown a");
+        runtime_b.shutdown().await.expect("shutdown b");
     }
 
     #[test]

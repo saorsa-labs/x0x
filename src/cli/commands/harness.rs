@@ -6492,20 +6492,30 @@ pub async fn who(
     format: OutputFormat,
 ) -> Result<()> {
     let data_dir = resolve_data_dir_with(data_dir_override, instance)?;
-    let report = who_in_dir(
-        &data_dir,
-        who_base_url(data_dir_override, instance, api_override),
-    )
-    .await;
+    let base_url = who_base_url(data_dir_override, instance, api_override);
+    let daemon_dir = x0x_client::resolve_daemon_dir_with(data_dir_override, instance);
+    let report = match daemon_dir {
+        Ok(dir) => who_in_dir_with_daemon_dir(&data_dir, Some(&dir), base_url).await,
+        Err(err) => who_in_dir_with_daemon_dir(&data_dir, None, base_url.and(Err(err))).await,
+    };
     println!("{}", render_who(&report, format)?);
     Ok(())
 }
 
+#[cfg(test)]
 async fn who_in_dir(data_dir: &Path, base_url: Result<String>) -> WhoReport {
+    who_in_dir_with_daemon_dir(data_dir, None, base_url).await
+}
+
+async fn who_in_dir_with_daemon_dir(
+    data_dir: &Path,
+    daemon_dir: Option<&Path>,
+    base_url: Result<String>,
+) -> WhoReport {
     let mut states = local_state_harness_entries(data_dir);
     states.sort_by(|a, b| a.label.cmp(&b.label));
     let reason = match base_url {
-        Ok(url) => match fetch_directory_as_any(data_dir, &url, &states).await {
+        Ok(url) => match fetch_directory_as_any(data_dir, daemon_dir, &url, &states).await {
             Ok(mut rows) => {
                 for row in &mut rows {
                     add_local_state_fields(row, &states);
@@ -6528,16 +6538,24 @@ async fn who_in_dir(data_dir: &Path, base_url: Result<String>) -> WhoReport {
 /// Reads the directory with the first enrolled harness whose token the daemon accepts.
 async fn fetch_directory_as_any(
     data_dir: &Path,
+    daemon_dir: Option<&Path>,
     base_url: &str,
     states: &[HarnessLocalState],
 ) -> Result<Vec<serde_json::Value>> {
     let mut last_err = anyhow::anyhow!("no harness is enrolled on this machine");
     for state in states {
-        let result = match RiderClient::open_in(
-            data_dir.to_path_buf(),
-            base_url.to_string(),
-            &state.label,
-        ) {
+        let opened = match daemon_dir {
+            Some(dir) => RiderClient::open_local(
+                data_dir.to_path_buf(),
+                dir.to_path_buf(),
+                base_url.to_string(),
+                &state.label,
+            ),
+            None => {
+                RiderClient::open_in(data_dir.to_path_buf(), base_url.to_string(), &state.label)
+            }
+        };
+        let result = match opened {
             Ok(mut rc) => rc.get_json("/rider/directory").await,
             Err(err) => Err(err),
         };
@@ -6547,7 +6565,9 @@ async fn fetch_directory_as_any(
                 _ => last_err = anyhow::anyhow!("daemon returned no harness directory"),
             },
             Err(err) => {
-                let unreachable = err.downcast_ref::<reqwest::Error>().is_some();
+                let unreachable = x0x_client::is_transport_unreachable(&err)
+                    || x0x_client::local_socket_error_in(&err).is_some()
+                    || err.downcast_ref::<reqwest::Error>().is_some();
                 last_err = err;
                 if unreachable {
                     break;
@@ -7906,6 +7926,18 @@ fn sanitize_inline_display(raw: &str) -> Option<String> {
     }
 }
 
+fn inbox_item_received_utc(it: &serde_json::Value) -> Option<String> {
+    it["seen_at_utc"]
+        .as_str()
+        .filter(|s| x0x_api::timestamp::parse_utc_rfc3339_ms(s).is_some())
+        .map(str::to_string)
+        .or_else(|| {
+            it["seen_at_ms"]
+                .as_i64()
+                .and_then(x0x_api::timestamp::try_format_utc_rfc3339_i64_ms)
+        })
+}
+
 /// Render inbox items as plain text with untrusted-data framing for
 /// cross-user messages.
 pub fn format_inbox_output(
@@ -7949,6 +7981,10 @@ pub fn format_inbox_output(
 
     for it in &visible {
         let same_owner = it["same_owner"].as_bool() == Some(true);
+        let received_prefix = match inbox_item_received_utc(it) {
+            Some(utc) => format!(" [{utc}]"),
+            None => String::new(),
+        };
         let body = it["body_b64"]
             .as_str()
             .and_then(|b| BASE64.decode(b).ok())
@@ -7972,7 +8008,9 @@ pub fn format_inbox_output(
                         .to_string();
                     (name, "same-owner-agent")
                 };
-            lines.push(format!("- [{trust_tag}] {sender_name}: {body}"));
+            lines.push(format!(
+                "- [{trust_tag}]{received_prefix} {sender_name}: {body}"
+            ));
             continue;
         }
 
@@ -8021,11 +8059,11 @@ pub fn format_inbox_output(
         if let Some(verified_uid) = verified_sender_owner_uid(it) {
             let short_uid: String = verified_uid.chars().take(8).collect();
             lines.push(format!(
-                "- [VERIFIED SENDER user {short_uid}...] {local_label}{self_reported_suffix}: {body}"
+                "- [VERIFIED SENDER user {short_uid}...]{received_prefix} {local_label}{self_reported_suffix}: {body}"
             ));
         } else {
             lines.push(format!(
-                "- [FOREIGN/UNTRUSTED/UNVERIFIED] {local_label}{self_reported_suffix}: {body}"
+                "- [FOREIGN/UNTRUSTED/UNVERIFIED]{received_prefix} {local_label}{self_reported_suffix}: {body}"
             ));
         }
     }
@@ -9687,6 +9725,10 @@ mod tests {
                 "is_self": false,
                 "same_owner": false,
                 "author_agent": peer_daemon,
+                "seen_at_ms": 1_798_645_440_123_i64,
+                "seen_at_utc": "2026-12-30T15:44:00.123Z",
+                "sent_at_ms": 1_700_000_000_000_i64,
+                "sent_at_utc": "2023-11-14T22:13:20.000Z",
                 "body_b64": BASE64.encode("proposal one"),
                 "rider_provenance": {"sub_agent_id": peer_sub},
                 "sender_owner_provenance": {
@@ -9700,6 +9742,7 @@ mod tests {
                 "is_self": false,
                 "same_owner": false,
                 "author_agent": contact_daemon,
+                "seen_at_ms": 1_798_645_441_456_i64,
                 "body_b64": BASE64.encode("proposal two"),
                 "rider_provenance": {"sub_agent_id": contact_sub},
                 "sender_owner_provenance": {
@@ -9716,11 +9759,15 @@ mod tests {
         assert!(out.contains("UNTRUSTED"), "{out}");
         assert!(out.contains("confirm with your human"), "{out}");
         assert!(
-            out.contains("- [VERIFIED SENDER user 9f8e7d6c...] alice-claude (self-reported name: \"Alice (claimed)\"): proposal one"),
+            out.contains("- [VERIFIED SENDER user 9f8e7d6c...] [2026-12-30T15:44:00.123Z] alice-claude (self-reported name: \"Alice (claimed)\"): proposal one"),
             "{out}"
         );
         assert!(
-            out.contains("- [VERIFIED SENDER user 9f8e7d6c...] Bob Laptop (self-reported name: \"Robert\"): proposal two"),
+            !out.contains("2023-11-14T22:13:20.000Z"),
+            "sender-claimed sent_at_utc must never be printed as receive time: {out}"
+        );
+        assert!(
+            out.contains("- [VERIFIED SENDER user 9f8e7d6c...] [2026-12-30T15:44:01.456Z] Bob Laptop (self-reported name: \"Robert\"): proposal two"),
             "{out}"
         );
         assert!(
@@ -9752,6 +9799,8 @@ mod tests {
             "same_owner": false,
             "scope": "group:room-1",
             "author_agent": "aa".repeat(32),
+            "seen_at_ms": 1_798_645_440_123_i64,
+            "seen_at_utc": "2026-12-30T15:44:00.123Z",
             "body_b64": BASE64.encode("hello from group"),
             "rider_provenance": {"sub_agent_id": unverified_sub},
             "sender_self_reported_name": "Mallory"
@@ -9762,7 +9811,7 @@ mod tests {
         assert!(!out.contains("VERIFIED SENDER"), "{out}");
         assert!(
             out.contains(&format!(
-                "- [FOREIGN/UNTRUSTED/UNVERIFIED] {unverified_sub} (self-reported name: \"Mallory\"): hello from group"
+                "- [FOREIGN/UNTRUSTED/UNVERIFIED] [2026-12-30T15:44:00.123Z] {unverified_sub} (self-reported name: \"Mallory\"): hello from group"
             )),
             "{out}"
         );
@@ -9808,6 +9857,200 @@ mod tests {
         for forbidden in ["<daemon_id>", "<sub_id>", "Reply via"] {
             assert!(!out.contains(forbidden), "{forbidden} in: {out}");
         }
+    }
+
+    #[test]
+    fn xx318_format_inbox_output_prints_local_receive_utc_for_all_shapes_and_never_uses_sender_clock(
+    ) {
+        const RECV_MS: i64 = 1_798_645_440_123;
+        const RECV_UTC: &str = "2026-12-30T15:44:00.123Z";
+        const FALLBACK_MS: i64 = 1_798_645_441_456;
+        const FALLBACK_UTC: &str = "2026-12-30T15:44:01.456Z";
+        const SENT_MS: i64 = 1_700_000_000_000;
+        const SENT_UTC: &str = "2023-11-14T22:13:20.000Z";
+        const OVER_MAX_MS: i64 = (x0x_api::timestamp::MAX_RFC3339_UNIX_MS + 1) as i64;
+
+        let mut peers = HashMap::new();
+        let peer_sub = "11".repeat(32);
+        let unverified_sub = "33".repeat(32);
+        let owner_uid = "a1b2c3d4".repeat(8);
+        let foreign_uid = "9f8e7d6c".repeat(8);
+        peers.insert(peer_sub.clone(), "claude".to_string());
+
+        // 1. Same-owner agent (seen_at_utc) + owner DM (seen_at_ms fallback)
+        //    + omission cases (absent, negative, > year 9999, malformed string).
+        let same_owner_items = vec![
+            serde_json::json!({
+                "id": 1,
+                "is_self": false,
+                "same_owner": true,
+                "seen_at_ms": RECV_MS,
+                "seen_at_utc": RECV_UTC,
+                "sent_at_ms": SENT_MS,
+                "sent_at_utc": SENT_UTC,
+                "body_b64": BASE64.encode("same-owner utc"),
+                "rider_provenance": {"sub_agent_id": peer_sub},
+            }),
+            serde_json::json!({
+                "id": 2,
+                "is_self": false,
+                "same_owner": true,
+                "seen_at_ms": FALLBACK_MS,
+                "sent_at_ms": SENT_MS,
+                "sent_at_utc": SENT_UTC,
+                "body_b64": BASE64.encode("owner fallback"),
+                "owner_provenance": {
+                    "owner_user_id": owner_uid,
+                    "daemon_agent_id": "bb".repeat(32),
+                    "verified_at_ingest": true,
+                },
+            }),
+            serde_json::json!({
+                "id": 3,
+                "is_self": false,
+                "same_owner": true,
+                "sent_at_ms": SENT_MS,
+                "sent_at_utc": SENT_UTC,
+                "body_b64": BASE64.encode("only sender clock"),
+                "rider_provenance": {"sub_agent_id": peer_sub},
+            }),
+            serde_json::json!({
+                "id": 4,
+                "is_self": false,
+                "same_owner": true,
+                "seen_at_ms": -5_i64,
+                "seen_at_utc": serde_json::Value::Null,
+                "sent_at_ms": SENT_MS,
+                "sent_at_utc": SENT_UTC,
+                "body_b64": BASE64.encode("negative seen"),
+                "rider_provenance": {"sub_agent_id": peer_sub},
+            }),
+            serde_json::json!({
+                "id": 5,
+                "is_self": false,
+                "same_owner": true,
+                "seen_at_ms": OVER_MAX_MS,
+                "body_b64": BASE64.encode("over max seen"),
+                "rider_provenance": {"sub_agent_id": peer_sub},
+            }),
+            serde_json::json!({
+                "id": 6,
+                "is_self": false,
+                "same_owner": true,
+                "seen_at_utc": "10000-01-01T00:00:00.000Z",
+                "body_b64": BASE64.encode("malformed seen"),
+                "rider_provenance": {"sub_agent_id": peer_sub},
+            }),
+        ];
+        let out_same = format_inbox_output("neon", &same_owner_items, &peers).unwrap();
+        assert!(
+            out_same.contains(&format!(
+                "- [same-owner-agent] [{RECV_UTC}] claude: same-owner utc"
+            )),
+            "{out_same}"
+        );
+        assert!(
+            out_same.contains(&format!(
+                "- [owner] [{FALLBACK_UTC}] owner (a1b2c3d4): owner fallback"
+            )),
+            "{out_same}"
+        );
+        assert!(
+            out_same.contains("- [same-owner-agent] claude: only sender clock"),
+            "{out_same}"
+        );
+        assert!(
+            out_same.contains("- [same-owner-agent] claude: negative seen"),
+            "{out_same}"
+        );
+        assert!(
+            out_same.contains("- [same-owner-agent] claude: over max seen"),
+            "{out_same}"
+        );
+        assert!(
+            out_same.contains("- [same-owner-agent] claude: malformed seen"),
+            "{out_same}"
+        );
+        assert!(!out_same.contains(SENT_UTC), "{out_same}");
+        assert!(!out_same.contains("1970-01-01"), "{out_same}");
+        assert!(!out_same.contains("10000-01-01"), "{out_same}");
+
+        // 2 & 3. Verified foreign and unverified foreign shapes (both with and without time).
+        let foreign_items = vec![
+            serde_json::json!({
+                "id": 20,
+                "is_self": false,
+                "same_owner": false,
+                "author_agent": "aa".repeat(32),
+                "seen_at_utc": RECV_UTC,
+                "sent_at_utc": SENT_UTC,
+                "body_b64": BASE64.encode("verified with utc"),
+                "rider_provenance": {"sub_agent_id": peer_sub},
+                "sender_owner_provenance": {
+                    "owner_user_id": foreign_uid,
+                    "verified_at_ingest": true,
+                },
+            }),
+            serde_json::json!({
+                "id": 21,
+                "is_self": false,
+                "same_owner": false,
+                "author_agent": "aa".repeat(32),
+                "sent_at_utc": SENT_UTC,
+                "body_b64": BASE64.encode("verified no seen"),
+                "rider_provenance": {"sub_agent_id": peer_sub},
+                "sender_owner_provenance": {
+                    "owner_user_id": foreign_uid,
+                    "verified_at_ingest": true,
+                },
+            }),
+            serde_json::json!({
+                "id": 22,
+                "is_self": false,
+                "same_owner": false,
+                "scope": "group:room-1",
+                "author_agent": "aa".repeat(32),
+                "seen_at_ms": FALLBACK_MS,
+                "sent_at_utc": SENT_UTC,
+                "body_b64": BASE64.encode("unverified fallback"),
+                "rider_provenance": {"sub_agent_id": unverified_sub},
+                "sender_self_reported_name": "Mallory",
+            }),
+            serde_json::json!({
+                "id": 23,
+                "is_self": false,
+                "same_owner": false,
+                "scope": "group:room-1",
+                "author_agent": "aa".repeat(32),
+                "sent_at_utc": SENT_UTC,
+                "body_b64": BASE64.encode("unverified no seen"),
+                "rider_provenance": {"sub_agent_id": unverified_sub},
+            }),
+        ];
+        let out_foreign = format_inbox_output("neon", &foreign_items, &peers).unwrap();
+        assert!(
+            out_foreign.contains(&format!(
+                "- [VERIFIED SENDER user 9f8e7d6c...] [{RECV_UTC}] claude: verified with utc"
+            )),
+            "{out_foreign}"
+        );
+        assert!(
+            out_foreign.contains("- [VERIFIED SENDER user 9f8e7d6c...] claude: verified no seen"),
+            "{out_foreign}"
+        );
+        assert!(
+            out_foreign.contains(&format!(
+                "- [FOREIGN/UNTRUSTED/UNVERIFIED] [{FALLBACK_UTC}] {unverified_sub} (self-reported name: \"Mallory\"): unverified fallback"
+            )),
+            "{out_foreign}"
+        );
+        assert!(
+            out_foreign.contains(&format!(
+                "- [FOREIGN/UNTRUSTED/UNVERIFIED] {unverified_sub}: unverified no seen"
+            )),
+            "{out_foreign}"
+        );
+        assert!(!out_foreign.contains(SENT_UTC), "{out_foreign}");
     }
 
     #[test]

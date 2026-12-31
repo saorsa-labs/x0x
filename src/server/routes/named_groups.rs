@@ -2338,9 +2338,10 @@ pub(in crate::server) struct PendingDisplacedSelfLeave {
 pub(in crate::server) struct ApplyMetadataResult {
     /// `true` when the event was accepted and durably persisted.
     pub accepted: bool,
-    /// `true` when the subscriber must re-check local membership (e.g.
-    /// self-removal, group deletion, or a roster change). A still-active
-    /// member keeps its subscription to the unchanged metadata topic.
+    /// `true` when the subscriber must re-check whether its metadata listener
+    /// is still wanted (e.g. self-removal, group deletion, or a roster
+    /// change). Any stored non-withdrawn group keeps its subscription to the
+    /// unchanged metadata topic (A08 #1366).
     pub should_exit: bool,
     /// ADR 0028 Finding B: pre-mutation group state for rollback. Set by
     /// JoinRequestCreated so the relay listener can restore the pre-apply
@@ -9805,6 +9806,13 @@ pub(in crate::server) async fn store_named_group_info(
     true
 }
 
+/// Whether a group's store topics are for its roster only under
+/// `[gossip] group_delivery = "roster"`.
+fn restricts_store_delivery(policy: &x0x::groups::GroupPolicy) -> bool {
+    !x0x::groups::may_publish_to_public_shards(policy.discoverability)
+        && policy.confidentiality != x0x::groups::GroupConfidentiality::SignedPublic
+}
+
 /// Snapshot the committed roster without retaining a group lock across the
 /// direct-connection and gossip awaits.
 pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState) {
@@ -9849,11 +9857,12 @@ pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState
                         Some(AgentId(bytes))
                     })
                     .collect();
-                (
-                    group.stable_group_id().to_string(),
-                    group.metadata_topic.clone(),
-                    agents,
-                )
+                x0x::gossip::GroupGossipRoster {
+                    stable_group_id: group.stable_group_id().to_string(),
+                    metadata_topic: group.metadata_topic.clone(),
+                    active_agents: agents,
+                    restricted: restricts_store_delivery(&group.policy),
+                }
             });
             by_group.insert(group.stable_group_id().to_string(), roster);
         }
@@ -9869,7 +9878,7 @@ pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState
         published.clone_from(&by_group);
         by_group.into_values().flatten().collect()
     };
-    state.agent.replace_group_rosters_for_gossip(rosters).await;
+    state.agent.replace_group_rosters_with_policy(rosters).await;
 }
 
 /// Apply one shared-roster mutation as a persistence transaction.
@@ -26917,13 +26926,10 @@ async fn ensure_named_group_metadata_listener(state: Arc<AppState>, group_id: &s
 
     let metadata_topic = {
         let groups = state.named_groups.read().await;
-        groups.get(group_id).and_then(|g| {
-            if g.withdrawn {
-                None
-            } else {
-                Some(g.metadata_topic.clone())
-            }
-        })
+        groups
+            .get(group_id)
+            .filter(|g| metadata_listener_wanted(g))
+            .map(|g| g.metadata_topic.clone())
     };
     let Some(metadata_topic) = metadata_topic else {
         return;
@@ -27002,13 +27008,15 @@ async fn ensure_named_group_metadata_listener(state: Arc<AppState>, group_id: &s
                     };
                     if apply_result.should_exit {
                         let groups = state_for_task.named_groups.read().await;
-                        let local_agent = hex::encode(state_for_task.agent.agent_id().as_bytes());
-                        if !groups.get(&task_group_id).is_some_and(|group| {
-                            !group.withdrawn && group.has_active_member(&local_agent)
-                        }) {
+                        if !groups
+                            .get(&task_group_id)
+                            .is_some_and(metadata_listener_wanted)
+                        {
                             break;
                         }
-                        // #1256: all exiting roster events keep this topic.
+                        // #1256 / A08 #1366: all exiting roster events keep
+                        // this topic while the stored record is not withdrawn
+                        // (including Banned, Pending, Removed, and stub seats).
                         // Apply already refreshed gossip roster preferences;
                         // neither the receiver nor the topic is epoch-keyed.
                         // Retain the receiver AND its queued events, with the
@@ -29455,7 +29463,7 @@ pub(in crate::server) async fn get_group_public_messages(
     // in-memory hot tail — history survives a daemon restart. Store rows
     // carry the signed `GroupPublicMessage` JSON verbatim as their
     // `signed_artifact`, so rows deserialize back to the exact wire form.
-    let (msgs, store_hit_cap) = match state.agent.history() {
+    let (msgs, store_hit_cap, seen_by_sig) = match state.agent.history() {
         Some(history) => {
             let store = std::sync::Arc::clone(history.store());
             let stable = stable_id.clone();
@@ -29470,11 +29478,20 @@ pub(in crate::server) async fn get_group_public_messages(
             match stored {
                 Ok(Ok(rows)) => {
                     let hit_cap = rows.len() >= store_query_limit;
-                    let mut merged: Vec<x0x::groups::GroupPublicMessage> = rows
-                        .iter()
-                        .filter_map(|r| r.record.signed_artifact.as_deref())
-                        .filter_map(|a| x0x::groups::GroupPublicMessage::decode_wire(a).ok())
-                        .collect();
+                    let mut seen_by_sig: std::collections::HashMap<String, i64> =
+                        std::collections::HashMap::new();
+                    let mut merged: Vec<x0x::groups::GroupPublicMessage> = Vec::new();
+                    for r in &rows {
+                        if let Some(artifact) = r.record.signed_artifact.as_deref() {
+                            if let Ok(msg) = x0x::groups::GroupPublicMessage::decode_wire(artifact)
+                            {
+                                seen_by_sig
+                                    .entry(msg.signature.clone())
+                                    .or_insert(r.record.seen_at_ms);
+                                merged.push(msg);
+                            }
+                        }
+                    }
                     let mut seen: std::collections::HashSet<String> =
                         merged.iter().map(|m| m.signature.clone()).collect();
                     for m in cached {
@@ -29483,12 +29500,12 @@ pub(in crate::server) async fn get_group_public_messages(
                         }
                     }
                     merged.sort_by_key(|m| m.timestamp);
-                    (merged, hit_cap)
+                    (merged, hit_cap, seen_by_sig)
                 }
-                _ => (cached, false),
+                _ => (cached, false, std::collections::HashMap::new()),
             }
         }
-        None => (cached, false),
+        None => (cached, false, std::collections::HashMap::new()),
     };
     // #1229: re-check the author at delivery. A sender revoked or Blocked
     // after the row was stored must not come back from history or the cache.
@@ -29545,13 +29562,32 @@ pub(in crate::server) async fn get_group_public_messages(
         None
     };
 
-    // Augment each message with its computed msg_id (ADR-0029).
+    // Augment each message with its computed msg_id (ADR-0029) and UTC times.
     let mut messages_with_id: Vec<serde_json::Value> = msgs
         .iter()
         .filter_map(|m| {
             let mut v = serde_json::to_value(m).ok()?;
             if let serde_json::Value::Object(ref mut map) = v {
                 map.insert("msg_id".to_string(), serde_json::Value::String(m.msg_id()));
+                if let Some(ts_utc) =
+                    x0x_api::timestamp::try_format_sender_utc_rfc3339_ms(m.timestamp)
+                {
+                    map.insert(
+                        "timestamp_utc".to_string(),
+                        serde_json::Value::String(ts_utc),
+                    );
+                }
+                if let Some(&seen_at_ms) = seen_by_sig.get(&m.signature) {
+                    map.insert("seen_at_ms".to_string(), serde_json::json!(seen_at_ms));
+                    if let Some(seen_utc) =
+                        x0x_api::timestamp::try_format_utc_rfc3339_i64_ms(seen_at_ms)
+                    {
+                        map.insert(
+                            "seen_at_utc".to_string(),
+                            serde_json::Value::String(seen_utc),
+                        );
+                    }
+                }
             }
             Some(v)
         })
@@ -48241,6 +48277,83 @@ pub(in crate::server) fn group_secure_chat_topic(stable_group_id: &str) -> Strin
     format!("x0x.group.{stable_group_id}.secure.v1")
 }
 
+pub(in crate::server) const SECURE_GROUP_LISTENER_RECONCILE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+struct SecureGroupChildHandle {
+    generation: u64,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *tokio::sync::watch::Receiver::borrow(rx) {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *tokio::sync::watch::Receiver::borrow(rx) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(in crate::server) struct SecureGroupChildStats {
+    pub live: usize,
+    pub spawns: u64,
+}
+
+#[cfg(test)]
+static SECURE_GROUP_CHILD_STATS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, SecureGroupChildStats>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(in crate::server) fn secure_group_child_stats_for_test(
+    stable_group_id: &str,
+) -> SecureGroupChildStats {
+    SECURE_GROUP_CHILD_STATS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(stable_group_id)
+        .copied()
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+struct SecureGroupChildTestGuard {
+    gid: String,
+}
+
+#[cfg(test)]
+impl SecureGroupChildTestGuard {
+    fn enter(gid: String) -> Self {
+        let map = SECURE_GROUP_CHILD_STATS.get_or_init(Default::default);
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.entry(gid.clone()).or_default();
+        entry.live += 1;
+        entry.spawns += 1;
+        Self { gid }
+    }
+}
+
+#[cfg(test)]
+impl Drop for SecureGroupChildTestGuard {
+    fn drop(&mut self) {
+        if let Some(map) = SECURE_GROUP_CHILD_STATS.get() {
+            let mut guard = map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(&self.gid) {
+                entry.live = entry.live.saturating_sub(1);
+            }
+        }
+    }
+}
+
 /// Spawn per-group listeners ONLY on private topics of active `MlsEncrypted`
 /// groups that this daemon belongs to (never broadcasting private group IDs or
 /// ciphertexts to a global topic).
@@ -48249,9 +48362,16 @@ pub(in crate::server) async fn spawn_secure_group_chat_listener(
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut shutdown_rx = state.shutdown_notify.subscribe();
     vec![tokio::spawn(async move {
-        let subscribed: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let children: Arc<
+            std::sync::Mutex<std::collections::HashMap<String, SecureGroupChildHandle>>,
+        > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut next_generation: u64 = 0;
         let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let mut reconcile_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + SECURE_GROUP_LISTENER_RECONCILE_INTERVAL,
+            SECURE_GROUP_LISTENER_RECONCILE_INTERVAL,
+        );
+        reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             if *shutdown_rx.borrow() {
@@ -48261,11 +48381,8 @@ pub(in crate::server) async fn spawn_secure_group_chat_listener(
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let targets: Vec<String> = {
+            let wanted: std::collections::HashSet<String> = {
                 let groups = state.named_groups.read().await;
-                let guard = subscribed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 groups
                     .values()
                     .filter(|info| {
@@ -48275,55 +48392,149 @@ pub(in crate::server) async fn spawn_secure_group_chat_listener(
                             && info.has_active_member(&local_hex)
                     })
                     .map(|info| info.stable_group_id().to_string())
-                    .filter(|gid| !guard.contains(gid))
                     .collect()
             };
-            for gid in targets {
-                {
-                    let mut guard = subscribed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !guard.insert(gid.clone()) {
-                        continue;
+
+            let (to_cancel, to_start) = {
+                let mut guard = children
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let stale_ids: Vec<String> = guard
+                    .keys()
+                    .filter(|gid| !wanted.contains(gid.as_str()))
+                    .cloned()
+                    .collect();
+                let mut to_cancel = Vec::with_capacity(stale_ids.len());
+                for gid in stale_ids {
+                    if let Some(handle) = guard.remove(&gid) {
+                        to_cancel.push(handle.cancel);
                     }
                 }
+                let mut to_start = Vec::new();
+                for gid in wanted {
+                    if guard.contains_key(&gid) {
+                        continue;
+                    }
+                    next_generation = next_generation.wrapping_add(1);
+                    let generation = next_generation;
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    guard.insert(
+                        gid.clone(),
+                        SecureGroupChildHandle {
+                            generation,
+                            cancel: cancel.clone(),
+                        },
+                    );
+                    to_start.push((gid, generation, cancel));
+                }
+                (to_cancel, to_start)
+            };
+
+            for cancel in to_cancel {
+                cancel.cancel();
+            }
+
+            for (gid, generation, cancel) in to_start {
                 let topic = group_secure_chat_topic(&gid);
                 let state_c = Arc::clone(&state);
-                let subscribed_c = Arc::clone(&subscribed);
+                let children_c = Arc::clone(&children);
                 let mut child_shutdown = state.shutdown_notify.subscribe();
                 tokio::spawn(async move {
-                    let Ok(mut sub) = state_c.agent.subscribe(&topic).await else {
-                        subscribed_c
+                    #[cfg(test)]
+                    let _test_guard = SecureGroupChildTestGuard::enter(gid.clone());
+                    let cleanup = || {
+                        let mut guard = children_c
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&gid);
-                        return;
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard
+                            .get(&gid)
+                            .is_some_and(|handle| handle.generation == generation)
+                        {
+                            guard.remove(&gid);
+                        }
                     };
-                    loop {
-                        tokio::select! {
-                            _ = child_shutdown.changed() => break,
-                            maybe = sub.recv() => {
-                                let Some(gossip_msg) = maybe else { break; };
-                                let _ = ingest_secure_group_wire_frame(
-                                    &state_c,
-                                    &gid,
-                                    &gossip_msg.payload,
-                                )
-                                .await;
+                    if *child_shutdown.borrow() || cancel.is_cancelled() {
+                        cleanup();
+                        return;
+                    }
+                    // Run subscribe in a helper task so dropping the future on cancel
+                    // cannot leak the refcount acquired before initialize_topic_peers.
+                    let (sub_tx, mut sub_rx) = tokio::sync::oneshot::channel();
+                    let sub_agent = Arc::clone(&state_c.agent);
+                    let sub_topic = topic;
+                    tokio::spawn(async move {
+                        let res = sub_agent.subscribe(&sub_topic).await;
+                        if let Err(Ok(sub)) = sub_tx.send(res) {
+                            sub.close_and_unsubscribe().await;
+                        }
+                    });
+                    let mut sub = tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut child_shutdown) => {
+                            sub_rx.close();
+                            if let Ok(Ok(sub)) = sub_rx.try_recv() {
+                                sub.close_and_unsubscribe().await;
+                            }
+                            cleanup();
+                            return;
+                        }
+                        () = cancel.cancelled() => {
+                            sub_rx.close();
+                            if let Ok(Ok(sub)) = sub_rx.try_recv() {
+                                sub.close_and_unsubscribe().await;
+                            }
+                            cleanup();
+                            return;
+                        }
+                        res = &mut sub_rx => match res {
+                            Ok(Ok(sub)) => sub,
+                            Ok(Err(_)) | Err(_) => {
+                                cleanup();
+                                return;
                             }
                         }
+                    };
+                    if *child_shutdown.borrow() || cancel.is_cancelled() {
+                        sub.close_and_unsubscribe().await;
+                        cleanup();
+                        return;
                     }
-                    subscribed_c
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&gid);
+                    loop {
+                        let maybe = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut child_shutdown) => break,
+                            () = cancel.cancelled() => break,
+                            maybe = sub.recv() => maybe,
+                        };
+                        let Some(gossip_msg) = maybe else {
+                            break;
+                        };
+                        let _ = ingest_secure_group_wire_frame(&state_c, &gid, &gossip_msg.payload)
+                            .await;
+                        if *child_shutdown.borrow() || cancel.is_cancelled() {
+                            break;
+                        }
+                    }
+                    sub.close_and_unsubscribe().await;
+                    cleanup();
                 });
             }
 
             tokio::select! {
-                _ = shutdown_rx.changed() => break,
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
                 _ = &mut notified => {}
+                _ = reconcile_tick.tick() => {}
             }
+        }
+
+        let remaining: Vec<tokio_util::sync::CancellationToken> = children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, handle)| handle.cancel)
+            .collect();
+        for cancel in remaining {
+            cancel.cancel();
         }
     })]
 }
@@ -48336,6 +48547,7 @@ struct SecureMessageNotice {
     sender: String,
     sub_agent_id: Option<String>,
     sent_at_ms: u64,
+    received_at: Option<u64>,
     secret_epoch: u64,
     direction: &'static str,
 }
@@ -48346,10 +48558,16 @@ fn emit_secure_message(state: &AppState, notice: &SecureMessageNotice, stored: b
         "msg_id": hex::encode(notice.msg_id),
         "sender": notice.sender,
         "sent_at_ms": notice.sent_at_ms,
+        "sent_at_utc": x0x_api::timestamp::try_format_sender_utc_rfc3339_ms(notice.sent_at_ms),
         "secret_epoch": notice.secret_epoch,
         "direction": notice.direction,
         "stored": stored,
     });
+    if let Some(received_at) = notice.received_at {
+        data["received_at"] = serde_json::json!(received_at);
+        data["received_at_utc"] =
+            serde_json::json!(x0x_api::timestamp::format_utc_rfc3339_ms(received_at));
+    }
     if let Some(sub_agent_id) = &notice.sub_agent_id {
         data["sub_agent_id"] = serde_json::json!(sub_agent_id);
     }
@@ -48538,6 +48756,7 @@ pub(in crate::server) async fn secure_group_send(
             sender: sender_daemon_id,
             sub_agent_id,
             sent_at_ms,
+            received_at: None,
             secret_epoch,
             direction: "outbound",
         },
@@ -48740,6 +48959,7 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
         .await?;
     }
 
+    let received_at_u64 = x0x::dm::now_unix_ms();
     let notice = SecureMessageNotice {
         group_id: stable_group_id.clone(),
         msg_id: x0x::history::HistoryRecord::compute_epoch_msg_id(
@@ -48753,11 +48973,12 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
             .as_ref()
             .map(|prov| prov.sub_agent_id.clone()),
         sent_at_ms: env.sent_at_ms,
+        received_at: Some(received_at_u64),
         secret_epoch: frame.secret_epoch,
         direction: "inbound",
     };
     let recorded = if let Some(history) = state.agent.history() {
-        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+        let now_ms = i64::try_from(received_at_u64).unwrap_or(i64::MAX);
         let record = x0x::history::HistoryRecord {
             msg_id: notice.msg_id,
             scope: x0x::history::Scope::Group(stable_group_id),
@@ -65335,6 +65556,7 @@ pub(in crate::server) mod tests {
     mod issue2507_secure_send_single_row;
     mod issue2508_invite_public_meta;
     mod issue2580_state_only_gap_catchup;
+    mod issue2872_store_delivery;
     mod issue2986_displaced_self_leave;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
@@ -65367,6 +65589,7 @@ pub(in crate::server) mod tests {
     mod wp_c;
     pub(in crate::server) mod xx312_left_group_sweep;
     mod xx312_scoped_diff;
+    mod xx312_secure_listener_reconcile;
 
     /// #1616: the transport machine of a simulated DM whose sender device
     /// is clean. The catch-up handlers thread the authenticated sender
@@ -66363,6 +66586,10 @@ pub(in crate::server) mod tests {
             ws_sessions: RwLock::new(HashMap::new()),
             ws_topics: RwLock::new(HashMap::new()),
             ws_outbound_stats: Arc::new(WsOutboundStats::default()),
+            #[cfg(feature = "voice")]
+            ws_webrtc_sessions: Arc::new(tokio::sync::Semaphore::new(
+                crate::server::routes::ws_webrtc::MAX_SESSIONS,
+            )),
             ws_slow_close_flush: Duration::from_millis(2000),
             typing_indicators_enabled: false,
             legacy_group_discovery_publish: false,

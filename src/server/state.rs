@@ -41,11 +41,9 @@ use super::routes::{
 use super::sse::SseEvent;
 use super::ws::{SharedTopicState, WsOutboundStats, WsSession};
 
-/// The gossip roster hint last published per group, by stable ID: the
-/// group's metadata topic and active members, or `None` for a withdrawn
-/// group ([`AppState::group_roster_gossip_lock`]).
-pub(super) type GossipRosterHints =
-    BTreeMap<String, Option<(String, String, Vec<x0x::identity::AgentId>)>>;
+/// The gossip roster last published per group, by stable ID, or `None` for a
+/// withdrawn group ([`AppState::group_roster_gossip_lock`]).
+pub(super) type GossipRosterHints = BTreeMap<String, Option<x0x::gossip::GroupGossipRoster>>;
 
 fn validate_instance_name_grammar(name: &str) -> anyhow::Result<()> {
     crate::cli::validate_instance_name(name)
@@ -1543,6 +1541,7 @@ pub(in crate::server) struct FileOfferRequestSummary {
     pub(in crate::server) chunk_size: usize,
     pub(in crate::server) total_chunks: u64,
     pub(in crate::server) received_at_unix_ms: u64,
+    pub(in crate::server) received_at_utc: String,
     pub(in crate::server) expires_at_unix_ms: u64,
 }
 
@@ -1559,6 +1558,7 @@ impl FileOfferRequest {
             chunk_size: self.chunk_size,
             total_chunks: self.total_chunks,
             received_at_unix_ms: self.received_at_unix_ms,
+            received_at_utc: x0x_api::timestamp::format_utc_rfc3339_ms(self.received_at_unix_ms),
             expires_at_unix_ms: self.received_at_unix_ms.saturating_add(ttl_ms),
         }
     }
@@ -2292,6 +2292,8 @@ pub(super) struct AppState {
     pub(super) ws_topics: RwLock<HashMap<String, SharedTopicState>>,
     /// Per-WS-outbound-queue observability (drop / slow-consumer-close counters).
     pub(super) ws_outbound_stats: Arc<WsOutboundStats>,
+    #[cfg(feature = "voice")]
+    pub(super) ws_webrtc_sessions: Arc<tokio::sync::Semaphore>,
     /// Close(1013) flush budget for the per-session WS writer, from
     /// `[ws] slow_close_flush_ms` (#287). See `DaemonWsConfig`.
     pub(super) ws_slow_close_flush: Duration,

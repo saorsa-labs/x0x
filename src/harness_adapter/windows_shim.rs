@@ -214,13 +214,19 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
     let mut commands: Vec<ParsedShimCommand> = Vec::new();
 
     for raw_line in content.lines() {
-        let trimmed = raw_line.trim();
-        let line = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+        let unindented = raw_line.trim_ascii_start();
+        let statement = unindented
+            .strip_prefix('@')
+            .unwrap_or(unindented)
+            .trim_ascii_start();
+        let line = statement.trim_ascii_end();
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("::") || is_batch_rem(line) || line.starts_with(':') {
-            if line.contains(')') || line.ends_with('^') {
+        if is_batch_rem(line) || line.starts_with(':') {
+            // cmd.exe runs `evil` in `REM & evil`, and expands `%` before it
+            // recognises comments, so an expansion can introduce an operator.
+            if has_batch_meta(line) || line.contains(['(', ')', '%']) {
                 return None;
             }
             continue;
@@ -234,14 +240,14 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
         if is_ignored_batch_control(line) {
             continue;
         }
-        if let Some(rest) = strip_ascii_keyword(line, "set") {
+        // cmd.exe keeps spaces around the name and value (`SET a =1` sets `a `),
+        // but ignores text after a closing quote; only whitespace is accepted there.
+        if let Some(rest) = strip_ascii_keyword(statement, "set") {
             let assign = rest
                 .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
+                .and_then(|s| s.trim_ascii_end().strip_suffix('"'))
                 .unwrap_or(rest);
             let (name, value) = assign.split_once('=')?;
-            let name = name.trim();
-            let value = value.trim();
             if assign
                 .chars()
                 .any(|c| matches!(c, '&' | '|' | '>' | '<' | '^' | '"' | '(' | ')'))
@@ -262,7 +268,9 @@ fn parse_batch_shim(content: &str, shim_dir: &Path) -> Option<ParsedShim> {
                 }
                 return None;
             }
-            if name.eq_ignore_ascii_case("pathext") {
+            if name.eq_ignore_ascii_case("pathext")
+                && value.eq_ignore_ascii_case("%PATHEXT:;.JS;=;%")
+            {
                 continue;
             }
             if name.eq_ignore_ascii_case("electron_run_as_node") && value == "1" {
@@ -541,7 +549,7 @@ fn strip_ascii_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     if !tail.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
-    Some(tail.trim_start())
+    Some(tail.trim_ascii_start())
 }
 
 fn is_node_exist_if(line: &str, saw_dp0_set: bool) -> bool {
@@ -551,7 +559,7 @@ fn is_node_exist_if(line: &str, saw_dp0_set: bool) -> bool {
     let Some(rest) = strip_ascii_keyword(rest, "exist") else {
         return false;
     };
-    let Some(cond) = rest.strip_suffix('(').map(str::trim) else {
+    let Some(cond) = rest.strip_suffix('(').map(str::trim_ascii) else {
         return false;
     };
     let unquoted = cond
@@ -598,13 +606,16 @@ fn is_ignored_batch_control(line: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("on"))
             && third.is_none();
     }
+    // cmd.exe expands `%` before parsing, so a GOTO or CALL target containing it
+    // can introduce an operator.
     if first.eq_ignore_ascii_case("goto") {
-        return second.is_some_and(|target| !target.chars().any(|c| matches!(c, '(' | ')' | '"')))
+        return second
+            .is_some_and(|target| !target.chars().any(|c| matches!(c, '(' | ')' | '"' | '%')))
             && third.is_none();
     }
     if first.eq_ignore_ascii_case("call") {
         return second.is_some_and(|target| {
-            target.starts_with(':') && !target.chars().any(|c| matches!(c, '(' | ')' | '"'))
+            target.starts_with(':') && !target.chars().any(|c| matches!(c, '(' | ')' | '"' | '%'))
         }) && third.is_none();
     }
     if first.eq_ignore_ascii_case("exit") {
@@ -1207,5 +1218,190 @@ mod tests {
             resolve_windows_batch_shim(&valid_lf_tab_shim, Some(&path_env), false).unwrap();
         assert_eq!(resolved.program, path_node);
         assert_eq!(resolved.prefix_args, vec![script.into_os_string()]);
+    }
+
+    #[test]
+    fn rejects_comment_and_label_lines_with_operators_or_expansions() {
+        let shim_dir = Path::new("shim");
+        let shim = |line: &str| format!("@echo off\r\n{line}\r\nnode \"%~dp0\\cli.js\" %*\r\n");
+
+        for line in [
+            "REM & evil.exe",
+            "REM &evil.exe",
+            "@rem\t& evil.exe",
+            "REM && evil.exe",
+            "REM | evil.exe",
+            "REM || evil.exe",
+            "REM > out.txt",
+            "REM < in.txt",
+            "REM 2>out.txt & evil.exe",
+            "REM ^& evil.exe",
+            "REM x & evil.exe",
+            "REM (",
+            "REM %OTHER%",
+            "REM %~",
+            ":: & evil.exe",
+            ":: x > out.txt",
+            ":: %OTHER%",
+            ":lbl & evil.exe",
+            ":lbl | evil.exe",
+            ":lbl %OTHER%",
+        ] {
+            assert!(
+                parse_batch_shim(&shim(line), shim_dir).is_none(),
+                "expected {line:?} to be rejected"
+            );
+        }
+
+        for line in [
+            "REM",
+            "@rem",
+            "REM Generated by npm; do not edit.",
+            "REM\ttabbed comment",
+            "REM caf\u{e9}\u{a0}comment",
+            ":: ordinary comment",
+            "::",
+            ":start",
+        ] {
+            assert!(
+                parse_batch_shim(&shim(line), shim_dir).is_some(),
+                "expected {line:?} to stay accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_goto_and_call_targets_with_expansions() {
+        let shim_dir = Path::new("shim");
+        let parses = |line: &str| {
+            let body = format!("@echo off\r\n{line}\r\nnode \"%~dp0\\cli.js\" %*\r\n");
+            parse_batch_shim(&body, shim_dir).is_some()
+        };
+
+        let wrongly_accepted: Vec<&str> = [
+            "GOTO %OTHER%",
+            "@goto\t%OTHER%",
+            "GOTO :%OTHER%",
+            "GOTO start%OTHER%",
+            "GOTO %1",
+            "GOTO %~1",
+            "GOTO %OTHER:a=b%",
+            "CALL :%OTHER%",
+            "@call\t:%OTHER%",
+            "CALL :find_dp0%OTHER%",
+            "CALL :%1",
+        ]
+        .into_iter()
+        .filter(|line| parses(line))
+        .collect();
+        assert_eq!(wrongly_accepted, Vec::<&str>::new());
+
+        for line in [
+            "GOTO start",
+            "@goto :start",
+            "GOTO :EOF",
+            "CALL :find_dp0",
+            "EXIT /b",
+            "EXIT /b 0",
+            "EXIT /b %errorlevel%",
+        ] {
+            assert!(parses(line), "expected {line:?} to stay accepted");
+        }
+    }
+
+    #[test]
+    fn rejects_unicode_whitespace_that_cmd_treats_as_text() {
+        let shim_dir = Path::new("shim");
+        let exec = "node \"%~dp0\\cli.js\" %*";
+
+        for ws in [
+            '\u{a0}', '\u{1680}', '\u{2003}', '\u{2028}', '\u{2029}', '\u{3000}',
+        ] {
+            for body in [
+                format!("@echo off\r\n{ws}\r\n{exec}\r\n"),
+                format!("@echo off\r\n{ws}{exec}\r\n"),
+                format!("@echo off\r\n@{ws}{exec}\r\n"),
+                format!("@echo off\r\n{exec}{ws}\r\n"),
+                format!("@echo off\r\n{ws}REM comment\r\n{exec}\r\n"),
+                format!("@echo off\r\n{ws}:: comment\r\n{exec}\r\n"),
+                format!("@echo off\r\nREM{ws}comment\r\n{exec}\r\n"),
+                format!("@echo off\r\nSETLOCAL{ws}\r\n{exec}\r\n"),
+                format!("@echo off\r\nSET dp0=%~dp0{ws}\r\nnode \"%dp0%\\cli.js\" %*\r\n"),
+                format!("@echo off\r\nSET dp0{ws}=%~dp0\r\nnode \"%dp0%\\cli.js\" %*\r\n"),
+                format!("@echo off\r\nSET {ws}dp0=%~dp0\r\nnode \"%dp0%\\cli.js\" %*\r\n"),
+                format!(
+                    "@echo off\r\nSET \"_prog=node{ws}\"\r\n\"%_prog%\" \"%~dp0\\cli.js\" %*\r\n"
+                ),
+                format!("@echo off\r\nSET VSCODE_DEV={ws}\r\n{exec}\r\n"),
+                format!("@echo off\r\nIF EXIST \"%~dp0\\node.exe\"{ws}(\r\n{exec}\r\n)\r\n"),
+                format!("@echo off\r\nIF {ws}EXIST \"%~dp0\\node.exe\" (\r\n{exec}\r\n)\r\n"),
+            ] {
+                assert!(
+                    parse_batch_shim(&body, shim_dir).is_none(),
+                    "expected {body:?} to be rejected"
+                );
+            }
+        }
+
+        let quoted = format!("@echo off\r\nnode \"%~dp0\\my{}cli.js\" %*\r\n", '\u{a0}');
+        let parsed = parse_batch_shim(&quoted, shim_dir).unwrap();
+        assert_eq!(
+            parsed.command.prefix_args,
+            vec![shim_dir.join("my\u{a0}cli.js").into_os_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_set_lines_whose_spaces_cmd_keeps() {
+        let shim_dir = Path::new("shim");
+        let shim = |line: &str| format!("@echo off\r\n{line}\r\nnode \"%~dp0\\cli.js\" %*\r\n");
+
+        for line in [
+            "SET dp0 =%~dp0",
+            "SET dp0\t=%~dp0",
+            "SET dp0= %~dp0",
+            "SET dp0=%~dp0 ",
+            "SET dp0=%~dp0\t",
+            "@SET dp0=%~dp0 ",
+            "SET \"dp0 =%~dp0\"",
+            "SET \" dp0=%~dp0\"",
+            "SET \"dp0= %~dp0\"",
+            "SET \"dp0=%~dp0 \"",
+            "SET _prog =node",
+            "SET _prog= node",
+            "SET _prog=node ",
+            "SET \"_prog=node \"",
+            "SET \"_prog=%~dp0\\node.exe \"",
+            "SET PATHEXT =%PATHEXT:;.JS;=;%",
+            "SET PATHEXT= %PATHEXT:;.JS;=;%",
+            "SET PATHEXT=%PATHEXT:;.JS;=;% ",
+            "SET PATHEXT=.BAT",
+            "SET ELECTRON_RUN_AS_NODE =1",
+            "SET ELECTRON_RUN_AS_NODE= 1",
+            "SET ELECTRON_RUN_AS_NODE=1 ",
+            "SET VSCODE_DEV =",
+            "SET VSCODE_DEV= ",
+            "SET \"VSCODE_DEV= \"",
+        ] {
+            assert!(
+                parse_batch_shim(&shim(line), shim_dir).is_none(),
+                "expected {line:?} to be rejected"
+            );
+        }
+
+        for line in [
+            "  @ SET \t dp0=%~dp0",
+            "SET \"dp0=%~dp0\" \t",
+            "SET \"_prog=node\" ",
+            "SET _prog=%~dp0\\node.exe",
+            "SET PATHEXT=%PATHEXT:;.JS;=;%",
+            "SET ELECTRON_RUN_AS_NODE=1",
+            "SET VSCODE_DEV=",
+        ] {
+            assert!(
+                parse_batch_shim(&shim(line), shim_dir).is_some(),
+                "expected {line:?} to stay accepted"
+            );
+        }
     }
 }

@@ -378,6 +378,19 @@ tr:hover td{background:rgba(255,255,255,.01)}
 .person-agents{padding-left:var(--sp6)}
 .agent-row{display:flex;align-items:center;gap:var(--sp3);padding:var(--sp2) var(--sp3);border-radius:var(--r-sm);cursor:pointer;font-size:12px;transition:background var(--t-fast)}
 .agent-row:hover{background:rgba(255,255,255,.02)}
+.agent-name-line{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.name-qualifier{font-size:11px;font-weight:400;color:var(--lv)}
+.name-hint{display:inline-flex;align-items:center;padding:0 6px;font:500 10px var(--sans);color:var(--tx3);border:1px solid var(--bd);border-radius:var(--r-full)}
+.name-badge{display:inline-flex;align-items:center;gap:3px;padding:0 6px;font:600 10px var(--sans);border-radius:var(--r-full);border:1px solid}
+.name-unconfirmed{color:var(--am);border-color:var(--am);background:var(--am-dim)}
+.name-conflict{color:var(--rd);border-color:var(--rd);background:var(--rd-dim)}
+.contact-name-btn{font-size:11px;padding:3px 8px;border:1px solid var(--bd);color:var(--tx2);white-space:nowrap}
+.contact-name-btn:hover{border-color:var(--cy);color:var(--cy);background:var(--cy-dim)}
+.sb-item .sb-dm-name{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.sb-item .sb-aid{font:10px var(--mono);color:var(--tx3);flex-shrink:0}
+.sb-item .sb-name-tag{font:500 9px var(--sans);color:var(--tx3);border:1px solid var(--bd);border-radius:var(--r-full);padding:0 4px;flex-shrink:0}
+.sb-item .sb-name-tag.name-unconfirmed{color:var(--am);border-color:var(--am);background:var(--am-dim)}
+.sb-item .name-conflict-dot{color:var(--rd);font-size:11px;flex-shrink:0}
 
 /* ═══════════════════════════════════════════════════════════════════
    SECTION 4B: CHAT ENHANCEMENTS — reactions, hover actions, markdown,
@@ -1495,12 +1508,25 @@ function decodeDirectMessagePayload(s){
   return d;
 }
 
+function stripPeerClockFields(o){
+  if(!o||typeof o!=='object')return {};
+  const {
+    received_at_utc:_a,received_at:_b,_received_at_utc:_c,_received_at:_d,
+    sent_at_utc:_e,seen_at_utc:_f,seen_at_ms:_g,timestamp_utc:_h,
+    ...rest
+  }=o;
+  return rest;
+}
 function handleWsMsg(m){
   if(m.type==='connected'){S.set('agentId',m.agent_id||'');wsSub('x0x-swarm/tasks');wsSub('x0x-swarm/results');return}
   if(m.type==='direct_message'){
     const d=decodeDirectMessagePayload(m.payload);
     if(d){
       d._b64=m.payload;
+      delete d._received_at_utc;
+      delete d._received_at;
+      if(typeof m.received_at_utc==='string'&&m.received_at_utc)d._received_at_utc=m.received_at_utc;
+      if(typeof m.received_at==='number'&&Number.isFinite(m.received_at))d._received_at=m.received_at;
       if(typeof d.ts!=='number'||!Number.isFinite(d.ts)){
         d.ts=(typeof m.received_at==='number'&&Number.isFinite(m.received_at))?m.received_at:Date.now();
       }
@@ -1535,7 +1561,8 @@ function handleWsMsg(m){
       }
       return;
     }
-    onGossipMessage(m.topic,m.origin,decoded);
+    const recvUtc=(typeof m.received_at_utc==='string'&&m.received_at_utc)?m.received_at_utc:(typeof m.received_at==='number'&&Number.isFinite(m.received_at)?fmtUtc('',m.received_at):'');
+    onGossipMessage(m.topic,m.origin,decoded,recvUtc);
     return;
   }
   // ADR 0083: navigate in place + origin banner.
@@ -1828,21 +1855,98 @@ function escJs(s){return String(s??'').replace(/\\/g,'\\\\').replace(/'/g,'\\u00
 function u8encode(s){return btoa(unescape(encodeURIComponent(s)))}
 function u8decode(s){return decodeURIComponent(escape(atob(s)))}
 function short(s,n){return s?(s.substring(0,n||10)+'…'):'—'}
-function agentDisplayName(agentId,contact,discovered){return (contact&&contact.label)||(discovered&&discovered.self_name)||short(agentId)}
-// Contacts are listed by name: those with a label (or a self-reported name)
-// first, A→Z, then unnamed ones by agent id. Mirrors agentDisplayName().
+function hasDerivedNameMeta(contact){
+  return !!(contact&&(typeof contact.display_name==='string'||typeof contact.name_source==='string'));
+}
+function contactNameSource(contact,discovered){
+  if(!contact)return '';
+  if(typeof contact.name_source==='string'&&contact.name_source.trim()){
+    return contact.name_source.trim().toLowerCase();
+  }
+  if(typeof contact.label==='string'&&contact.label.trim())return 'user_label';
+  if((typeof contact.self_name==='string'&&contact.self_name.trim())||(discovered&&typeof discovered.self_name==='string'&&discovered.self_name.trim()))return 'advertised';
+  return 'hex';
+}
+function contactNameHint(source){
+  switch(source){
+    case 'advertised':
+    case 'card':
+      return 'self-named';
+    case 'group':
+      return 'named in group';
+    case 'own_machine':
+      return 'own machine';
+    default:
+      return '';
+  }
+}
+function agentDisplayName(agentId,contact,discovered){
+  if(contact){
+    if(typeof contact.display_name==='string'&&contact.display_name.trim())return contact.display_name.trim();
+    if(hasDerivedNameMeta(contact))return short(agentId);
+    const lbl=typeof contact.label==='string'?contact.label.trim():'';
+    if(lbl)return lbl;
+    const sn=typeof contact.self_name==='string'?contact.self_name.trim():'';
+    if(sn)return sn;
+  }
+  const dsn=discovered&&typeof discovered.self_name==='string'?discovered.self_name.trim():'';
+  if(dsn)return dsn;
+  return short(agentId);
+}
+function contactNamedDisplayName(contact,discovered){
+  if(!contact)return '';
+  if(contactNameSource(contact,discovered)==='hex')return '';
+  return agentDisplayName(contact.agent_id,contact,discovered);
+}
+function contactNameMetaHtml(contact,discovered){
+  if(!contact)return '';
+  const src=contactNameSource(contact,discovered);
+  const hint=contactNameHint(src);
+  const qual=typeof contact.name_qualifier==='string'?contact.name_qualifier.trim():'';
+  let out='';
+  if(qual)out+=`<span class="name-qualifier" data-name-qualifier title="Verified owner">(${esc(qual)})</span>`;
+  if(src==='legacy_label'){
+    out+='<span class="name-badge name-unconfirmed" data-name-source="legacy_label" data-name-unconfirmed="true" title="Saved without provenance — rename to confirm">unconfirmed</span>';
+  }else if(hint){
+    out+=`<span class="name-hint" data-name-source="${esc(src)}">${esc(hint)}</span>`;
+  }
+  if(contact.name_conflict===true){
+    out+='<span class="name-badge name-conflict" data-name-conflict="true" title="Another contact or local name uses this name">&#9888; name conflict</span>';
+  }
+  return out;
+}
 // Function declarations only (hoisted), so the sidebar can use it at startup.
-function peopleName(c){return ((c&&c.label)||(c&&c.discovered&&c.discovered.self_name)||'').trim()}
+function peopleName(c){
+  if(!c)return '';
+  const src=contactNameSource(c,c.discovered);
+  if(src==='hex')return '';
+  if(typeof c.display_name==='string'&&c.display_name.trim())return c.display_name.trim();
+  if(hasDerivedNameMeta(c))return '';
+  return ((c.label)||(c.self_name)||(c.discovered&&c.discovered.self_name)||'').trim();
+}
+function peopleSortRank(c){
+  if(!peopleName(c))return 2;
+  const src=contactNameSource(c,c&&c.discovered);
+  if(src==='user_label'||src==='legacy_label')return 0;
+  if(src==='hex')return 2;
+  return 1;
+}
 function comparePeople(a,b){
   const coll=comparePeople.coll||(comparePeople.coll=new Intl.Collator(undefined,{sensitivity:'base',numeric:true}));
+  const ra=peopleSortRank(a),rb=peopleSortRank(b);
+  if(ra!==rb)return ra-rb;
   const na=peopleName(a),nb=peopleName(b);
-  if(na&&!nb)return -1;
-  if(!na&&nb)return 1;
-  return (na&&nb&&coll.compare(na,nb))||String(a.agent_id||'').localeCompare(String(b.agent_id||''));
+  return (na&&nb&&coll.compare(na,nb))||String((a&&a.agent_id)||'').localeCompare(String((b&&b.agent_id)||''));
 }
 function copyId(el){navigator.clipboard.writeText(el.textContent.replace('agent:','').replace('…','')).then(()=>toast('Copied to clipboard','info'))}
 function copyText(text){navigator.clipboard.writeText(text).then(()=>toast('Copied','info'))}
 function fmtTime(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleString():'—'}
+function fmtUtc(utcStr,fallbackMs){
+  if(typeof utcStr==='string'&&utcStr)return utcStr;
+  if(typeof fallbackMs!=='number'||!Number.isFinite(fallbackMs)||fallbackMs<0||fallbackMs>253402300799999)return '';
+  const d=new Date(fallbackMs);
+  return Number.isNaN(d.getTime())?'':d.toISOString();
+}
 function fmtDate(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleDateString():'—'}
 function fmtUp(s){if(!s&&s!==0)return'—';const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return(h?h+'h ':'')+(m+'m')}
 function normalizeTrust(t){
@@ -1912,7 +2016,7 @@ function renderMd(text){
   // Merge adjacent blockquotes
   s=s.replace(/<\/blockquote>\n?<blockquote>/g,'\n');
   // @mentions
-  s=s.replace(/@(\w[\w.-]{0,30})/g,'<span class="mention" onclick="mentionClick(\'$1\')">@$1</span>');
+  s=s.replace(/@([0-9a-fA-F]{64}|\w[\w.-]{0,30})/g,'<span class="mention" onclick="mentionClick(\'$1\')">@$1</span>');
   // Line breaks
   s=s.replace(/\n/g,'<br>');
   return s;
@@ -2837,11 +2941,22 @@ function showMentionAc(query){
         token:mentionInsertToken(c.name,c.id,members,myAid)
       }));
   }else{
-    const contacts=S.get('contacts')||[];
+    const rawContacts=S.get('contacts')||[];
     const discovered=S.get('discovered')||[];
-    all=[...contacts.map(c=>({name:c.label||'',id:c.agent_id})),...discovered.filter(d=>!contacts.find(c=>c.agent_id===d.agent_id)).map(d=>({name:d.display_name||'',id:d.agent_id}))]
-      .filter(c=>c.name)
-      .map(c=>({id:c.id,name:c.name,token:c.name}));
+    const contacts=rawContacts
+      .map(c=>({...c,discovered:discovered.find(d=>d.agent_id===c.agent_id)}))
+      .sort(comparePeople);
+    all=[
+      ...contacts.map(c=>{
+        const disc=c.discovered;
+        const src=contactNameSource(c,disc);
+        const rawLabel=src==='user_label'&&typeof c.label==='string'?c.label.trim():'';
+        const userLabel=rawLabel&&MENTION_LABEL_RE.test(rawLabel)?rawLabel:'';
+        const name=agentDisplayName(c.agent_id,c,disc);
+        return {id:c.agent_id,name,token:userLabel||c.agent_id};
+      }),
+      ...discovered.filter(d=>!rawContacts.find(c=>c.agent_id===d.agent_id)).map(d=>({id:d.agent_id,name:d.display_name||'',token:d.agent_id}))
+    ].filter(c=>c.name);
   }
   const filtered=query?all.filter(c=>c.name.toLowerCase().includes(query)||c.id.toLowerCase().includes(query)||c.token.toLowerCase().includes(query)):all;
   if(filtered.length===0){hideMentionAc();return}
@@ -2886,9 +3001,12 @@ function handleMentionKey(e){
 }
 
 function mentionClick(name){
-  // Navigate to people view and highlight this person
   const contacts=S.get('contacts')||[];
-  const match=contacts.find(c=>(c.label||'').toLowerCase()===name.toLowerCase());
+  const q=String(name||'').toLowerCase();
+  const match=contacts.find(c=>
+    String(c.agent_id||'').toLowerCase()===q||
+    (contactNameSource(c)==='user_label'&&String(c.label||'').trim().toLowerCase()===q)
+  );
   if(match)showAgentDetail(match.agent_id);
 }
 
@@ -2964,9 +3082,26 @@ function renderSidebar(){
   dmList.shown.forEach(c=>{
     const active=S.get('view')==='dm'&&dmt===c.agent_id;
     const unread=LS.get('unread_'+c.agent_id,0);
-    dh+='<div class="sb-item'+(active?' active':'')+'" onclick="navigateDm(\''+escJs(c.agent_id)+'\')" title="'+esc(c.label||c.agent_id)+'">';
+    const disc=(S.get('discovered')||[]).find(d=>d.agent_id===c.agent_id);
+    const sbName=agentDisplayName(c.agent_id,c,disc);
+    const src=contactNameSource(c,disc);
+    const hint=contactNameHint(src);
+    const qual=typeof c.name_qualifier==='string'?c.name_qualifier.trim():'';
+    const parts=[sbName];
+    if(qual)parts.push('('+qual+')');
+    if(src==='legacy_label')parts.push('unconfirmed');
+    else if(hint)parts.push(hint);
+    if(c.name_conflict===true)parts.push('name conflict');
+    parts.push(c.agent_id);
+    dh+='<div class="sb-item'+(active?' active':'')+'" data-agent-id="'+esc(c.agent_id)+'" data-name-source="'+esc(src)+'" onclick="navigateDm(\''+escJs(c.agent_id)+'\')" title="'+esc(parts.join(' · '))+'">';
     dh+=presenceHtml(false);
-    dh+='<span>'+esc(c.label||short(c.agent_id))+'</span>';
+    dh+='<span class="sb-dm-name">'+esc(agentDisplayName(c.agent_id,c,disc))+'</span>';
+    if(src&&src!=='user_label'&&src!=='hex'){
+      dh+='<span class="sb-aid" data-sb-aid>'+esc(short(c.agent_id,8))+'</span>';
+      if(src==='legacy_label')dh+='<span class="sb-name-tag name-unconfirmed" data-name-source="legacy_label" data-name-unconfirmed="true">unconfirmed</span>';
+      else if(hint)dh+='<span class="sb-name-tag" data-name-source="'+esc(src)+'">'+esc(hint)+'</span>';
+    }
+    if(c.name_conflict===true)dh+='<span class="name-conflict-dot" data-name-conflict="true" title="Name conflict">&#9888;</span>';
     if(unread>0)dh+='<span class="badge-count">'+unread+'</span>';
     dh+='</div>';
   });
@@ -3513,12 +3648,18 @@ function isEncryptedSpace(gOrSid){
 
 function resolveKnownSenderName(sid,agentId){
   if(!agentId)return '';
+  const contact=(S.get('contacts')||[]).find(c=>c.agent_id===agentId);
+  if(contact){
+    const src=contactNameSource(contact);
+    if(src!=='hex')return agentDisplayName(agentId,contact);
+    if(hasDerivedNameMeta(contact))return (typeof contact.display_name==='string'&&contact.display_name.trim())||short(agentId);
+  }
   const bySpace=currentSpaceMembers[sid];
   if(bySpace&&bySpace[agentId])return bySpace[agentId];
-  const contact=(S.get('contacts')||[]).find(c=>c.agent_id===agentId);
-  if(contact&&contact.label)return contact.label;
+  const roster=resolveRosterDisplayName(agentId);
+  if(roster)return roster;
   const disc=(S.get('discovered')||[]).find(d=>d.agent_id===agentId);
-  if(disc&&disc.display_name)return disc.display_name;
+  if(disc&&(disc.display_name||disc.self_name))return disc.display_name||disc.self_name;
   return '';
 }
 
@@ -3873,17 +4014,23 @@ function scheduleSignedPublicBackfill(sid,opaque){
 function upgradeSignedPublicMsgId(sid,chatKey,dedupKey,canonicalMsg){
   if(!canonicalMsg||!isCanonicalMsgId(canonicalMsg.id))return false;
   const prevId=signedPublicIdByKey.get(dedupKey);
-  if(!prevId||prevId===canonicalMsg.id)return false;
-  signedPublicIdByKey.set(dedupKey,canonicalMsg.id);
+  if(!prevId)return false;
   const existing=msgCache[prevId];
-  delete msgCache[prevId];
-  const updated=existing?Object.assign(existing,{id:canonicalMsg.id}):canonicalMsg;
+  const recvUpgrade=!!(!canonicalMsg.own&&canonicalMsg.received_at_utc&&(!existing||existing.received_at_utc!==canonicalMsg.received_at_utc));
+  const sentUpgrade=!!(canonicalMsg.sent_at_utc&&(!existing||existing.sent_at_utc!==canonicalMsg.sent_at_utc));
+  if(prevId===canonicalMsg.id&&!recvUpgrade&&!sentUpgrade)return false;
+  signedPublicIdByKey.set(dedupKey,canonicalMsg.id);
+  if(prevId!==canonicalMsg.id)delete msgCache[prevId];
+  const patch={id:canonicalMsg.id};
+  if(recvUpgrade)patch.received_at_utc=canonicalMsg.received_at_utc;
+  if(sentUpgrade)patch.sent_at_utc=canonicalMsg.sent_at_utc;
+  const updated=existing?Object.assign(existing,patch):canonicalMsg;
   cacheMsg(updated);
   const hist=chatHistory[chatKey];
   if(Array.isArray(hist)){
     for(let i=0;i<hist.length;i++){
       if(hist[i]&&hist[i].id===prevId){
-        hist[i].id=canonicalMsg.id;
+        Object.assign(hist[i],patch);
         cacheMsg(hist[i]);
       }
     }
@@ -3892,10 +4039,10 @@ function upgradeSignedPublicMsgId(sid,chatKey,dedupKey,canonicalMsg){
   if(canonicalMsg.thread_root&&Array.isArray(threadReplies[canonicalMsg.thread_root])){
     const reps=threadReplies[canonicalMsg.thread_root];
     for(let i=0;i<reps.length;i++){
-      if(reps[i]&&reps[i].id===prevId)reps[i].id=canonicalMsg.id;
+      if(reps[i]&&reps[i].id===prevId)Object.assign(reps[i],patch);
     }
   }
-  if(S.get('detailType')==='thread'&&S.get('threadId')===prevId){
+  if(prevId!==canonicalMsg.id&&S.get('detailType')==='thread'&&S.get('threadId')===prevId){
     S.set('threadId',canonicalMsg.id);
   }
   const oldEl=document.getElementById('msg-'+prevId);
@@ -3907,10 +4054,25 @@ function upgradeSignedPublicMsgId(sid,chatKey,dedupKey,canonicalMsg){
   return true;
 }
 
-function normalizeSignedPublicMsg(sid,m){
+function normalizeSignedPublicMsg(sid,m,opts){
+  const fromGossip=!!(opts&&opts.fromGossip);
   const myAid=S.get('agentId')||'';
+  const isOwn=m.author_agent_id===myAid;
   const sigKey=(m.author_agent_id||'')+':'+(m.timestamp||0)+':'+((m.signature||'').slice(0,12));
-  const id=m.msg_id||sigKey;
+  const id=(!fromGossip&&m.msg_id)||sigKey;
+  let recvUtc='';
+  if(!isOwn){
+    if(fromGossip){
+      recvUtc=typeof opts.receivedAtUtc==='string'?opts.receivedAtUtc:'';
+    }else{
+      recvUtc=(typeof m.seen_at_utc==='string'&&m.seen_at_utc)
+        ?m.seen_at_utc
+        :(typeof m.seen_at_ms==='number'&&typeof fmtUtc==='function'?fmtUtc('',m.seen_at_ms):'');
+    }
+  }
+  const sentUtc=fromGossip
+    ?(typeof m.timestamp==='number'&&Number.isFinite(m.timestamp)&&m.timestamp>0&&typeof fmtUtc==='function'?fmtUtc('',m.timestamp):'')
+    :(typeof m.timestamp_utc==='string'&&m.timestamp_utc?m.timestamp_utc:'');
   return {
     dedupKey:sigKey,
     msg:{
@@ -3919,10 +4081,12 @@ function normalizeSignedPublicMsg(sid,m){
       sender_name:resolveSpaceSenderName(sid,m.author_agent_id),
       sender_id:m.author_agent_id||'',
       timestamp:m.timestamp||Date.now(),
+      received_at_utc:recvUtc,
+      sent_at_utc:sentUtc,
       channel:'general',
       thread_root:m.thread_root||'',
       signed_public:true,
-      own:m.author_agent_id===myAid,
+      own:isOwn,
     }
   };
 }
@@ -4115,16 +4279,23 @@ function appendChatMsg(container,m,spaceId){
 
   const dmTarget=S.get('dmTarget')||'';
   const dmContact=(!spaceId&&dmTarget)?(S.get('contacts')||[]).find(c=>c.agent_id===dmTarget):null;
-  const dmRecipientLabel=dmContact&&dmContact.label?String(dmContact.label).trim():'';
+  const dmDisc=(!spaceId&&dmTarget)?(S.get('discovered')||[]).find(d=>d.agent_id===dmTarget):null;
+  const dmRecipientLabel=dmContact?contactNamedDisplayName(dmContact,dmDisc):(!spaceId&&dmTarget?resolveRosterDisplayName(dmTarget):'');
   const dmState=(isOwn&&!spaceId)?normalizeDmDeliveryState(m.state):null;
   const dmStateLabel=dmState?dmDeliveryStateLabel(dmState,dmRecipientLabel):'';
   const dmStateTitle=dmState&&m.state_error?(' title="'+esc(m.state_error)+'"'):'';
   const dmStateHtml=dmStateLabel?'<span class="dm-state dm-state-'+dmState+'" data-delivery-state="'+dmState+'"'+dmStateTitle+'>'+esc(dmStateLabel)+'</span>':'';
 
+  const utcRecv=!isOwn&&typeof m.received_at_utc==='string'?m.received_at_utc:'';
+  const utcClaimed=!utcRecv&&typeof m.sent_at_utc==='string'?m.sent_at_utc:'';
+  const utcHtml=utcRecv
+    ?`<span class="utc-ts" data-clock="received" title="Received (UTC)" style="font-size:10px;color:var(--tx3);margin-left:4px">${esc(utcRecv)}</span>`
+    :(utcClaimed?`<span class="utc-ts" data-clock="claimed" title="${isOwn?'Sent (UTC)':'Sender claimed time (UTC)'}" style="font-size:10px;color:var(--tx3);margin-left:4px">${esc(utcClaimed)}</span>`:'');
+
   d.innerHTML=`${actionsHtml}${quoteHtml}<div class="meta">
     <span class="who ${tclass}">${isOwn?'you':esc(m.sender_name||short(m.sender_id))}</span>
     ${!isOwn&&trust?'<span class="trust trust-'+tnorm+'" style="font-size:8px;padding:0 4px">'+esc(typeof formatTrust==='function'?formatTrust(trust):trust)+'</span>':''}
-    <span>${fmtTime(m.timestamp)}</span>
+    <span>${fmtTime(m.timestamp)}</span>${utcHtml}
     ${dmStateHtml}
     ${isBroadcast?'<span style="font-size:10px;color:var(--tx3);margin-left:4px">replied in thread</span>':''}
   </div>
@@ -4435,7 +4606,7 @@ function renderSpaceFiles(el){
   <div id="file-hash" style="font-size:11px;color:var(--tx3);margin-top:8px"></div>
   <h3>Incoming</h3><div id="file-incoming"></div>
   <h3>Transfers</h3>
-  <table><thead><tr><th>File</th><th>Direction</th><th>Status</th><th>Progress</th></tr></thead><tbody id="file-transfers"></tbody></table>`;
+  <table><thead><tr><th>File</th><th>Direction</th><th>Status</th><th>Progress</th><th>Time (UTC)</th></tr></thead><tbody id="file-transfers"></tbody></table>`;
   const dz=document.getElementById('file-drop');
   if(dz){
     dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('over')});
@@ -4465,9 +4636,19 @@ function fileRecipients(){
 }
 
 function fileRecipientLabel(c){
-  const name=c.label||short(c.agent_id,12);
+  const disc=(S.get('discovered')||[]).find(d=>d.agent_id===c.agent_id);
+  const name=agentDisplayName(c.agent_id,c,disc);
+  const src=contactNameSource(c,disc);
+  const hint=contactNameHint(src);
+  const qual=typeof c.name_qualifier==='string'?c.name_qualifier.trim():'';
+  const tags=[];
+  if(qual)tags.push(qual);
+  if(src==='legacy_label')tags.push('unconfirmed');
+  else if(hint)tags.push(hint);
+  if(c.name_conflict===true)tags.push('name conflict');
   const trust=formatTrust(c.trust_level);
-  return name+' · '+short(c.agent_id,12)+' · '+trust;
+  const suffix=tags.length?' ('+tags.join(', ')+')':'';
+  return name+suffix+' · '+short(c.agent_id,12)+' · '+trust;
 }
 
 function renderFileRecipientOptions(){
@@ -4547,18 +4728,41 @@ async function pollTransfers(){
   const r=await api('/files/transfers');if(!r||!r.transfers)return false;
   if(seq!==transfersPollSeq)return;
   const tb=document.getElementById('file-transfers');
-  if(tb)tb.innerHTML=r.transfers.map(x=>`<tr>
+  if(tb)tb.innerHTML=r.transfers.map(x=>{
+    const isCompleted=Boolean(
+      (typeof x.completed_at_utc==='string'&&x.completed_at_utc)||
+      (typeof x.completed_at_unix_ms==='number'&&Number.isFinite(x.completed_at_unix_ms))
+    );
+    const compMs=(typeof x.completed_at_unix_ms==='number'&&Number.isFinite(x.completed_at_unix_ms))?x.completed_at_unix_ms:null;
+    const startMs=(typeof x.started_at_unix_ms==='number'&&Number.isFinite(x.started_at_unix_ms))
+      ?x.started_at_unix_ms
+      :(typeof x.started_at==='number'&&Number.isFinite(x.started_at)&&x.started_at>0?x.started_at*1000:null);
+    const tsMs=isCompleted?compMs:startMs;
+    const utcStr=isCompleted?fmtUtc(x.completed_at_utc,compMs):fmtUtc(x.started_at_utc,startMs);
+    const clockLabel=isCompleted?(x.status==='Complete'?'Completed (UTC)':'Ended (UTC)'):(x.direction==='Receiving'?'Received (UTC)':'Started (UTC)');
+    const localTitle=tsMs!==null?`${clockLabel} · Local: ${fmtTime(tsMs)}`:clockLabel;
+    const timeCell=utcStr?`<span title="${esc(localTitle)}">${esc(utcStr)}</span>`:'—';
+    return `<tr>
     <td>${esc(x.filename||'—')}</td><td>${x.direction||'—'}</td>
     <td><span class="trust ${x.status==='Complete'?'trust-trusted':x.status==='InProgress'?'trust-known':'trust-unknown'}">${esc(x.status||'Pending')}</span></td>
     <td>${x.total_size?Math.round(100*(x.bytes_transferred||0)/x.total_size)+'%':'—'}</td>
-  </tr>`).join('')||'<tr><td colspan="4" style="color:var(--tx3)">No transfers</td></tr>';
+    <td style="font-size:11px;color:var(--tx3);white-space:nowrap">${timeCell}</td>
+  </tr>`;
+  }).join('')||'<tr><td colspan="5" style="color:var(--tx3)">No transfers</td></tr>';
   const inc=r.transfers.filter(x=>x.direction==='Receiving'&&x.status==='Pending');
   const ie=document.getElementById('file-incoming');
-  if(ie)ie.innerHTML=inc.map(x=>`<div class="card mb" style="display:flex;align-items:center;gap:8px">
-    <span>${esc(x.filename||'file')}</span> from <span class="aid-short">${short(x.remote_agent_id)}</span>
+  if(ie)ie.innerHTML=inc.map(x=>{
+    const startMs=(typeof x.started_at_unix_ms==='number'&&Number.isFinite(x.started_at_unix_ms))
+      ?x.started_at_unix_ms
+      :(typeof x.started_at==='number'&&Number.isFinite(x.started_at)&&x.started_at>0?x.started_at*1000:null);
+    const recvUtc=fmtUtc(x.started_at_utc,startMs);
+    const recvSpan=recvUtc?`<span title="Received (UTC)" style="font-size:11px;color:var(--tx3)">${esc(recvUtc)}</span>`:'';
+    return `<div class="card mb" style="display:flex;align-items:center;gap:8px">
+    <span>${esc(x.filename||'file')}</span> from <span class="aid-short">${short(x.remote_agent_id)}</span> ${recvSpan}
     <button onclick="api('/files/accept/${x.transfer_id}',{method:'POST'}).then(()=>pollTransfers())">Accept</button>
     <button class="danger" onclick="api('/files/reject/${x.transfer_id}',{method:'POST'}).then(()=>pollTransfers())">Reject</button>
-  </div>`).join('')||'<span style="color:var(--tx3);font-size:12px">No pending transfers</span>';
+  </div>`;
+  }).join('')||'<span style="color:var(--tx3);font-size:12px">No pending transfers</span>';
 }
 
 // --- Space: Swarm ---
@@ -5429,17 +5633,35 @@ async function previewWebPage(sid,path){
    ═══════════════════════════════════════════════════════════════════ */
 const dmHistory={};
 
+function dmHeaderNameAndMeta(target){
+  const contact=(S.get('contacts')||[]).find(c=>c.agent_id===target);
+  const disc=(S.get('discovered')||[]).find(d=>d.agent_id===target);
+  const rosterName=resolveRosterDisplayName(target);
+  const name=contact
+    ?(hasDerivedNameMeta(contact)||contactNameSource(contact,disc)!=='hex'
+      ?agentDisplayName(target,contact,disc)
+      :(rosterName||short(target)))
+    :(rosterName||short(target));
+  const trust=contact?formatTrust(contact.trust_level):'Unknown';
+  const meta=contact?contactNameMetaHtml(contact,disc):'';
+  return {contact,disc,name,trust,meta};
+}
+
+function dmHeaderInnerHtml(target){
+  const {contact,disc,name,trust,meta}=dmHeaderNameAndMeta(target);
+  const src=contact?contactNameSource(contact,disc):'';
+  const isHex=src==='hex';
+  const renameBtn=contact
+    ?`<button type="button" class="ghost contact-name-btn" data-action="${isHex?'name-contact':'rename-contact'}" data-agent-id="${esc(target)}" onclick="openRenameContactModal('${escJs(target)}')">${isHex?'Name this contact':'Rename'}</button>`
+    :'';
+  return `<div class="row" style="flex-wrap:wrap"><h2 style="margin:0">${esc(name)}</h2>${meta}<span class="aid-short">${esc(short(target,8))}</span> ${trustHtml(trust)}</div>
+    <div class="row">${renameBtn}<button class="ghost" title="Search" onclick="toggleSearch()" style="font-size:16px">🔍</button><button class="ghost" onclick="showAgentDetail('${escJs(target)}')">Profile</button></div>`;
+}
+
 function renderDm(){
   const target=S.get('dmTarget');
-  const contact=(S.get('contacts')||[]).find(c=>c.agent_id===target);
-  const rosterName=resolveRosterDisplayName(target);
-  const name=(contact&&contact.label)?contact.label:(rosterName||short(target));
-  const trust=contact?formatTrust(contact.trust_level):'Unknown';
   const cats=Object.keys(EMOJI_CATS);
-  return `<div class="row mb" style="justify-content:space-between">
-    <div class="row"><h2 style="margin:0">${esc(name)}</h2> ${trustHtml(trust)}</div>
-    <div class="row"><button class="ghost" title="Search" onclick="toggleSearch()" style="font-size:16px">🔍</button><button class="ghost" onclick="showAgentDetail('${target}')">Profile</button></div>
-  </div>
+  return `<div id="dm-header" class="row mb" style="justify-content:space-between">${dmHeaderInnerHtml(target)}</div>
   <div class="chat-wrap" style="position:relative">
     <div id="search-overlay" class="search-overlay" style="display:none"></div>
     <div class="chat-msgs" id="dm-msgs"></div>
@@ -5559,7 +5781,8 @@ async function sendDm(){
     const err=dmSendError(resp);
     if(resp&&resp.reason==='queued_pending_approval'){
       const c=(S.get('contacts')||[]).find(x=>x.agent_id===target);
-      const lbl=c&&c.label?String(c.label).trim():'';
+      const disc=(S.get('discovered')||[]).find(d=>d.agent_id===target);
+      const lbl=c?contactNamedDisplayName(c,disc):resolveRosterDisplayName(target);
       updateDmMsgState(target,msg,'pending_approval',{logical_id:resp.logical_id,request_id:resp.request_id,state_error:err});
       toast(dmDeliveryStateLabel('pending_approval',lbl),'info');
       return;
@@ -5612,7 +5835,9 @@ function addDmMsg(agentId,msg){
 
 function onDirectMessage(sender,data){
   refreshUnsettledDm(sender,250);
-  const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:data.ts||Date.now(),own:false,...replyQuote('',data.reply_to)};
+  const ts=data.ts||Date.now();
+  const recvUtc=data._received_at_utc||(typeof data._received_at==='number'?fmtUtc('',data._received_at):'');
+  const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:ts,received_at_utc:recvUtc,own:false,...replyQuote('',data.reply_to)};
   if(data.edited)msg.edited=true;
   if(data._b64)msg.pk=dmPk(sender,data._b64);
   if(addDmMsg(sender,msg)===false)return;
@@ -5649,6 +5874,13 @@ async function hydrateDm(target){
     const rowState=out?normalizeDmDeliveryState(row.delivery_state):null;
     const byId=arr.find(x=>x&&x.msg_id===row.msg_id);
     if(byId){
+      const byIdRecv=!out?(row.seen_at_utc||fmtUtc('',row.seen_at_ms)):'';
+      if(byIdRecv&&!byId.received_at_utc){
+        byId.received_at_utc=byIdRecv;ch=true;domChanged=true;
+      }
+      if(typeof row.sent_at_utc==='string'&&row.sent_at_utc&&!byId.sent_at_utc){
+        byId.sent_at_utc=row.sent_at_utc;ch=true;domChanged=true;
+      }
       if(rowState&&dmStateAllows(byId.state,rowState,true)){
         byId.state=rowState;delete byId.state_error;ch=true;domChanged=true;
       }
@@ -5657,15 +5889,20 @@ async function hydrateDm(target){
     const d=decodeDirectMessagePayload(row.payload);if(!d)continue;
     const sender=out?me:(row.author_agent||target),pk=dmPk(sender,row.payload);
     const ts=typeof d.ts==='number'?d.ts:row.sent_at_ms,tol=out||typeof d.ts!=='number'?5000:0;
+    const recvUtc=!out?(row.seen_at_utc||fmtUtc('',row.seen_at_ms)):'';
     const ex=arr.find(x=>x&&!x.msg_id&&(x.pk?x.pk===pk:x.text===d.text&&!!x.own===out&&Math.abs((x.timestamp||0)-ts)<=tol));
     if(ex){
       ex.msg_id=row.msg_id;ex.pk=pk;ch=true;
+      if(recvUtc&&!ex.received_at_utc){ex.received_at_utc=recvUtc;domChanged=true;}
+      if(typeof row.sent_at_utc==='string'&&row.sent_at_utc&&!ex.sent_at_utc){ex.sent_at_utc=row.sent_at_utc;domChanged=true;}
       if(rowState&&dmStateAllows(ex.state,rowState,true)){
         ex.state=rowState;delete ex.state_error;domChanged=true;
       }
       continue;
     }
     const item={text:d.text,sender_name:d.sender_name||(out?(LS.get('display_name','')||short(me)):short(sender)),sender_id:sender,timestamp:ts,own:out,msg_id:row.msg_id,pk,...replyQuote('',d.reply_to)};
+    if(recvUtc)item.received_at_utc=recvUtc;
+    if(typeof row.sent_at_utc==='string'&&row.sent_at_utc)item.sent_at_utc=row.sent_at_utc;
     if(d.edited)item.edited=true;
     if(rowState)item.state=rowState;
     arr.push(item);ch=true;domChanged=true;
@@ -5709,7 +5946,7 @@ async function normalizeChannelHistoryRow(sid,chan,row,me,fromTopic,topicChan){
   }else if(typeof o.text==='string'&&o.text.length>0){
     text=o.text;
     ts=chatTimestamp(o,row.sent_at_ms);
-    base={...o};
+    base=stripPeerClockFields(o);
   }else{
     return null;
   }
@@ -5734,6 +5971,8 @@ async function normalizeChannelHistoryRow(sid,chan,row,me,fromTopic,topicChan){
       own:out,
       channel:chan,
       timestamp:ts,
+      received_at_utc:!out?(row.seen_at_utc||fmtUtc('',row.seen_at_ms)):'',
+      sent_at_utc:typeof row.sent_at_utc==='string'?row.sent_at_utc:'',
     },
   };
 }
@@ -5760,7 +5999,18 @@ async function hydrateChannel(sid,chan){
     for(const row of batch.rows){
       if(!row||!row.msg_id||seenHmids.has(row.msg_id))continue;
       seenHmids.add(row.msg_id);
-      if(arr.some(x=>x&&x.hmid===row.msg_id))continue;
+      const byHmid=arr.find(x=>x&&x.hmid===row.msg_id);
+      if(byHmid){
+        const rowOut=String(row.direction).toLowerCase()==='outbound'||(!!row.author_agent&&row.author_agent===me);
+        const rowRecv=!rowOut&&!byHmid.own?fmtUtc(row.seen_at_utc,row.seen_at_ms):'';
+        if(rowRecv&&!byHmid.received_at_utc){
+          byHmid.received_at_utc=rowRecv;cacheMsg(byHmid);ch=true;domChanged=true;
+        }
+        if(typeof row.sent_at_utc==='string'&&row.sent_at_utc&&!byHmid.sent_at_utc){
+          byHmid.sent_at_utc=row.sent_at_utc;cacheMsg(byHmid);ch=true;domChanged=true;
+        }
+        continue;
+      }
       const norm=await normalizeChannelHistoryRow(sid,chan,row,me,batch.fromTopic,batch.topicChan);
       if(!norm)continue;
       const {msg:m,hasRemoteId}=norm;
@@ -5771,12 +6021,14 @@ async function hydrateChannel(sid,chan){
           :arr.find(x=>x&&x.id===m.id&&x.text===m.text&&!x.own);
         if(ex){
           if(!ex.hmid){ex.hmid=m.hmid;ch=true}
+          if(!ex.own&&m.received_at_utc&&!ex.received_at_utc){ex.received_at_utc=m.received_at_utc;ch=true;domChanged=true}
           continue;
         }
         if(from&&!m.own){
           const uv=arr.find(x=>x&&x.id===m.id&&!x.sender_id&&x.text===m.text&&!x.own);
           if(uv){
             uv.sender_id=from;uv.sender_name=m.sender_name;uv.unverified=false;uv.hmid=m.hmid;
+            if(m.received_at_utc&&!uv.received_at_utc)uv.received_at_utc=m.received_at_utc;
             cacheMsg(uv);seenMsgHashes.add(msgHash(uv));ch=true;domChanged=true;
             continue;
           }
@@ -5787,6 +6039,7 @@ async function hydrateChannel(sid,chan){
         const ex=arr.find(x=>x&&(msgHash(x)===h||(!x.hmid&&(x.sender_id||'')===from&&x.text===m.text&&Math.abs((x.timestamp||0)-m.timestamp)<=5000)));
         if(ex){
           if(!ex.hmid){ex.hmid=m.hmid;ch=true}
+          if(!ex.own&&m.received_at_utc&&!ex.received_at_utc){ex.received_at_utc=m.received_at_utc;ch=true;domChanged=true}
           continue;
         }
       }
@@ -5908,16 +6161,92 @@ function renderPeopleList(){
 
 function renderAgentRow(c){
   const machines=c.machines||[];
-  return `<div class="agent-row" onclick="showAgentDetail('${c.agent_id}')">
+  const src=contactNameSource(c,c.discovered);
+  const isHex=src==='hex';
+  const meta=contactNameMetaHtml(c,c.discovered);
+  const btnLabel=isHex?'Name this contact':'Rename';
+  const btnAction=isHex?'name-contact':'rename-contact';
+  return `<div class="agent-row" data-agent-id="${esc(c.agent_id)}" data-name-source="${esc(src)}" onclick="showAgentDetail('${escJs(c.agent_id)}')">
     <span style="font-size:14px">&#129302;</span>
-    <div style="flex:1">
-      <div style="font-weight:500">${esc(agentDisplayName(c.agent_id,c,c.discovered))}</div>
+    <div style="flex:1;min-width:0">
+      <div class="agent-name-line" style="font-weight:500"><span>${esc(agentDisplayName(c.agent_id,c,c.discovered))}</span>${meta}</div>
       <div class="aid-short">${short(c.agent_id,12)}</div>
     </div>
+    <button type="button" class="ghost contact-name-btn" data-action="${btnAction}" data-agent-id="${esc(c.agent_id)}" onclick="event.stopPropagation();openRenameContactModal('${escJs(c.agent_id)}')">${btnLabel}</button>
     ${trustHtml(c.trust_level)}
-    <span class="id-type ${(c.identity_type||'').toLowerCase()}">${c.identity_type==='Pinned'?'&#128204; Pinned':c.identity_type||''}</span>
+    <span class="id-type ${(c.identity_type||'').toLowerCase()}">${c.identity_type==='Pinned'?'&#128204; Pinned':esc(c.identity_type||'')}</span>
     <span style="font-size:10px;color:var(--tx3)">${machines.length} machine${machines.length!==1?'s':''}</span>
   </div>`;
+}
+
+function openRenameContactModal(agentId){
+  const c=(S.get('contacts')||[]).find(x=>x.agent_id===agentId);
+  const d=(S.get('discovered')||[]).find(x=>x.agent_id===agentId);
+  const src=contactNameSource(c,d);
+  const isHex=src==='hex';
+  const current=agentDisplayName(agentId,c,d);
+  const prefill=(src==='user_label'||src==='legacy_label')
+    ?((c&&typeof c.label==='string'&&c.label.trim())||current)
+    :'';
+  const hint=contactNameHint(src);
+  const helperText=src==='legacy_label'
+    ?'Saved without provenance. Saving confirms it as your local label, or leave blank to clear it and fall back to derived names.'
+    :(src==='user_label'
+      ?'Leave blank to clear your label and fall back to derived names.'
+      :(isHex
+        ?'Saved locally only. Does not change trust, machines, or identity type.'
+        :'Currently shown as '+current+(hint?' ('+hint+')':'')+'. Saving sets your own local label.'));
+  showModal(`<h2>${isHex?'Name this contact':'Rename contact'}</h2>
+    <div class="aid-short" style="margin-bottom:8px">${esc(agentId)}</div>
+    <p style="font-size:12px;color:var(--tx2);margin-bottom:10px">${esc(helperText)}</p>
+    <input id="modal-contact-label" placeholder="${esc(isHex?'Enter a name':current)}" value="${esc(prefill)}" style="width:100%;margin-bottom:8px" onkeydown="if(event.key==='Enter')submitRenameContact('${escJs(agentId)}')">
+    <div id="modal-rename-error" style="display:none;color:var(--rd);font-size:12px;margin-bottom:8px"></div>
+    <div class="actions">
+      <button type="button" onclick="this.closest('.modal-overlay').remove()">Cancel</button>
+      <button type="button" class="pri" onclick="submitRenameContact('${escJs(agentId)}')">Save</button>
+    </div>`);
+  setTimeout(()=>{const inp=document.getElementById('modal-contact-label');if(inp)inp.focus()},50);
+}
+
+async function submitRenameContact(agentId){
+  const inp=document.getElementById('modal-contact-label');
+  const errEl=document.getElementById('modal-rename-error');
+  const raw=inp?inp.value:'';
+  const trimmed=String(raw||'').trim();
+  const c=(S.get('contacts')||[]).find(x=>x.agent_id===agentId);
+  const d=(S.get('discovered')||[]).find(x=>x.agent_id===agentId);
+  const src=contactNameSource(c,d);
+  const canClear=src==='user_label'||src==='legacy_label';
+  if(!canClear&&!trimmed){
+    if(errEl){errEl.textContent='Enter a name for this contact';errEl.style.display='block'}
+    return false;
+  }
+  if(errEl){errEl.textContent='';errEl.style.display='none'}
+  const ok=await saveContactLabel(agentId,trimmed);
+  if(ok){
+    const overlay=document.querySelector('.modal-overlay');
+    if(overlay)overlay.remove();
+  }
+  return ok;
+}
+
+async function saveContactLabel(agentId,rawLabel){
+  const label=String(rawLabel==null?'':rawLabel).trim();
+  // PATCH /contacts/:agent_id with {label} only; POST would rebuild the contact.
+  const r=await api('/contacts/'+encodeURIComponent(agentId),{method:'PATCH',body:JSON.stringify({label})});
+  if(!r||r.ok===false||r._http_ok===false){
+    const msg='Failed to save name: '+apiError(r);
+    const errEl=document.getElementById('modal-rename-error');
+    if(errEl){errEl.textContent=msg;errEl.style.display='block'}
+    else toast(msg,'error');
+    return false;
+  }
+  toast(label?'Contact name saved':'Contact label cleared','success');
+  await pollContacts();
+  if(S.get('detailType')==='agent'&&S.get('detailData')&&S.get('detailData').agentId===agentId){
+    await showAgentDetail(agentId);
+  }
+  return true;
 }
 
 async function importCard(){
@@ -7380,6 +7709,12 @@ function renderThreadPanel(el,data){
   const tclass=tnorm==='trusted'?'trusted':tnorm==='known'?'known':'unknown';
   const isSignedPub=currentSpaceConfidentiality==='signed_public'&&S.get('spaceId')===spaceId;
   const chan=isSignedPub?'general':(S.get('channel')||'general');
+  const parentOwn=!!parentMsg.own;
+  const parentUtcRecv=!parentOwn&&typeof parentMsg.received_at_utc==='string'?parentMsg.received_at_utc:'';
+  const parentUtcClaimed=!parentUtcRecv&&typeof parentMsg.sent_at_utc==='string'?parentMsg.sent_at_utc:'';
+  const parentUtcHtml=parentUtcRecv
+    ?`<span class="utc-ts" data-clock="received" title="Received (UTC)" style="font-size:10px;color:var(--tx3);margin-left:4px">${esc(parentUtcRecv)}</span>`
+    :(parentUtcClaimed?`<span class="utc-ts" data-clock="claimed" title="${parentOwn?'Sent (UTC)':'Sender claimed time (UTC)'}" style="font-size:10px;color:var(--tx3);margin-left:4px">${esc(parentUtcClaimed)}</span>`:'');
   el.innerHTML=`<div class="thread-panel">
     <div class="detail-header">
       <h3>Thread</h3>
@@ -7389,7 +7724,7 @@ function renderThreadPanel(el,data){
       <div class="meta" style="font-size:11px;color:var(--tx3);margin-bottom:4px">
         <span class="who ${tclass}" style="font-weight:600">${esc(parentMsg.sender_name||short(parentMsg.sender_id))}</span>
         ${trust?'<span class="trust trust-'+tnorm+'" style="font-size:8px;padding:0 4px">'+esc(formatTrust(trust))+'</span>':''}
-        <span>${fmtTime(parentMsg.timestamp)}</span>
+        <span>${fmtTime(parentMsg.timestamp)}</span>${parentUtcHtml}
       </div>
       <div style="font-size:13px">${esc(parentMsg.text||'')}</div>
     </div>
@@ -7508,6 +7843,9 @@ function renderAgentDetail(el,data){
   const trust=c?formatTrust(c.trust_level):'Unknown';
   const trustNorm=normalizeTrust(trust);
   const idType=c?c.identity_type:'Unknown';
+  const src=c?contactNameSource(c,d):'';
+  const isHex=src==='hex';
+  const metaHtml=c?contactNameMetaHtml(c,d):'';
   el.innerHTML=`<div class="detail-header">
     <h3>${esc(name)}</h3>
     <button class="detail-close" onclick="hideDetail()">&#10005;</button>
@@ -7516,9 +7854,13 @@ function renderAgentDetail(el,data){
     <div style="text-align:center;margin-bottom:16px">
       <div style="font-size:32px;margin-bottom:8px">&#129302;</div>
       <div style="font:600 14px var(--sans)">${esc(name)}</div>
+      ${metaHtml?`<div class="agent-name-line" style="justify-content:center;margin:4px 0">${metaHtml}</div>`:''}
       <div style="margin:4px 0">${trustHtml(trust)}</div>
       <div class="aid" onclick="copyText('${aid}')" style="font-size:11px">${aid}</div>
-      ${trustNorm!=='blocked'?`<button class="pri" style="margin-top:8px" onclick="hideDetail();navigateDm('${aid}')" title="Open a direct message with this agent">&#9993; Message</button>`:''}
+      <div class="row" style="justify-content:center;margin-top:8px">
+        ${trustNorm!=='blocked'?`<button class="pri" onclick="hideDetail();navigateDm('${aid}')" title="Open a direct message with this agent">&#9993; Message</button>`:''}
+        ${c?`<button type="button" class="contact-name-btn" data-action="${isHex?'name-contact':'rename-contact'}" data-agent-id="${esc(aid)}" onclick="openRenameContactModal('${escJs(aid)}')">${isHex?'Name this contact':'Rename'}</button>`:''}
+      </div>
     </div>
     <h3>Identity Type</h3>
     <div class="card mb">
@@ -8707,7 +9049,7 @@ async function importCardModal(){
 /* ═══════════════════════════════════════════════════════════════════
    JS SECTION 15: GOSSIP MESSAGE HANDLER
    ═══════════════════════════════════════════════════════════════════ */
-function applySpaceChannelPayload(groupId,chanName,topic,origin,payload){
+function applySpaceChannelPayload(groupId,chanName,topic,origin,payload,receivedAtUtc){
   const data=fromMsgV1(payload);
   if(!data)return;
   const chatKey=groupId+'_'+chanName;
@@ -8735,7 +9077,8 @@ function applySpaceChannelPayload(groupId,chanName,topic,origin,payload){
     const safeId=isSafeRemoteId(data.id)?data.id:generateMsgId();
     const safeQuoteId=isSafeRemoteId(data.quote_id)?data.quote_id:'';
     const knownName=resolveKnownSenderName(groupId,origin);
-    const msg={...data,id:safeId,quote_id:safeQuoteId,...replyQuote(chatKey,data.reply_to),timestamp:chatTimestamp(data,Date.now()),sender_id:origin,sender_name:knownName||data.sender_name||short(origin),own:false,channel:chanName};
+    const ts=chatTimestamp(data,Date.now());
+    const msg={...stripPeerClockFields(data),id:safeId,quote_id:safeQuoteId,...replyQuote(chatKey,data.reply_to),timestamp:ts,received_at_utc:receivedAtUtc||'',sent_at_utc:'',sender_id:origin,sender_name:knownName||data.sender_name||short(origin),own:false,channel:chanName};
     addChatMsg(chatKey,msg);
     if(isMentioned(data.text)){
       toast((msg.sender_name||short(origin))+' mentioned you in #'+chanName,'info');
@@ -8752,7 +9095,7 @@ async function unwrapSpaceGossip(groupId,data){
   return data;
 }
 
-async function onGossipMessage(topic,origin,data){
+async function onGossipMessage(topic,origin,data,receivedAtUtc){
   if(!data)return;
   const sid=S.get('spaceId');
   const chan=S.get('channel')||'general';
@@ -8770,7 +9113,8 @@ async function onGossipMessage(topic,origin,data){
   // SignedPublic push path. Always pinned to #general.
   if(signedPublicTopic && topic===signedPublicTopic && data.signature){
     const targetSid=signedPublicSpaceId||sid;
-    const {dedupKey,msg}=normalizeSignedPublicMsg(targetSid,data);
+    const {msg_id:_mi,...cleanData}=stripPeerClockFields(data);
+    const {dedupKey,msg}=normalizeSignedPublicMsg(targetSid,cleanData,{fromGossip:true,receivedAtUtc:receivedAtUtc||''});
     if(!signedPublicSeen.has(dedupKey)){
       signedPublicSeen.add(dedupKey);
       signedPublicIdByKey.set(dedupKey,msg.id);
@@ -8799,7 +9143,7 @@ async function onGossipMessage(topic,origin,data){
     if(threadId&&isSafeRemoteId(threadId)&&payload&&payload.text){
       const safeId=isSafeRemoteId(payload.id)?payload.id:generateMsgId();
       const knownName=match?resolveKnownSenderName(match.group_id,origin):'';
-      addThreadReply(threadId,{...payload,id:safeId,timestamp:chatTimestamp(payload,Date.now()),sender_id:origin,sender_name:knownName||payload.sender_name||short(origin),own:false});
+      addThreadReply(threadId,{...stripPeerClockFields(payload),id:safeId,timestamp:chatTimestamp(payload,Date.now()),received_at_utc:receivedAtUtc||'',sent_at_utc:'',sender_id:origin,sender_name:knownName||payload.sender_name||short(origin),own:false});
     }
     return;
   }
@@ -8815,7 +9159,7 @@ async function onGossipMessage(topic,origin,data){
     if(match){
       if(isSignedPublicSpace(match))return;
       const payload=await unwrapSpaceGossip(match.group_id,data);
-      if(payload)applySpaceChannelPayload(match.group_id,chanName,topic,origin,payload);
+      if(payload)applySpaceChannelPayload(match.group_id,chanName,topic,origin,payload,receivedAtUtc);
     }
     return;
   }
@@ -8824,7 +9168,7 @@ async function onGossipMessage(topic,origin,data){
   if(topic===spaceChatTopic&&sid){
     if(isSignedPublicSpace(sid))return;
     const payload=await unwrapSpaceGossip(sid,data);
-    if(payload)applySpaceChannelPayload(sid,chan,topic,origin,payload);
+    if(payload)applySpaceChannelPayload(sid,chan,topic,origin,payload,receivedAtUtc);
     return;
   }
 
@@ -8867,6 +9211,10 @@ async function pollContacts(){
     S.set('contacts',c.contacts);
     renderSidebar();
     if(S.get('view')==='people')renderPeopleList();
+    if(S.get('view')==='dm'&&S.get('dmTarget')){
+      const dmHdr=document.getElementById('dm-header');
+      if(dmHdr)dmHdr.innerHTML=dmHeaderInnerHtml(S.get('dmTarget'));
+    }
     return;
   }
   return false;
@@ -8914,7 +9262,8 @@ async function checkNewMachines(){
           m.machines.forEach(machine=>{
             if(machine&&machine.machine_id&&!known.includes(machine.machine_id)){
               if(known.length>0){
-                toast((c.label||short(c.agent_id))+' seen on new machine: '+short(machine.machine_id,8),'warning');
+                const disc=(S.get('discovered')||[]).find(d=>d.agent_id===c.agent_id);
+                toast(agentDisplayName(c.agent_id,c,disc)+' seen on new machine: '+short(machine.machine_id,8),'warning');
               }
               known.push(machine.machine_id);
               contactChanged=true;

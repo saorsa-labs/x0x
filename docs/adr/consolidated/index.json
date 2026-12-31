@@ -40,14 +40,14 @@
       "revision": 1,
       "path": "A05-r01-connectivity-discovery-and-names.md",
       "title": "Connectivity Discovery and Names",
-      "sha256": "33820c01c1cb56d8bfee87fa34e3b433df7645d2bcfb707a8471be30e3acf0d0"
+      "sha256": "9370efac223a306183e982c8914ec64efeba52552c50603ad8fd304872c4c892"
     },
     {
       "id": "A06",
       "revision": 1,
       "path": "A06-r01-gossip-relay-roles-and-resource-limits.md",
       "title": "Gossip Relay Roles and Resource Limits",
-      "sha256": "97a8ca3fc5559fa586874e6fde62cc09baa2ebe11e9e396a3ecf315bb1bb6671"
+      "sha256": "ad2dc2dc07580f3fd44d8eb3b4bcabd3385fd64b54b2e1607818a96ddb0730f5"
     },
     {
       "id": "A07",
@@ -82,7 +82,7 @@
       "revision": 1,
       "path": "A11-r01-local-api-applications-and-human-interface.md",
       "title": "Local API Applications and Human Interface",
-      "sha256": "ab391fe43baa353dc13096e48f39d1c259058636b334da46b8d78c2194268173"
+      "sha256": "4c2db11beda96c5f1b92e4f3f72b4b8dd43bc4bcb0dc034e371d201ec282306a"
     },
     {
       "id": "A12",
@@ -96,7 +96,7 @@
       "revision": 1,
       "path": "A13-r01-voice-and-video.md",
       "title": "Voice and Video",
-      "sha256": "f8fe131c3cae70cc37cf3333b3d65ae16784a2dac18fd99eb97f4daddf0bbcf6"
+      "sha256": "1e7c8d716ad23bf6a4e57f863156ee205e734dfe3733d6103530fd84b9b7117d"
     },
     {
       "id": "A14",

@@ -383,7 +383,7 @@ Status: **GA** = working as specified · **caveat #N** = open issue, see [Operat
 | Capability | REST | CLI | Status |
 |---|---|---|---|
 | Gossip pub/sub + SSE | `/publish` `/subscribe` `/events` | `x0x publish/subscribe/events` | GA |
-| Live push (WebSocket) | `/ws` `/ws/direct` | — | GA (riders 403; `?token=` session-only) |
+| Live push (WebSocket) | `/ws` `/ws/direct` `/ws/webrtc` | `x0x ws webrtc <PEER> [--type data]` | GA (riders 403; `?token=` session-only; `/ws/webrtc` durable owner only, raw binary data lane) |
 | Outbound webhook push | `[[notify.webhook]]` · `/diagnostics/webhooks` | `x0x diagnostics webhooks` | GA (opt-in, HTTPS + HMAC-SHA256) |
 | Direct messages (durable ACK) | `/direct/send` `/direct/events` | `x0x direct send/events` | GA |
 | Identity + names | `/profile` `/agent` `/announce` | `x0x profile set` `agent` | GA |

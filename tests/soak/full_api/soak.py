@@ -187,7 +187,7 @@ def wait_health(n, secs=60):
         time.sleep(1)
     return False
 
-STATE = {"groups": {}, "store": None, "task_list": None, "restarted": set()}
+STATE = {"groups": {}, "store": None, "task_list": None, "mls_group": None, "restarted": set()}
 CAPS = {}
 
 def discover_capabilities():
@@ -610,7 +610,7 @@ def groups_flow():
         record("POST /groups/:id/open-join", st in (200, 202, 400, 403, 409), b, st, short(xj), "exercised")
     # group stores
     st, gsj = check("POST /groups/:id/stores", a, "POST", g + "/stores", {"name": "soak"}, expect=(200, 201, 409))
-    sid = find_key(gsj, "store_id", "topic", "id")
+    sid = find_key(gsj, "id", "topic", "store_id")
     if sid:
         q = urllib.parse.quote(str(sid), safe="")
         check("GET /groups/:id/stores/:app/legacy-imports", a, "GET", f"{g}/stores/wiki/legacy-imports", expect=(200, 404))
@@ -618,6 +618,8 @@ def groups_flow():
         record("GET /groups/:id/stores/:app/legacy-imports/:source_id", st in (200, 400, 404, 409), a, st, short(xj), "exercised (unknown source id; 409 = no legacy manifest binding)")
         st, xj, _ = req(a, "POST", f"{g}/stores/wiki/legacy-imports/none", {"source_digest": "0" * 64, "idempotency_key": f"soak-{CYCLE}"})
         record("POST /groups/:id/stores/:app/legacy-imports/:source_id", st in (200, 201, 400, 404, 409), a, st, short(xj), "exercised")
+        if CAPS.get("delete_store"):
+            req(a, "DELETE", f"/stores/{q}")
     # leave / remove
     check("DELETE /groups/:id/members/:agent_id", a, "DELETE", f"{g}/members/{C}", expect=(200, 204, 400, 404, 409))
     member_leaves(gid, b, a, "soak-main")
@@ -728,6 +730,9 @@ def stores_files_flow():
     record("DELETE /files/requests/:id", st in (400, 404), b, st, short(xj), "negative unknown request")
     try: os.remove(fp)
     except Exception: pass
+    if OBJECT_MODE == "fresh" and CAPS.get("delete_store"):
+        for node in (b, a):
+            req(node, "DELETE", f"/stores/{q}")
 
 def grant_check(route_key, node, path, body):
     st, js, dt = req(node, "POST", path, body, timeout=DAEMON_WAIT_TIMEOUT_S)
@@ -767,6 +772,8 @@ def misc_flow():
             check("PATCH /task-lists/:id/tasks/:tid", a, "PATCH", f"/task-lists/{tlq}/tasks/{tid}", {"action": "claim"}, expect=(200, 400, 409))
         else:
             record("PATCH /task-lists/:id/tasks/:tid", False, a, st, "no task id: " + short(aj), "setup")
+        if OBJECT_MODE == "fresh" and CAPS.get("delete_task_list"):
+            req(a, "DELETE", f"/task-lists/{tlq}")
     else:
         record("GET /task-lists/:id/tasks", False, a, st, "no list id", "setup")
         record("POST /task-lists/:id/tasks", False, a, st, "no list id", "setup")
@@ -782,9 +789,13 @@ def misc_flow():
             record("DELETE /task-lists/:id", False, a, st, "no list id: " + short(tj), "setup")
     else:
         skip("DELETE /task-lists/:id", a, "route absent on this build")
-    # legacy MLS
-    st, mj = check("POST /mls/groups", a, "POST", "/mls/groups", {}, expect=(200, 201))
-    mid = find_key(mj, "group_id", "id")
+    # legacy MLS (no DELETE /mls/groups/:id route, so reuse the first created group)
+    mid = STATE["mls_group"]
+    if not mid:
+        st, mj = check("POST /mls/groups", a, "POST", "/mls/groups", {}, expect=(200, 201))
+        mid = find_key(mj, "group_id", "id")
+        if st in (200, 201) and mid:
+            STATE["mls_group"] = mid
     if mid:
         check("GET /mls/groups/:id", a, "GET", f"/mls/groups/{mid}")
         check("POST /mls/groups/:id/members", a, "POST", f"/mls/groups/{mid}/members", {"agent_id": B}, expect=(200, 201, 400, 409, 410))

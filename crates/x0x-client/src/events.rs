@@ -20,6 +20,7 @@
 //! ```
 
 use crate::http::build_http_client;
+use crate::local_transport::{local_socket_error_in, Transport, TransportError};
 #[cfg(feature = "rider")]
 use crate::rider::{RiderClient, RiderEventsHttpError};
 use anyhow::{bail, Context as _, Result};
@@ -225,6 +226,12 @@ pub struct GossipMessageEvent {
     pub verified: bool,
     #[serde(default)]
     pub trust_level: Option<String>,
+    /// Local daemon arrival time (Unix ms), when stamped by the daemon.
+    #[serde(default)]
+    pub received_at: Option<u64>,
+    /// RFC 3339 UTC millisecond representation of `received_at`.
+    #[serde(default)]
+    pub received_at_utc: Option<String>,
 }
 
 /// Payload of `direct_message` and `history_direct_message`.
@@ -237,6 +244,9 @@ pub struct DirectMessageEvent {
     #[serde(default)]
     pub content_type: Option<String>,
     pub received_at: u64,
+    /// RFC 3339 UTC millisecond representation of `received_at`.
+    #[serde(default)]
+    pub received_at_utc: Option<String>,
     #[serde(default)]
     pub verified: bool,
     #[serde(default)]
@@ -376,7 +386,7 @@ pub struct ExecCompletedEvent {
 }
 
 enum Decoded {
-    Event(DaemonEvent),
+    Event(Box<DaemonEvent>),
     Lagged(String),
 }
 
@@ -417,10 +427,12 @@ fn decode(event_type: String, data: &str) -> Decoded {
         "owner.synced" => typed(&data, DaemonEvent::OwnerSynced),
         "system.network_resume" => typed(&data, DaemonEvent::NetworkResume),
         "exec.completed" => typed(&data, DaemonEvent::ExecCompleted),
-        "inbox" => return Decoded::Event(DaemonEvent::Inbox(data)),
+        "inbox" => return Decoded::Event(Box::new(DaemonEvent::Inbox(data))),
         _ => None,
     };
-    Decoded::Event(known.unwrap_or(DaemonEvent::Other { event_type, data }))
+    Decoded::Event(Box::new(
+        known.unwrap_or(DaemonEvent::Other { event_type, data }),
+    ))
 }
 
 /// A refusal that a retry cannot change.
@@ -440,10 +452,11 @@ fn is_permanent(status: u16) -> bool {
 }
 
 pub(crate) struct DaemonSource {
-    http: reqwest::Client,
+    transport: Transport,
     base_url: String,
-    /// The instance's port file. A restarted daemon can have a new port.
-    port_file: Option<PathBuf>,
+    /// The instance's data directory. A restarted daemon can update `api.port`
+    /// (for the `Host` header) and rebind `api.sock`.
+    instance_dir: Option<PathBuf>,
     path: String,
     headers: reqwest::header::HeaderMap,
 }
@@ -451,7 +464,7 @@ pub(crate) struct DaemonSource {
 impl DaemonSource {
     pub(crate) fn new(
         base_url: String,
-        port_file: Option<PathBuf>,
+        instance_dir: Option<PathBuf>,
         path: String,
         headers: reqwest::header::HeaderMap,
     ) -> Result<Self> {
@@ -462,10 +475,14 @@ impl DaemonSource {
                 .tcp_keepalive(TCP_KEEPALIVE),
         )
         .context("failed to create HTTP client")?;
+        let transport = match instance_dir.clone() {
+            Some(dir) => Transport::local(http, dir, CONNECT_TIMEOUT, None),
+            None => Transport::tcp(http, None),
+        };
         Ok(Self {
-            http,
+            transport,
             base_url,
-            port_file,
+            instance_dir,
             path,
             headers,
         })
@@ -473,24 +490,48 @@ impl DaemonSource {
 
     async fn open(&mut self) -> Result<reqwest::Response> {
         if let Some(addr) = self
-            .port_file
+            .instance_dir
             .as_ref()
-            .and_then(|file| std::fs::read_to_string(file).ok())
+            .and_then(|dir| std::fs::read_to_string(dir.join("api.port")).ok())
         {
             let addr = addr.trim();
             if !addr.is_empty() {
-                self.base_url = format!("http://{addr}");
+                self.base_url = if addr.starts_with("http://") || addr.starts_with("https://") {
+                    addr.to_string()
+                } else {
+                    format!("http://{addr}")
+                };
             }
         }
+        let req_base = self.transport.request_base_url(&self.base_url);
         let request = self
-            .http
-            .get(format!("{}{}", self.base_url, self.path))
-            .headers(self.headers.clone())
-            .send();
-        let resp = tokio::time::timeout(OPEN_TIMEOUT, request)
+            .transport
+            .http()
+            .get(format!("{}{}", req_base, self.path))
+            .headers(self.headers.clone());
+        let resp = match self
+            .transport
+            .send_head_timeout(&self.base_url, request, Some(OPEN_TIMEOUT))
             .await
-            .context("the daemon did not answer the stream request")?
-            .context("request failed")?;
+        {
+            Ok(resp) => resp,
+            Err(TransportError::LocalSocket(lse)) if !lse.is_retryable() => {
+                return Err(Refused(anyhow::Error::new(lse)).into());
+            }
+            Err(TransportError::LocalSocket(lse)) => return Err(anyhow::Error::new(lse)),
+            Err(TransportError::InvalidRequest(msg)) => {
+                return Err(Refused(anyhow::anyhow!("{msg}")).into());
+            }
+            Err(TransportError::Timeout) => {
+                return Err(anyhow::anyhow!(
+                    "the daemon did not answer the stream request"
+                ));
+            }
+            Err(TransportError::Reqwest(re)) => {
+                return Err(anyhow::Error::new(re).context("request failed"));
+            }
+            Err(err) => return Err(anyhow::Error::new(err).context("request failed")),
+        };
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -522,10 +563,12 @@ impl RiderSource {
         .await
         .context("the daemon did not answer the stream request")?;
         opened.map_err(|error| {
-            let permanent = error
+            let permanent_http = error
                 .downcast_ref::<RiderEventsHttpError>()
                 .is_some_and(|e| is_permanent(e.status_code()));
-            if permanent {
+            let permanent_socket =
+                local_socket_error_in(&error).is_some_and(|lse| !lse.is_retryable());
+            if permanent_http || permanent_socket {
                 Refused(error).into()
             } else {
                 error
@@ -535,7 +578,7 @@ impl RiderSource {
 }
 
 enum Source {
-    Daemon(DaemonSource),
+    Daemon(Box<DaemonSource>),
     #[cfg(feature = "rider")]
     Rider(Box<RiderSource>),
 }
@@ -601,7 +644,7 @@ impl std::fmt::Debug for EventStream {
 
 impl EventStream {
     pub(crate) async fn connect(source: DaemonSource) -> Result<Self> {
-        Self::open(Source::Daemon(source)).await
+        Self::open(Source::Daemon(Box::new(source))).await
     }
 
     #[cfg(feature = "rider")]
@@ -707,7 +750,7 @@ impl EventStream {
                     .push_back(StreamItem::Resync(Resync::Lagged { stream }));
                 return;
             }
-            Decoded::Event(event) => event,
+            Decoded::Event(event) => *event,
         };
         if let DaemonEvent::DirectMessage(DirectMessageEvent {
             msg_id: Some(msg_id),
@@ -743,5 +786,58 @@ impl SeenIds {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod xx318_tests {
+    use super::*;
+
+    #[test]
+    fn event_structs_deserialize_with_and_without_utc_fields() {
+        let dm_with = serde_json::from_value::<DirectMessageEvent>(serde_json::json!({
+            "sender": "aa",
+            "machine_id": "bb",
+            "payload": "aGk=",
+            "received_at": 1_798_645_440_123_u64,
+            "received_at_utc": "2026-12-30T15:44:00.123Z",
+            "verified": true,
+        }))
+        .expect("dm with utc");
+        assert_eq!(dm_with.received_at, 1_798_645_440_123);
+        assert_eq!(
+            dm_with.received_at_utc.as_deref(),
+            Some("2026-12-30T15:44:00.123Z")
+        );
+
+        let dm_legacy = serde_json::from_value::<DirectMessageEvent>(serde_json::json!({
+            "sender": "aa",
+            "machine_id": "bb",
+            "payload": "aGk=",
+            "received_at": 1_798_645_440_123_u64,
+        }))
+        .expect("legacy dm without utc");
+        assert_eq!(dm_legacy.received_at_utc, None);
+
+        let gossip_with = serde_json::from_value::<GossipMessageEvent>(serde_json::json!({
+            "topic": "updates",
+            "payload": "aGk=",
+            "received_at": 1_798_645_440_123_u64,
+            "received_at_utc": "2026-12-30T15:44:00.123Z",
+        }))
+        .expect("gossip with utc");
+        assert_eq!(gossip_with.received_at, Some(1_798_645_440_123));
+        assert_eq!(
+            gossip_with.received_at_utc.as_deref(),
+            Some("2026-12-30T15:44:00.123Z")
+        );
+
+        let gossip_legacy = serde_json::from_value::<GossipMessageEvent>(serde_json::json!({
+            "topic": "updates",
+            "payload": "aGk=",
+        }))
+        .expect("legacy gossip without utc");
+        assert_eq!(gossip_legacy.received_at, None);
+        assert_eq!(gossip_legacy.received_at_utc, None);
     }
 }

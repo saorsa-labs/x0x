@@ -428,6 +428,13 @@ test-group = "quic-localhost"
 threads-required = 4
 slow-timeout = { period = "120s", terminate-after = 8 }
 
+# #2872: this build next to the pinned v0.73.0 daemon, on loopback.
+[[profile.default.overrides]]
+filter = "binary(group_roster_delivery_released)"
+test-group = "quic-localhost"
+threads-required = 4
+slow-timeout = { period = "120s", terminate-after = 8 }
+
 # ADR 0109 H-S3-home released-binary gate (#1571). The tests are
 # `#[ignore]` and run only in the `h-s3-home-released` CI job with
 # `--run-ignored ignored-only`. scripts/ci/prepare-released-h-s3-home.sh

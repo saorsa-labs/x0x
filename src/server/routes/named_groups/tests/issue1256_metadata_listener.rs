@@ -209,6 +209,7 @@ async fn self_removal_ban_and_group_deletion_stop_listener() -> Result<()> {
     for terminal in ["remove", "ban", "delete"] {
         let (state, _dir, parent) = fixture().await?;
         ensure_named_group_metadata_listener(Arc::clone(&state), GROUP).await;
+        let installed = token(&state).await;
         let local = hex::encode(state.agent.agent_id().as_bytes());
         let mut next = parent.clone();
         next.roster_revision += 1;
@@ -254,6 +255,36 @@ async fn self_removal_ban_and_group_deletion_stop_listener() -> Result<()> {
             },
         };
         publish(&state, &parent.metadata_topic, &event).await;
+        if terminal == "ban" {
+            // A08 #1366: a Banned seat keeps its metadata listener running so a
+            // subsequent MemberUnbanned / MemberRemoved / GroupDeleted arrives.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if state
+                        .named_groups
+                        .read()
+                        .await
+                        .get(GROUP)
+                        .is_some_and(|g| g.is_banned(&local))
+                    {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("ban apply records Banned seat");
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                token(&state).await,
+                installed,
+                "A08 #1366: banned member keeps the same live metadata listener"
+            );
+            stop_named_group_metadata_listener(&state, GROUP).await;
+            continue;
+        }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while state.group_metadata_tasks.read().await.contains_key(GROUP) {
                 tokio::task::yield_now().await;
@@ -264,10 +295,306 @@ async fn self_removal_ban_and_group_deletion_stop_listener() -> Result<()> {
         let groups = state.named_groups.read().await;
         match terminal {
             "remove" => assert!(!groups.contains_key(GROUP)),
-            "ban" => assert!(groups[GROUP].is_banned(&local)),
             _ => assert!(groups[GROUP].withdrawn),
         }
     }
+    Ok(())
+}
+
+fn sign_commit_with_keypair(
+    parent: &x0x::groups::GroupInfo,
+    scratch: &x0x::groups::GroupInfo,
+    keypair: &x0x::identity::AgentKeypair,
+    now_ms: u64,
+) -> x0x::groups::GroupStateCommit {
+    x0x::groups::GroupStateCommit::sign(
+        parent.stable_group_id().to_string(),
+        parent.state_revision.saturating_add(1),
+        Some(parent.state_hash.clone()),
+        x0x::groups::compute_roster_root(&scratch.members_v2),
+        x0x::groups::compute_policy_hash(&scratch.policy),
+        x0x::groups::compute_public_meta_hash(&scratch.public_meta()),
+        scratch.security_binding.clone(),
+        scratch.withdrawn,
+        now_ms,
+        keypair,
+    )
+    .expect("signed commit")
+}
+
+async fn public_open_admin_fixture(
+    plane: &str,
+    topic: &str,
+) -> Result<(
+    Arc<AppState>,
+    tempfile::TempDir,
+    x0x::identity::AgentKeypair,
+    x0x::groups::GroupInfo,
+)> {
+    let (state, dir) = networked_test_state(plane).await?;
+    let admin_kp = x0x::identity::AgentKeypair::generate()?;
+    let admin_hex = hex::encode(admin_kp.agent_id().as_bytes());
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let mut info = x0x::groups::GroupInfo::with_policy(
+        "ban-unban-remove".to_string(),
+        String::new(),
+        admin_kp.agent_id(),
+        GROUP.to_string(),
+        x0x::groups::GroupPolicyPreset::PublicOpen.to_policy(),
+    );
+    info.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
+        STABLE.to_string(),
+        admin_hex.clone(),
+        info.created_at,
+        String::new(),
+    ));
+    info.add_member(
+        local_hex,
+        x0x::groups::GroupRole::Member,
+        Some(admin_hex),
+        None,
+    );
+    info.metadata_topic = topic.to_string();
+    info.recompute_state_hash();
+    state
+        .named_groups
+        .write()
+        .await
+        .insert(GROUP.to_string(), info.clone());
+    Ok((state, dir, admin_kp, info))
+}
+
+async fn deliver_admin_event(
+    state: &Arc<AppState>,
+    topic: &str,
+    admin_kp: &x0x::identity::AgentKeypair,
+    event: &NamedGroupMetadataEvent,
+    seq: u8,
+) {
+    let pubsub = state.agent.pubsub().expect("pubsub");
+    let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+    let payload = bytes::Bytes::from(serde_json::to_vec(event).expect("event JSON"));
+    let delivered = pubsub
+        .deliver_terminal_local(
+            topic_id,
+            admin_kp.agent_id(),
+            admin_kp.public_key().as_bytes().to_vec(),
+            payload,
+            [seq; 32],
+        )
+        .await;
+    assert_eq!(
+        delivered,
+        crate::gossip::pubsub::TerminalLocalDelivery::Delivered(1),
+        "live metadata listener must receive event seq={seq}"
+    );
+}
+
+#[tokio::test]
+async fn banned_member_receives_unban_and_removal_without_restart() -> Result<()> {
+    let topic = "1256-ban-unban-remove-metadata";
+    let (state, _dir, admin_kp, parent) =
+        public_open_admin_fixture("1256-ban-unban-remove", topic).await?;
+    let admin_hex = hex::encode(admin_kp.agent_id().as_bytes());
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+
+    ensure_named_group_listeners(Arc::clone(&state), GROUP).await;
+    let installed = token(&state).await;
+    assert!(
+        state.public_message_tasks.read().await.contains_key(STABLE),
+        "precondition: SignedPublic group starts public-message listener"
+    );
+
+    // 1. Admin bans local member -> metadata listener stays alive (A08 #1366).
+    let mut banned = parent.clone();
+    banned.roster_revision += 1;
+    banned.ban_member(&local_hex, Some(admin_hex.clone()));
+    let ban_commit = sign_commit_with_keypair(&parent, &banned, &admin_kp, now_millis_u64());
+    banned.prev_state_hash = Some(parent.state_hash.clone());
+    banned.state_hash = ban_commit.state_hash.clone();
+    banned.state_revision = ban_commit.revision;
+    let ban_event = NamedGroupMetadataEvent::MemberBanned {
+        group_id: STABLE.to_string(),
+        revision: banned.roster_revision,
+        actor: admin_hex.clone(),
+        agent_id: local_hex.clone(),
+        secret_epoch: None,
+        treekem_commit_b64: None,
+        treekem_epoch: None,
+        commit: Some(ban_commit),
+        target_key_package_b64: None,
+    };
+    deliver_admin_event(&state, topic, &admin_kp, &ban_event, 1).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if state
+                .named_groups
+                .read()
+                .await
+                .get(GROUP)
+                .is_some_and(|g| g.is_banned(&local_hex))
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ban must apply");
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        token(&state).await,
+        installed,
+        "banned member must keep the same live metadata listener without restarting"
+    );
+
+    // 2. Admin unbans local member -> received on the same live listener.
+    let mut unbanned = banned.clone();
+    unbanned.roster_revision += 1;
+    unbanned.unban_member(&local_hex);
+    let unban_commit = sign_commit_with_keypair(&banned, &unbanned, &admin_kp, now_millis_u64());
+    unbanned.prev_state_hash = Some(banned.state_hash.clone());
+    unbanned.state_hash = unban_commit.state_hash.clone();
+    unbanned.state_revision = unban_commit.revision;
+    let unban_event = NamedGroupMetadataEvent::MemberUnbanned {
+        group_id: STABLE.to_string(),
+        revision: unbanned.roster_revision,
+        actor: admin_hex.clone(),
+        agent_id: local_hex.clone(),
+        commit: Some(unban_commit),
+    };
+    deliver_admin_event(&state, topic, &admin_kp, &unban_event, 2).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if state
+                .named_groups
+                .read()
+                .await
+                .get(GROUP)
+                .is_some_and(|g| g.has_active_member(&local_hex) && !g.is_banned(&local_hex))
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("unban must apply through the same listener without restart");
+    assert_eq!(token(&state).await, installed);
+
+    // 3. Admin removes local member -> tears down local group record and stops both listeners.
+    let mut removed = unbanned.clone();
+    removed.roster_revision += 1;
+    removed.remove_member(&local_hex, Some(admin_hex.clone()));
+    let remove_commit = sign_commit_with_keypair(&unbanned, &removed, &admin_kp, now_millis_u64());
+    let remove_event = NamedGroupMetadataEvent::MemberRemoved {
+        target_key_package_b64: None,
+        group_id: STABLE.to_string(),
+        revision: removed.roster_revision,
+        actor: admin_hex,
+        agent_id: local_hex,
+        secret_epoch: None,
+        treekem_commit_b64: None,
+        treekem_epoch: None,
+        commit: Some(remove_commit),
+    };
+    deliver_admin_event(&state, topic, &admin_kp, &remove_event, 3).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let group_gone = !state.named_groups.read().await.contains_key(GROUP);
+            let meta_gone = !state.group_metadata_tasks.read().await.contains_key(GROUP);
+            let pub_gone = !state.public_message_tasks.read().await.contains_key(STABLE);
+            if group_gone && meta_gone && pub_gone {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("MemberRemoved must remove local group and stop both listeners");
+    Ok(())
+}
+
+#[tokio::test]
+async fn banned_member_receives_group_deleted_and_stops_both_listeners() -> Result<()> {
+    let topic = "1256-ban-delete-metadata";
+    let (state, _dir, admin_kp, parent) =
+        public_open_admin_fixture("1256-ban-delete", topic).await?;
+    let admin_hex = hex::encode(admin_kp.agent_id().as_bytes());
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+
+    ensure_named_group_listeners(Arc::clone(&state), GROUP).await;
+    let installed = token(&state).await;
+    assert!(state.public_message_tasks.read().await.contains_key(STABLE));
+
+    let mut banned = parent.clone();
+    banned.roster_revision += 1;
+    banned.ban_member(&local_hex, Some(admin_hex.clone()));
+    let ban_commit = sign_commit_with_keypair(&parent, &banned, &admin_kp, now_millis_u64());
+    banned.prev_state_hash = Some(parent.state_hash.clone());
+    banned.state_hash = ban_commit.state_hash.clone();
+    banned.state_revision = ban_commit.revision;
+    let ban_event = NamedGroupMetadataEvent::MemberBanned {
+        group_id: STABLE.to_string(),
+        revision: banned.roster_revision,
+        actor: admin_hex.clone(),
+        agent_id: local_hex.clone(),
+        secret_epoch: None,
+        treekem_commit_b64: None,
+        treekem_epoch: None,
+        commit: Some(ban_commit),
+        target_key_package_b64: None,
+    };
+    deliver_admin_event(&state, topic, &admin_kp, &ban_event, 1).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if state
+                .named_groups
+                .read()
+                .await
+                .get(GROUP)
+                .is_some_and(|g| g.is_banned(&local_hex))
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("ban must apply");
+    assert_eq!(token(&state).await, installed);
+
+    let mut deleted = banned.clone();
+    deleted.roster_revision += 1;
+    deleted.withdrawn = true;
+    let delete_commit = sign_commit_with_keypair(&banned, &deleted, &admin_kp, now_millis_u64());
+    let delete_event = NamedGroupMetadataEvent::GroupDeleted {
+        group_id: STABLE.to_string(),
+        revision: deleted.roster_revision,
+        actor: admin_hex,
+        commit: Some(delete_commit),
+    };
+    deliver_admin_event(&state, topic, &admin_kp, &delete_event, 2).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let withdrawn = state
+                .named_groups
+                .read()
+                .await
+                .get(GROUP)
+                .is_some_and(|g| g.withdrawn);
+            let meta_gone = !state.group_metadata_tasks.read().await.contains_key(GROUP);
+            let pub_gone = !state.public_message_tasks.read().await.contains_key(STABLE);
+            if withdrawn && meta_gone && pub_gone {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("GroupDeleted must mark group withdrawn and stop both listeners");
     Ok(())
 }
 

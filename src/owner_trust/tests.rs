@@ -2214,3 +2214,183 @@ async fn same_owner_autolink_cached_same_owner_requires_attestation() {
             .await
     );
 }
+
+#[tokio::test]
+async fn own_machine_trust_eval_distinguishes_four_outcomes() {
+    let (owner, mut fix) = Fixture::same_owner().await;
+
+    // 1. Trusted: valid owner cert, authenticated binding, enrolled machine.
+    assert!(matches!(
+        fix.trust
+            .own_machine_trust_eval(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        OwnMachineOutcome::Trusted { .. }
+    ));
+
+    // 2. DefiniteNegative: no local owner or no device store.
+    let no_owner = OwnerTrust::new(None, AuthenticatedMachineBindings::default());
+    assert_eq!(
+        no_owner
+            .own_machine_trust_eval(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+    let no_devices = OwnerTrust::new(
+        Some(owner.user_id()),
+        AuthenticatedMachineBindings::default(),
+    );
+    assert_eq!(
+        no_devices
+            .own_machine_trust_eval(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+
+    // 3. DefiniteNegative: bound to another machine.
+    let other_machine = MachineKeypair::generate().expect("other machine");
+    assert_eq!(
+        fix.trust
+            .own_machine_trust_eval(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &other_machine.machine_id()
+            )
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+
+    // 4. DefiniteNegative: wrong-owner certificate.
+    let other_owner = UserKeypair::generate().expect("other owner");
+    let foreign_fix = Fixture::new(&owner, Some(&other_owner), None, Enrollment::Current).await;
+    assert_eq!(
+        foreign_fix
+            .trust
+            .own_machine_trust_eval(
+                &foreign_fix.cache,
+                &foreign_fix.revocations,
+                &foreign_fix.agent_id,
+                &foreign_fix.machine_id
+            )
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+
+    // 5. DefiniteNegative: expired certificate.
+    let expired_fix = Fixture::new(&owner, Some(&owner), Some(1), Enrollment::Current).await;
+    assert_eq!(
+        expired_fix
+            .trust
+            .own_machine_trust_eval(
+                &expired_fix.cache,
+                &expired_fix.revocations,
+                &expired_fix.agent_id,
+                &expired_fix.machine_id
+            )
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+
+    // 6. DefiniteNegative: unenrolled machine and revocation_resync_required.
+    let unenrolled_fix = Fixture::new(&owner, Some(&owner), None, Enrollment::None).await;
+    assert_eq!(
+        unenrolled_fix
+            .trust
+            .own_machine_trust_eval(
+                &unenrolled_fix.cache,
+                &unenrolled_fix.revocations,
+                &unenrolled_fix.agent_id,
+                &unenrolled_fix.machine_id
+            )
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+    *fix.revocations.write().await =
+        RevocationSet::quarantined_carrier(crate::revocation::REVOCATION_CARRIER_V1);
+    assert_eq!(
+        fix.trust
+            .own_machine_trust_eval(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+    *fix.revocations.write().await = RevocationSet::new();
+
+    // 7. Busy while evidence store is loading, Absent once loaded with no record.
+    fix.with_bindings(AuthenticatedMachineBindings::default());
+    fix.cache.write().await.clear();
+    let now_ms = unix_now_secs().saturating_mul(1000);
+    let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+        AgentId([0xAA; 32]),
+        fix.trust.clone(),
+        Arc::clone(&fix.revocations),
+    ));
+    policy.set_groups(Arc::new(|_| Some(true)));
+    let evidence_store = Arc::new(
+        crate::peer_evidence::PeerEvidenceStore::open(
+            fix._dir.path(),
+            crate::peer_evidence::EvidenceConfig::default(),
+            policy,
+            now_ms,
+        )
+        .expect("open evidence store"),
+    );
+    let (runtime, ready) =
+        crate::peer_evidence::EvidenceRuntime::loading_store_for_test(Arc::clone(&evidence_store));
+    fix.trust.install_evidence(&runtime);
+    assert_eq!(
+        fix.trust
+            .own_machine_trust_eval(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        OwnMachineOutcome::Busy
+    );
+    ready.cancel();
+    assert_eq!(
+        fix.trust
+            .own_machine_trust_eval(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        OwnMachineOutcome::Absent
+    );
+
+    // 8. DefiniteNegative: evidence exists for agent on a DIFFERENT machine,
+    //    or is suspended.
+    let moved_machine = MachineKeypair::generate().expect("moved machine");
+    let cert = AgentCertificate::issue(&owner, &fix.agent_kp).expect("cert");
+    let mut rec =
+        crate::peer_evidence::record_for_test(&fix.agent_kp, &moved_machine, now_ms, now_ms);
+    rec.certificate = Some(cert.to_storage_bytes().expect("cert bytes"));
+    evidence_store
+        .ingest(rec, crate::peer_evidence::IngestSource::Hello, now_ms)
+        .expect("ingest moved");
+    assert_eq!(
+        fix.trust
+            .own_machine_trust_eval(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+
+    // Suspended record for the same machine is also DefiniteNegative, not Absent.
+    let suspended_agent = AgentKeypair::generate().expect("suspended agent");
+    let suspended_cert = AgentCertificate::issue(&owner, &suspended_agent).expect("cert");
+    let mut suspended_rec =
+        crate::peer_evidence::record_for_test(&suspended_agent, &fix.machine_kp, now_ms, now_ms);
+    suspended_rec.certificate = Some(suspended_cert.to_storage_bytes().expect("cert bytes"));
+    evidence_store
+        .ingest(
+            suspended_rec,
+            crate::peer_evidence::IngestSource::Hello,
+            now_ms,
+        )
+        .expect("ingest suspended");
+    evidence_store.suspend_for_test(suspended_agent.agent_id());
+    assert_eq!(
+        fix.trust
+            .own_machine_trust_eval(
+                &fix.cache,
+                &fix.revocations,
+                &suspended_agent.agent_id(),
+                &fix.machine_id
+            )
+            .await,
+        OwnMachineOutcome::DefiniteNegative
+    );
+}

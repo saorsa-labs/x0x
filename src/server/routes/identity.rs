@@ -1182,18 +1182,31 @@ pub(in crate::server) async fn import_agent_card(
         };
 
         // The peer chose `display_name`, so it never replaces a label the
-        // local user set and is never recorded as one.
+        // local user set and is never recorded as one. When the card writes
+        // the label, record card provenance so it is distinguished from
+        // legacy pre-provenance labels (#2977).
         let local_label = store.local_label(&agent_id).map(str::to_string);
         let label_is_local = local_label.is_some();
+        let card_label = if label_is_local {
+            None
+        } else {
+            x0x::contacts::validate_contact_label(&card.display_name)
+                .ok()
+                .flatten()
+        };
+        let label_is_card = if label_is_local {
+            false
+        } else if card_label.is_some() {
+            true
+        } else {
+            existing.as_ref().is_some_and(|c| c.label.is_some()) && store.is_card_label(&agent_id)
+        };
         let contact = x0x::contacts::Contact {
             agent_id,
             trust_level: eff,
-            label: local_label.or_else(|| {
-                x0x::contacts::validate_contact_label(&card.display_name)
-                    .ok()
-                    .flatten()
-                    .or_else(|| existing.as_ref().and_then(|c| c.label.clone()))
-            }),
+            label: local_label
+                .or(card_label)
+                .or_else(|| existing.as_ref().and_then(|c| c.label.clone())),
             // Preserve provenance from any prior add.
             added_at: existing.as_ref().map_or(now, |c| c.added_at),
             last_seen: existing.as_ref().and_then(|c| c.last_seen),
@@ -1208,6 +1221,8 @@ pub(in crate::server) async fn import_agent_card(
         store.set_card_time(&agent_id, card.created_at);
         if label_is_local {
             store.add_with_local_label(contact);
+        } else if label_is_card {
+            store.add_with_card_label(contact);
         } else {
             store.add(contact);
         }
@@ -1284,6 +1299,8 @@ pub(in crate::server) async fn import_agent_card(
         // contact too, as the other contact routes do, so that a restart
         // does not forget which machine this contact was imported with.
         super::contacts::seed_contact_machine(&state, agent_id).await;
+    } else {
+        state.agent.seed_contact_name(&agent_id).await;
     }
 
     // ADR-0023 §4: agent cards are Replaceable — latest per agent id,

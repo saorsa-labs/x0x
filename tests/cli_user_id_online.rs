@@ -3,10 +3,36 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+#[cfg(unix)]
+fn short_home() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("x0x")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|_| tempfile::tempdir().expect("home"));
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 home");
+    dir
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(path: &Path) {
+    std::fs::create_dir_all(path).expect("data dir");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 data dir");
+}
 
 fn run_x0x(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_x0x"))
@@ -23,6 +49,7 @@ fn run_x0x(home: &Path, args: &[&str]) -> std::process::Output {
 }
 
 /// Data dirs the CLI may use for the default instance on this platform.
+#[cfg(unix)]
 fn candidate_data_dirs(home: &Path) -> Vec<PathBuf> {
     let mut v = vec![
         home.join("Library/Application Support/x0x"),
@@ -49,55 +76,67 @@ fn issue2416_cli_offline_create_writes_key_locally() {
     assert_eq!(json["restart_required"], false);
 }
 
-/// Serve one canned response per connection and record request lines.
-fn serve_mock(
-    listener: TcpListener,
+/// Serve one canned response per connection on a Unix socket and record request lines.
+#[cfg(unix)]
+fn serve_unix_mock(
+    home: &Path,
     status_line: &'static str,
     body: &'static str,
     hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            if req.starts_with("POST /agent/user-id") {
-                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+) {
+    for d in candidate_data_dirs(home) {
+        ensure_private_dir(&d);
+        let sock = d.join("api.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind unix mock");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let hits = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.starts_with("POST /agent/user-id") {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
             }
-            let resp = format!(
-                "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    })
+        });
+    }
 }
 
+#[cfg(unix)]
 fn install_port_file(home: &Path, addr: std::net::SocketAddr) -> bool {
     // Find where the CLI looks by checking candidates; write to all so the
     // platform-specific one is covered.
     for d in candidate_data_dirs(home) {
-        std::fs::create_dir_all(&d).expect("data dir");
+        ensure_private_dir(&d);
         std::fs::write(d.join("api.port"), format!("{addr}\n")).expect("port file");
         std::fs::write(d.join("api-token"), "test-token\n").expect("token");
     }
     true
 }
 
+#[cfg(unix)]
 #[test]
 fn issue2416_cli_online_create_uses_endpoint_and_reports_no_restart() {
-    let home = tempfile::tempdir().expect("home");
+    let home = short_home();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _h = serve_mock(
-        listener,
+    install_port_file(home.path(), addr);
+    serve_unix_mock(
+        home.path(),
         "201 Created",
         "{\"ok\":true,\"user_id\":\"ab\",\"created\":true,\"requires_restart\":false}",
         std::sync::Arc::clone(&hits),
     );
-    install_port_file(home.path(), addr);
+    let _keep_tcp = listener;
     let out = run_x0x(home.path(), &["--json", "user-id", "create"]);
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
@@ -118,14 +157,21 @@ fn issue2416_cli_online_create_uses_endpoint_and_reports_no_restart() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn issue2416_cli_online_older_daemon_404_falls_back_to_local_write() {
-    let home = tempfile::tempdir().expect("home");
+    let home = short_home();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _h = serve_mock(listener, "404 Not Found", "", std::sync::Arc::clone(&hits));
     install_port_file(home.path(), addr);
+    serve_unix_mock(
+        home.path(),
+        "404 Not Found",
+        "",
+        std::sync::Arc::clone(&hits),
+    );
+    let _keep_tcp = listener;
     let out = run_x0x(home.path(), &["--json", "user-id", "create"]);
     assert!(
         out.status.success(),
@@ -137,42 +183,54 @@ fn issue2416_cli_online_older_daemon_404_falls_back_to_local_write() {
     assert!(home.path().join(".x0x/user.key").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn issue2416_cli_online_daemon_refusal_is_reported_not_written_locally() {
-    let home = tempfile::tempdir().expect("home");
+    let home = short_home();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _h = serve_mock(
-        listener,
+    install_port_file(home.path(), addr);
+    serve_unix_mock(
+        home.path(),
         "409 Conflict",
         "{\"ok\":false,\"error\":\"owner_identity_mismatch\"}",
         std::sync::Arc::clone(&hits),
     );
-    install_port_file(home.path(), addr);
+    let _keep_tcp = listener;
     let out = run_x0x(home.path(), &["--json", "user-id", "create"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("owner_identity_mismatch"));
     assert!(!home.path().join(".x0x/user.key").exists());
 }
 
-/// Accept connections and close them without answering, so the CLI's
-/// request fails in transport while the port still counts as listening.
-fn serve_closing(listener: TcpListener) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            drop(stream);
-        }
-    })
+/// Accept connections on Unix socket and close them without answering, so the
+/// CLI's request fails in transport while the port still counts as listening.
+#[cfg(unix)]
+fn serve_unix_closing(home: &Path) {
+    for d in candidate_data_dirs(home) {
+        ensure_private_dir(&d);
+        let sock = d.join("api.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind unix closing");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn issue2416_cli_online_transport_failure_does_not_write_locally() {
-    let home = tempfile::tempdir().expect("home");
+    let home = short_home();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
-    let _h = serve_closing(listener);
     install_port_file(home.path(), addr);
+    serve_unix_closing(home.path());
+    let _keep_tcp = listener;
     let out = run_x0x(home.path(), &["--json", "user-id", "create"]);
     assert!(
         !out.status.success(),
@@ -223,18 +281,20 @@ fn issue2416_cli_dump_request_refuses_key_flags_and_writes_nothing() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn issue2416_cli_online_create_passes_on_a_required_restart() {
-    let home = tempfile::tempdir().expect("home");
+    let home = short_home();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
-    let _h = serve_mock(
-        listener,
+    install_port_file(home.path(), addr);
+    serve_unix_mock(
+        home.path(),
         "201 Created",
         "{\"ok\":true,\"user_id\":\"ab\",\"created\":true,\"requires_restart\":true}",
         std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     );
-    install_port_file(home.path(), addr);
+    let _keep_tcp = listener;
     let json = run_x0x(home.path(), &["--json", "user-id", "create"]);
     let json = String::from_utf8_lossy(&json.stdout).to_string();
     assert!(json.contains("\"restart_required\": true"), "{json}");
@@ -244,54 +304,64 @@ fn issue2416_cli_online_create_passes_on_a_required_restart() {
     assert!(!text.contains("no restart is needed"), "{text}");
 }
 
-/// Mock that records the body of each POST /agent/user-id.
-fn serve_mock_recording(
-    listener: TcpListener,
+/// Mock that records the body of each POST /agent/user-id over the Unix socket.
+#[cfg(unix)]
+fn serve_unix_mock_recording(
+    home: &Path,
     status_line: &'static str,
     body: &'static str,
     bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&buf).to_string();
-                if let Some(idx) = text.find("\r\n\r\n") {
-                    let len = text[..idx]
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if buf.len() >= idx + 4 + len {
+) {
+    for d in candidate_data_dirs(home) {
+        ensure_private_dir(&d);
+        let sock = d.join("api.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind unix recording");
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let bodies = std::sync::Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
                         break;
                     }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(idx) = text.find("\r\n\r\n") {
+                        let len = text[..idx]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= idx + 4 + len {
+                            break;
+                        }
+                    }
                 }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if text.starts_with("POST /agent/user-id") {
+                    let b = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string());
+                    bodies.lock().expect("bodies").push(b.unwrap_or_default());
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
             }
-            let text = String::from_utf8_lossy(&buf).to_string();
-            if text.starts_with("POST /agent/user-id") {
-                let b = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string());
-                bodies.lock().expect("bodies").push(b.unwrap_or_default());
-            }
-            let resp = format!(
-                "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-        }
-    })
+        });
+    }
 }
 
+#[cfg(unix)]
 fn run_x0x_with_stdin(home: &Path, args: &[&str], stdin_text: &str) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_x0x"))
         .args(args)
@@ -313,19 +383,21 @@ fn run_x0x_with_stdin(home: &Path, args: &[&str], stdin_text: &str) -> std::proc
     child.wait_with_output().expect("wait x0x")
 }
 
+#[cfg(unix)]
 #[test]
 fn issue2416_cli_online_from_seed_stdin_uses_endpoint_and_sends_seed() {
-    let home = tempfile::tempdir().expect("home");
+    let home = short_home();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _h = serve_mock_recording(
-        listener,
+    install_port_file(home.path(), addr);
+    serve_unix_mock_recording(
+        home.path(),
         "201 Created",
         "{\"ok\":true,\"user_id\":\"ab\",\"created\":true,\"requires_restart\":false}",
         std::sync::Arc::clone(&bodies),
     );
-    install_port_file(home.path(), addr);
+    let _keep_tcp = listener;
     let seed = "5a".repeat(32);
     let out = run_x0x_with_stdin(
         home.path(),
@@ -348,19 +420,21 @@ fn issue2416_cli_online_from_seed_stdin_uses_endpoint_and_sends_seed() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn issue2416_cli_online_from_seed_stdin_404_falls_back_with_same_seed() {
-    let home = tempfile::tempdir().expect("home");
+    let home = short_home();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _h = serve_mock_recording(
-        listener,
+    install_port_file(home.path(), addr);
+    serve_unix_mock_recording(
+        home.path(),
         "404 Not Found",
         "",
         std::sync::Arc::clone(&bodies),
     );
-    install_port_file(home.path(), addr);
+    let _keep_tcp = listener;
     let seed = "6b".repeat(32);
     let out = run_x0x_with_stdin(
         home.path(),

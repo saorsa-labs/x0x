@@ -2,10 +2,11 @@
 
 Complete REST and WebSocket reference for the `x0xd` daemon and the matching `x0x` CLI.
 
-- Default daemon base URL: `http://127.0.0.1:12700`
-- Override from the CLI with: `x0x --api 127.0.0.1:12700 ...`
-- Named instances use their own auto-discovered local API port: `x0x --name alice ...`
-- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; takes precedence over `--name` for the data directory path, selects `api.port` and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor, home-directory, machine-wide, and destructive commands — `start`, `stop --for-good`, `restart`, `autostart`, `instances`, `purge`, `uninstall`, `owner unlink`, `identity rebuild-revocation-store`, `service`, `ai`, `plugin`, and `voice` — refuse `--data-dir`; static read-only inspection commands such as `routes` and `tree` do not access a data directory)
+- Local CLI, `x0x mcp`, `x0x harness`, and `x0x_client::Client` (`Instance::Default` / `Instance::Named`) transport: per-instance `0600` Unix domain socket (`<data_dir>/api.sock`) on macOS/Linux, or owner-DACL named pipe (`\\.\pipe\x0x-api-<32 hex>`) on Windows. Requests over the local socket/pipe still require the bearer token as defence in depth and count as loopback for `/health` detail, `POST /agent/user-id`, and browser pairing.
+- Loopback HTTP TCP listener (for browsers, scripts, and explicit `--api`): default `http://127.0.0.1:12700`, written to `<data_dir>/api.port`.
+- Override from the CLI to use TCP explicitly with: `x0x --api 127.0.0.1:12700 ...` (never reads the local `api-token` file; pass `X0X_API_TOKEN`)
+- Named instances use their own derived local socket/pipe (and `api.port`): `x0x --name alice ...`
+- Override the daemon data directory from the CLI with: `x0x --data-dir /path/to/data ...` (global flag; takes precedence over `--name` for the data directory path, selects `api.sock`/pipe, `api.port`, and `api-token` ahead of the platform default without moving identity files under `X0X_HOME`, and takes precedence `--data-dir` > `X0X_HOME` > platform default for local data paths `harnesses/`, `named_groups.json`, and `aliases.json`; supervisor, home-directory, machine-wide, and destructive commands — `start`, `stop --for-good`, `restart`, `autostart`, `instances`, `purge`, `uninstall`, `owner unlink`, `identity rebuild-revocation-store`, `service`, `ai`, `plugin`, and `voice` — refuse `--data-dir`; static read-only inspection commands such as `routes` and `tree` do not access a data directory). Ordinary CLI commands do not read `data_dir` from `config.toml`; pass `--data-dir` when using a custom configured directory (stop/restart handover resolves it automatically).
 
 ## Response shape
 
@@ -51,6 +52,42 @@ Errors use:
 ```json
 {"ok":false,"error":"description"}
 ```
+
+### Readable UTC timestamps
+
+Received messages, history rows, file requests, file transfers, receive-path
+push events (SSE `/events`, `/direct/events`, `/rider/events` `inbox`,
+WebSocket `/ws`, `/ws/direct`), received problem reports, and webhook items
+carry an additive RFC 3339 UTC string with millisecond precision and a `Z`
+suffix (for example `"2026-12-30T15:44:00.123Z"`) next to their existing
+numeric Unix-millisecond field. All existing numeric fields are unchanged.
+
+- **Format:** `YYYY-MM-DDTHH:MM:SS.mmmZ`, always UTC, always 3 fractional
+  digits so canonical timestamps in years `1970..=9999` (`0..=253402300799999`
+  ms) round-trip exactly to the Unix-millisecond value. Apps convert to local
+  time themselves; there is no server-side timezone setting.
+- **Unknown or out-of-range timestamps:** when an untrusted sender timestamp
+  is unknown/non-positive (`sent_at_ms <= 0` or `timestamp == 0`) or exceeds
+  year `9999` (`> 253402300799999` ms), or a signed history timestamp is
+  negative/out-of-range, the sibling `*_utc` field is emitted as `null` (on
+  history, rider inbox, `group.secure_message`, and `history_direct_message`
+  objects) or omitted (on optional fields such as `GET /groups/:id/messages`,
+  WebSocket `mention`, and webhook items) rather than emitting a misleading
+  epoch or non-RFC-3339 5-digit year.
+- **Naming rule:** drop any trailing `_ms` or `_unix_ms` from the numeric
+  field name and append `_utc`: `received_at` / `received_at_ms` /
+  `received_at_unix_ms` → `received_at_utc`, `seen_at_ms` → `seen_at_utc`,
+  `newest_seen_at_ms` → `newest_seen_at_utc`, `sent_at_ms` → `sent_at_utc`,
+  `started_at_unix_ms` → `started_at_utc`, `completed_at_unix_ms` →
+  `completed_at_utc`, `timestamp` → `timestamp_utc`, and webhook item `ts` →
+  `ts_utc`.
+- **Receive time vs. sender time:** `received_at_utc` and `seen_at_utc`
+  record this daemon's local receive clock. `sent_at_utc` and `timestamp_utc`
+  convert the sender's claimed clock to UTC — they are **not** verified and
+  **not** local receive time. On webhook items, `ts` / `ts_utc` use this
+  daemon's local receive/observation clock for `dm`, `grant.data_changed`,
+  `topic`, `resync`, and daemon broadcast events, and the sender's claimed
+  timestamp for `mention` and `group` items.
 
 ## Authentication and token classes
 
@@ -630,8 +667,9 @@ via `system.report_received` on `GET /events` and `/ws`. Only enable
 `accept_third_party_reports = true` on dedicated maintainer nodes: multiple
 distinct verified identities can still fill the 50-report inbox or the
 1024-sender 30 s rate-limit window. `GET /reports` (CLI `x0x report list`) lists
-received report summaries (`received_at_ms` in Unix ms, `created_unix` in
-Unix seconds) newest first, and `GET /reports/:id` (CLI
+received report summaries (`received_at_ms` in Unix ms, `received_at_utc` in
+RFC 3339 UTC ms, `created_unix` in Unix seconds) newest first, and
+`GET /reports/:id` (CLI
 `x0x report get <id>`) returns the full stored envelope and bundle. Both
 read routes accept the durable owner token or a GUI session bearer and
 refuse riders (`403 rider_not_allowed`). `413 report_too_large_to_send`
@@ -2143,21 +2181,36 @@ are configured.
 ```
 
 - `connected_seeds`: seed links open after the check.
-- `non_seed_peers`: admitted peers that are not seeds. The node closes a seed
-  link only after it has held at least 6 of them for 60 s.
+- `non_seed_peers`: admitted peers that are not seeds.
 - `kept_all_reason`: present only on a seed, which keeps every seed link:
   `compiled_in_seed` or `listens_on_seed_address`.
 - `seeds[].peer_id`: the seed's peer ID, as the full 64-character hex string.
 - `seeds[].keep_reason`: why the link stays open. Absent when the node can
-  close it once it has enough peers.
+  close it under one of the rules below.
   - `operator_pinned`: the seed is in `pinned_bootstrap_peers`.
-  - `relay_host`: the seed hosts this node's relay address.
+  - `relay_host`: the seed hosts this node's relay address. If another link to
+    the same host carries the relay session, this link is a duplicate and can
+    still close.
   - `relay_session`: the link carries a relay session. ant-quic never clears
     this mark on a connection, so it can stay after the relay is gone.
   - `shed_recently`: the node closed this link in the last 30 min and it came
     back. While it is connected, ant-quic can use it as a coordinator again.
+    Not shown for a link closed as a duplicate if the node lost every link to
+    that host before this one came back.
   - `last_seed_link`: the node always keeps one seed link.
   - `compiled_in_seed` or `listens_on_seed_address`: as `kept_all_reason`.
+
+A node that is not a seed closes at most one seed link per check, for one of
+two reasons:
+
+- **Duplicate link to one host.** A seed host listens on ports 443 and 5483, and
+  each port has its own peer ID. When the node holds more than one link to the
+  same host, it closes the extra link at the next check, whatever
+  `non_seed_peers` is. It prefers to keep an admitted link, then port 443. If
+  the port 443 link is not admitted yet, the node waits up to 30 s before it
+  closes one of a pair.
+- **Enough other peers.** After the node has held at least 6 `non_seed_peers`
+  for 60 s, it closes seed links that have no `keep_reason`, down to one.
 
 ### `/network/bootstrap-cache` response
 
@@ -2268,7 +2321,9 @@ Each gossip message arrives as an envelope with the fields nested under
     "payload": "aGVsbG8=",
     "sender": "8a3f...",
     "verified": true,
-    "trust_level": "known"
+    "trust_level": "known",
+    "received_at": 1798645440123,
+    "received_at_utc": "2026-12-30T15:44:00.123Z"
   }
 }
 ```
@@ -2278,7 +2333,7 @@ Each gossip message arrives as an envelope with the fields nested under
 - `event: direct.request` — `{"type":"direct.request","data":{...}}` carrying a `DmRequestSummary` whenever a pending DM request is stored in `dm_requests.db`, plus local `direct.request.accepted` and `direct.request.dropped` outcome events when `POST /direct/requests/:id/accept` or `DELETE /direct/requests/:id` settles a queued request.
 - `event: direct_send.delivered` / `direct_send.failed` / `direct_send.cancelled` / `direct_send.expired` — terminal receipt transitions for durable direct sends (carrying identifiers and, except on `direct_send.expired`, `payload_digest`; never payload bytes).
 - `event: group.join_request` — `{"type":"group.join_request","data":{"request_id", "group_id", "group_name", "requester_agent_id", "requester_user_id", "requested_role", "message", "created_at", "status"}}` for groups this daemon administers. Home and `OwnerCertified` group join requests require the **durable owner token** and are hidden from browser session tokens.
-- `event: grant.data_changed` — `{"type":"grant.data_changed","data":{"grant_id", "agent_id", "group_id", "store_id", "revision", "received_at"}}` when a granted agent pushes a verified invalidation notice for an active received `ShareCap::Data` grant. Only the **durable owner token** sees it: session tokens cannot use `/grants/data/*` (no keys or values; re-read `/grants/data/:agent/:group/:store` on notification).
+- `event: grant.data_changed` — `{"type":"grant.data_changed","data":{"grant_id", "agent_id", "group_id", "store_id", "revision", "received_at", "received_at_utc"}}` when a granted agent pushes a verified invalidation notice for an active received `ShareCap::Data` grant. Only the **durable owner token** sees it: session tokens cannot use `/grants/data/*` (no keys or values; re-read `/grants/data/:agent/:group/:store` on notification).
 - `?backfill=N` replays up to `N` oldest-first pending `direct.request`, `group.join_request`, and retained active `grant.data_changed` events, deduplicating against live taps, and then emits `event: live` (`{"type":"live","data":{}}`) before switching to live events.
 - `event: resync` — `{"type":"resync","stream":"direct.request"}` when the `dm_requests` broadcast receiver lags (reconcile via `GET /direct/requests`), and one frame each for `"direct.request"` (a lost `direct.request.accepted` / `direct.request.dropped`), `"group.join_request"`, `"direct_send"`, `"group.lifecycle"`, `"broadcast"` (any other event; see [What to re-read on `resync`](#what-to-re-read-on-resync)) and, for the durable owner token only, `"grant.data_changed"` when the daemon broadcast receiver lags. A lone `"identity.revoked"` resync means that `identity.revoked` or `grant.revoked` events were lost inside the daemon: read `GET /identity/revocations`. The `grant.data_changed` resync is also sent when this daemon had to drop or could not yet verify inbound notices. Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, `GET /direct/receipts/:logical_id`, `/grants/data/:agent/:group/:store`, or `?backfill=N`; for `group.lifecycle`, which has no backfill, read `GET /groups/:id`, `GET /groups/:id/members` and `GET /groups/:id/join-status`. For the durable owner token only, after a daemon broadcast lag the stream also sends the current `system.revocation_status` if it differs from the last one sent; other missed events, including `identity.revoked`, are not replayed. Treat any `resync` as a sign that `presence.*`, `owner.synced` and `group.discovered` events may also be lost: re-read `GET /agents/discovered`, `GET /machines/discovered`, the owner registers and the group directory. For a client with the durable owner token, a daemon broadcast lag also sends `{"type":"resync","stream":"a2a"}` and then replays the `a2a.push` events that the client missed; `a2a.stream` frames may be missing (use `tasks/resubscribe`).
 
@@ -2445,6 +2500,50 @@ are delivered now) and `dm_standing`:
 | `none` | Held as a request, or refused |
 | `blocked`, `revoked`, `machine_mismatch` | Refused |
 | `evidence_busy` | Not known yet; ask again |
+
+#### Derived display names on `GET /contacts`
+
+`GET /contacts` derives a display name on read for each contact without modifying
+its stored `label`, and returns four additive fields alongside the existing
+fields (including raw `label` and `self_name`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `display_name` | string | Always present. Sanitised chosen name, or the first 8 hex characters of `agent_id`. |
+| `name_source` | string | Open enum naming the source that supplied `display_name` (see below). Clients should handle unknown values gracefully. |
+| `name_conflict` | boolean | `true` when a claimed name clashes with another non-blocked contact or a local name. |
+| `name_qualifier` | string (optional) | Local owner petname for the contact's verified owner, when known; omitted when absent. |
+
+Precedence order for `name_source` (first non-empty sanitised source wins):
+
+| `name_source` | Meaning |
+|---|---|
+| `user_label` | `Contact.label` recorded as set by the local user (`POST /contacts` or `PATCH /contacts/:agent_id`). |
+| `legacy_label` | `Contact.label` stored without local or card provenance (for example before label provenance was recorded). Shown at user-label rank, reported separately as unconfirmed. |
+| `advertised` | Last verified V3 announce `self_name` from the contact's authority machine, persisted across discovery TTL expiry and restart in `contact-names.json` (contacts only; dropped on revocation or explicit clear). |
+| `own_machine` | Owner-signed `MachineNames` record (`display_name` for the daemon agent on that machine when set, else `machine_name`, formatted as `<machine_name> · <short_id>` when more than one own agent runs on the same machine) for a certified, enrolled, unrevoked own machine. |
+| `card` | `Contact.label` recorded as written from an imported agent card or accepted contact request. |
+| `group` | Raw `GroupMember.display_name` (never the hex fallback) from a non-withdrawn group where both the contact and the local agent are active members, tie broken by lowest group id. |
+| `hex` | First 8 lowercase hex characters of `agent_id`. |
+
+Every `display_name` (including user labels) has ANSI escapes, control
+characters, Unicode format/bidi characters and blank-looking invisible filler
+characters (such as Braille blank, Hangul fillers, Khmer inherent vowels and
+the combining grapheme joiner) stripped, whitespace collapsed, and UTF-8 length
+capped at 128 bytes on a character boundary; if nothing remains, derivation
+falls through to the next source. Stored labels are never rewritten.
+
+`name_conflict` compares claimed names (`advertised`, `card`, `group`,
+`legacy_label`) against each other and against local names (the local profile
+names, enrolled own-machine names, owner petnames and other non-blocked
+contacts' `user_label`s) after NFKC normalisation, format and invisible-filler
+stripping, and case-folding. Lookalike characters from different scripts (cross-script
+homoglyphs) are not fully caught. A `user_label`, `own_machine` name, or local
+name is never marked because of another contact's claim. Contacts sharing a
+verified owner or running on one of the user's own machines do not conflict
+with each other, and blocked contacts never cause conflict marks on others.
+Derived names are display-only and are never accepted as identifiers for
+routing, trust or DM admission.
 
 #### Contact requests
 
@@ -3041,7 +3140,8 @@ Direct messages arrive flat — no `data` envelope:
   "machine_id": "b2c4...",
   "payload": "aGVsbG8=",
   "content_type": "chat",
-  "received_at": 1774860000,
+  "received_at": 1798645440123,
+  "received_at_utc": "2026-12-30T15:44:00.123Z",
   "verified": true,
   "trust_decision": "Accept",
   "request_id": "0123...",
@@ -3116,7 +3216,7 @@ The receiving daemon forwards an indicator only from a verified sender that its
 trust policy accepts:
 
 ```json
-{"type":"direct.typing","sender":"<64-hex>","machine_id":"<64-hex>","active":true,"received_at_ms":1798243200000}
+{"type":"direct.typing","sender":"<64-hex>","machine_id":"<64-hex>","active":true,"received_at_ms":1798243200000,"received_at_utc":"2026-12-26T00:00:00.000Z"}
 ```
 
 `POST /direct/send` and the WebSocket `send_direct` command refuse a payload
@@ -4228,6 +4328,12 @@ are absent). A `kind: "delegation"` carrier must NOT also carry
 takes `--mentions <hex>` (repeatable) and `--delegation-digest <hex>`;
 grant *issuance* works via `x0x group delegate`.
 
+`GET /groups/:id/messages` augments each returned `GroupPublicMessage` API view
+with `msg_id`, `timestamp_utc` (the sender's claimed `timestamp` converted to
+RFC 3339 UTC ms — not verified, not local receive time), and — when the message
+is backed by durable history — local `seen_at_ms` and `seen_at_utc`. The signed
+wire struct itself is unchanged.
+
 ### Delegation (ADR-0040)
 
 `POST /groups/:id/delegate` issues a signed, bounded, expiring grant **inside
@@ -4869,7 +4975,7 @@ exactly this (saorsa-labs/x0x-symphony#10).
 
 A verified advert without bit 3 is a v0.47.0 peer. A stored offer counts as success. The sender does not return HTTP 500 and does not mark the send Failed. The sender does not wait, and this build does not send the frame. No verified advert uses that same success path. The sender does not wait. This build still sends the frame, because the peer may already be waiting on this node's advert. A v0.47.0 peer ignores an unknown JSON tag.
 
-`GET /files/transfers` and `GET /files/transfers/:id` populate an additive `file_exists` boolean on completed `Receiving` transfers that have an `output_path` (`true` when the regular file is present on disk, `false` when moved or deleted; omitted otherwise). `TransferStatus` stays `Complete`.
+`GET /files/transfers` and `GET /files/transfers/:id` populate an additive `file_exists` boolean on completed `Receiving` transfers that have an `output_path` (`true` when the regular file is present on disk, `false` when moved or deleted; omitted otherwise), plus additive `started_at_utc` (RFC 3339 UTC ms matching `started_at_unix_ms`) and `completed_at_utc` (present when `completed_at_unix_ms` is set). `TransferStatus` stays `Complete`.
 
 `DELETE /files/transfers/:id` (`x0x delete-transfer <transfer_id> [--delete-file]`) removes the transfer record from memory and emits a local `file:deleted` broadcast event. It returns `409 Conflict` while the transfer is `InProgress` or a chunk is being admitted, and `404 Not Found` when unknown. By default (`delete_file=false`), files on disk are left alone. With `?delete_file=true` on a completed `Receiving` transfer, the daemon verifies `output_path` is a regular file directly inside its `transfers` directory (never following or deleting symlinks or paths outside that directory) and removes it; if the file is already missing (`NotFound`), the record is still removed and the call returns `200 OK` with `{"ok": true, "transfer_id": "<id>", "file_deleted": false}`. Other filesystem or path-validation errors keep the record and return an error. Rider tokens are refused, matching the other `/files/*` routes.
 
@@ -4883,7 +4989,7 @@ All three `/files/requests*` routes require bearer authentication (durable API t
 
 The daemon drops invalid stranger offers silently. This includes offers from blocked or revoked senders, offers with an invalid transfer ID, unsafe filename, size above `MAX_TRANSFER_SIZE`, or `chunk_size` outside 1 to 32768, and duplicate transfer IDs already in `/files/requests` or `/files/transfers`. The same transfer ID, filename, size and `chunk_size` checks apply to offers from trusted senders. Queued requests expire after 20 minutes (`expires_at_unix_ms`). The queue holds at most 16 requests per sender and 128 requests globally. Offers past either cap are dropped silently without evicting existing entries. Blocking or revoking a contact removes that sender's queued requests.
 
-- **`GET /files/requests`** (`x0x file-requests list`): returns `{"ok": true, "count": N, "requests": [...]}` sorted by `received_at_unix_ms`, then `transfer_id`. Each entry contains `transfer_id`, `remote_agent_id`, `sender`, `filename`, `total_size`, `size`, `sha256`, `chunk_size`, `total_chunks`, `received_at_unix_ms`, and `expires_at_unix_ms`.
+- **`GET /files/requests`** (`x0x file-requests list`): returns `{"ok": true, "count": N, "requests": [...]}` sorted by `received_at_unix_ms`, then `transfer_id`. Each entry contains `transfer_id`, `remote_agent_id`, `sender`, `filename`, `total_size`, `size`, `sha256`, `chunk_size`, `total_chunks`, `received_at_unix_ms`, `received_at_utc`, and `expires_at_unix_ms`.
 - **`POST /files/requests/:id/accept`** (`x0x file-requests accept <transfer_id>`): removes the request from the queue and inserts an `InProgress` receiving transfer into `/files/transfers` before it sends `FileAccept`, so later chunks correlate and pass the stranger gate. It waits for `file-control-ack` when the peer advertises capability bit 3. Accepting does **not** grant contact trust. Returns `404` if absent or expired, `403` if the sender is now blocked or revoked, `400` if invalid, `409` if the transfer already exists, and `500` if the sender fails to confirm (an empty receive returns to `Pending` in `/files/transfers`, so retrying `POST /files/accept/:id` is safe).
 - **`DELETE /files/requests/:id`** (`x0x file-requests decline <transfer_id>`): removes the request locally and sends a best-effort `FileReject` with the generic reason `"declined"`. It does not wait for a reject `file-control-ack`. Returns `200 {"ok": true, "transfer_id": "<id>", "notified_sender": true|false}`. If delivery fails, the response includes `"warning"` and local removal still stands. If the sender is now blocked or revoked, the daemon drops the request silently with `notified_sender: false` and sends no message. Returns `404` if absent or expired.
 
@@ -4925,8 +5031,11 @@ commit here before the sender's `200` (ADR-0030).
 
 Each row has `id`, `msg_id`, `scope`, `direction`, `provenance`,
 `author_agent`, `author_machine`, `content_type`, `payload` (base64),
-`signed`, `sent_at_ms`, `seen_at_ms`, `replace_key`, `thread_root`,
-`thread_parent`, `mentions` and `rider_provenance`. For group rows,
+`signed`, `sent_at_ms`, `sent_at_utc` (the sender's claimed clock converted to
+RFC 3339 UTC ms — not verified, not local receive time), `seen_at_ms`,
+`seen_at_utc` (this daemon's local receive time in RFC 3339 UTC ms),
+`replace_key`, `thread_root`, `thread_parent`, `mentions` and
+`rider_provenance`. For group rows,
 `thread_root`, `thread_parent`, `mentions` and `rider_provenance` come from the
 signed group message. `mentions` is an array of AgentId hex (empty when there
 are none). `rider_provenance` is `null`, or
@@ -4993,9 +5102,11 @@ GET /history/scopes?after_scope=<canonical>&limit=<n>
   "next_after_scope": "group:g-1",
   "scopes": [
     {"scope": "dm:9f2c…", "scope_kind": 0, "scope_id": "9f2c…",
-     "rows": 128, "newest_seen_at_ms": 1788091312000},
+     "rows": 128, "newest_seen_at_ms": 1788091312000,
+     "newest_seen_at_utc": "2026-08-30T12:01:52.000Z"},
     {"scope": "group:g-1", "scope_kind": 1, "scope_id": "g-1",
-     "rows": 12, "newest_seen_at_ms": 1788091300000}
+     "rows": 12, "newest_seen_at_ms": 1788091300000,
+     "newest_seen_at_utc": "2026-08-30T12:01:40.000Z"}
   ]
 }
 ```
@@ -5734,7 +5845,124 @@ upgrade helper auto-respawns the previous binary on a failed health check.
 |---|---|---|---|
 | GET | `/ws` | — | General-purpose WebSocket session |
 | GET | `/ws/direct` | — | WebSocket session that auto-receives direct messages |
+| GET | `/ws/webrtc` | `x0x ws webrtc <PEER> [--type data]` | Owner-only raw binary `WebRtcV1` data lane to one peer (no call; not WebRTC signalling) |
 | GET | `/ws/sessions` | `x0x ws sessions` | Inspect active WebSocket sessions |
+
+#### Raw binary data lane (`GET /ws/webrtc`)
+
+**This is not WebRTC signalling:** there is no SDP, ICE, or browser integration.
+`GET /ws/webrtc?peer=<agent_id>[&type=data]` bridges opaque binary frames
+directly to and from one remote peer over the existing `WebRtcV1` `data` lane
+(`0x24`, `u32-BE length ‖ payload`), without a call. Audio, video, screen, and
+RTCP stay behind an accepted call on `GET /calls/:id/media`.
+
+- **Parameters:** `peer` is required (64 hex digits, a remote agent ID — never
+  this agent). `type` is optional and defaults to `data`; `data` is the only
+  accepted value (`audio`, `video`, `screen`, and `rtcp` return `400`).
+- **Authentication:** send the durable owner API token in `Authorization: Bearer`.
+  Session and rider tokens get `403`. `?token=` never authenticates (`401`
+  alone; ignored if a valid Bearer header is also present). If `Origin` is
+  present, it must be a literal loopback IP (`http://127.0.0.1:<port>` or
+  `[::1]`); foreign or `null` origins get `403 origin_not_allowed`.
+- **Methods:** `OPTIONS` runs CORS preflight; `HEAD` enters the handler and
+  returns `403`/`400`/`405`/`501` with an empty body; other methods get `405`
+  with an `Allow` header (`401` first if unauthenticated, `403` for riders).
+- **Frames:** binary only, 1 byte to 1 MiB (1,048,576 bytes). One WebSocket
+  message is one lane frame with no added header. Empty binary closes `1007`,
+  text closes `1003`, and messages over 1 MiB close `1002`.
+- **Delivery contract:**
+  - The daemon never drops a frame to make room. When a queue is full it stops
+    reading and lets TCP / QUIC slow the sender down.
+  - Frames are in order while one peer stream lives. When a stream is replaced,
+    frames can **repeat, arrive out of order, or be lost**. At most the last
+    256 frames or 256 KiB are replayed (or one larger frame).
+  - There is no delivery receipt. Applications that need exact delivery must
+    number and acknowledge their own frames.
+  - Frames sent before the peer attaches can be lost with no error. Each side
+    must **repeat** a small hello (for example every second) until the other
+    side answers, and send bulk data only after that.
+  - After a reconnect, a client can receive replayed frames from the previous
+    session.
+  - **Client close:** the daemon stops peer-to-client delivery (discarding
+    unwritten inbound frames) and drains client frames it already read for at
+    most 30 s, then releases the lane and permit and echoes the client's Close
+    code. Frames still unsent when the 30 s cap expires are lost. Close is not a
+    delivery receipt: wait for peer acknowledgement before closing if delivery
+    matters. Bad client messages (`1002`, `1003`, `1007`) follow the same drain
+    rule, so the close code can arrive up to 30 s later.
+  - **Daemon close** (`1001`, `1008`, `1011`, `1013`): ends at once (including
+    any active drain), discarding up to 3 client frames and any queued peer
+    frames.
+  - **Slow consumers:** a WebSocket write taking 3 s closes `1013` before the
+    peer's 5 s stream-replacement bound triggers silent loss. A client that
+    keeps reading continuously below ~32 KB/s behind a full queue can still
+    lose frames silently.
+- **Sessions, limits, and interactions:** one session per peer machine (`409
+  media_busy`), 16 concurrent sessions per daemon (`429 session_limit`), no idle
+  timeout. Worst-case memory across 16 sessions is about 224 MiB (up to 464 MiB
+  with hostile trusted peers). Sessions are not listed in `GET /ws/sessions` and
+  payloads never enter DM history. The route shares `StreamType::Data` (`0x24`)
+  with `GET /calls/:id/media?type=data`: a second attach in either order gets
+  `409 media_busy`, and a call's `type=data` socket on one peer connects to a
+  `/ws/webrtc` session on the other (the call side still drops oldest frames
+  when full).
+- **Client advice:**
+  - WebSocket pings wait behind unread data while the peer is slow; use a long
+    ping timeout or none.
+  - Because the daemon drains buffered frames for up to 30 s on client Close, a
+    client that sends Close may wait up to 30 s for the echoed Close reply; set
+    your WebSocket library's close-handshake timeout accordingly.
+  - After a daemon restart, a trusted peer can be admitted via stored evidence
+    before its network announcement arrives; sends retry until it announces or
+    close with `1013`.
+  - After a clean close received by the client, the lane and permit are already
+    free and an immediate reconnect succeeds. After an abrupt disconnect, a
+    quick reconnect can get `409 media_busy` briefly; retry.
+
+| Status | `reason` | Meaning |
+|---|---|---|
+| 101 | — | Upgraded; the local lane is reserved (does not prove the peer is attached or reachable) |
+| 400 | — | Missing or invalid `peer`, `peer` is this agent, `type` is not `data`, or invalid upgrade headers |
+| 401 | — | No valid bearer token (middleware) |
+| 403 | — | Session or rider token |
+| 403 | `origin_not_allowed` | `Origin` is not a literal loopback IP |
+| 403 | `revoked`, `not_verified`, `untrusted`, `not_in_connect_acl` | Peer fails the media gates |
+| 405 | — | Unsupported HTTP method (with `Allow` header; `HEAD` enters the handler) |
+| 409 | `media_busy` | Data lane with this peer machine is already held (by `/ws/webrtc`, a call `type=data`, or a co-resident agent) |
+| 426 | — | Connection cannot be upgraded |
+| 429 | `session_limit` | 16 concurrent `/ws/webrtc` sessions are already open |
+| 501 | `voice_not_built` | Daemon built without the `voice` feature |
+| 503 | — | Lane setup failed, or daemon is shutting down |
+
+| Bound | Value | Result |
+|---|---|---|
+| Client to peer, no furthest-offset progress | 30 s | `1013` "peer not reachable" |
+| Client to peer, one frame in total | 11 min | `1013` "peer not reachable" |
+| Client to peer, drain after client close or write error | 30 s | Remaining frames lost |
+| Peer to client, one WebSocket write | 3 s | `1013` "slow consumer" |
+| Sessions | 1 per peer machine; 16 per daemon | `409 media_busy`; `429 session_limit` |
+
+| Close code | Meaning |
+|---|---|
+| 1001 | Daemon shutting down |
+| 1002 | Message unreadable or larger than 1 MiB |
+| 1003 | Message was not binary |
+| 1007 | Binary frame was empty |
+| 1008 | Peer no longer passes the media gates (checked on revocation and every second) |
+| 1011 | Media link closed |
+| 1013 | Peer not reachable (outbound stall/ceiling) or slow consumer (client write bound) |
+
+CLI helper: `x0x ws webrtc <PEER> [--type data]` prints the URL without opening
+a socket or printing the API token (`https://` becomes `wss://`):
+
+```text
+WebSocket URL: ws://<host>/ws/webrtc?peer=<PEER>&type=data
+Authorization: Bearer <api-token>
+```
+
+```json
+{"ok":true,"url":"ws://<host>/ws/webrtc?peer=<PEER>&type=data","protocol":"ws"}
+```
 
 `/ws` and `/ws/direct` accept the durable API token or a session token. A
 rider bearer token gets `403` before the upgrade, with
@@ -5774,12 +6002,12 @@ Server → client (complete outbound frame set):
 
 ```json
 {"type":"connected","session_id":"uuid","agent_id":"hex64..."}
-{"type":"message","topic":"topic-a","payload":"aGVsbG8=","origin":"hex64...","transport_msg_id":"hex64..."}
-{"type":"direct_message","sender":"hex64...","machine_id":"hex64...","payload":"aGVsbG8=","content_type":"chat","received_at":1234567890,"verified":true,"trust_decision":"Accept"}
+{"type":"message","topic":"topic-a","payload":"aGVsbG8=","origin":"hex64...","received_at":1798645440123,"received_at_utc":"2026-12-30T15:44:00.123Z","transport_msg_id":"hex64..."}
+{"type":"direct_message","sender":"hex64...","machine_id":"hex64...","payload":"aGVsbG8=","content_type":"chat","received_at":1798645440123,"received_at_utc":"2026-12-30T15:44:00.123Z","verified":true,"trust_decision":"Accept"}
 {"type":"live","topic":"topic-a"}
 {"type":"subscribed","topics":["topic-a","topic-b"]}
 {"type":"unsubscribed","topics":["topic-a"]}
-{"type":"mention","topic":"…","group_id":"…","msg_id":"…","author_agent_id":"hex64...","reason":"mention","mentions":["hex64..."],"timestamp":1788091402064}
+{"type":"mention","topic":"…","group_id":"…","msg_id":"…","author_agent_id":"hex64...","reason":"mention","mentions":["hex64..."],"timestamp":1788091402064,"timestamp_utc":"2026-08-30T12:03:22.064Z"}
 {"type":"system.health_verdict","data":{...}}
 {"type":"system.upgrade_state","data":{...}}
 {"type":"a2a.stream","data":{...}}
@@ -5816,16 +6044,16 @@ Server → client (complete outbound frame set):
 | `type` | Fields | Emitted when |
 |---|---|---|
 | `connected` | `session_id`, `agent_id` | Session registered (`/ws` and `/ws/direct`) |
-| `message` | `topic`, `payload` (base64), `origin?`, `transport_msg_id?` | Gossip arrives on a subscribed topic. Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
-| `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `direction?`, `request_id?`, `msg_id?` | DM arrives (`/ws/direct` only; protocol frames omitted unless `?include_protocol=true` with the durable owner token; `?backfill=N` requests best-effort history rows first and includes `direction` (`"inbound"` \| `"outbound"`), omitted on live frames; `request_id` is 32 hex and `msg_id` is 64 hex when available, omitted otherwise) |
-| `direct.typing` | `sender`, `machine_id`, `active`, `received_at_ms` | A [typing indicator](#typing-indicators-2879) arrives (`/ws/direct?include_typing=true` only; dropped without a `resync` when the queue is full) |
-| `direct.request` | `data` (`DmRequestSummary`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
+| `message` | `topic`, `payload` (base64), `origin?`, `received_at`, `received_at_utc`, `transport_msg_id?` | Gossip arrives on a subscribed topic (local arrival `received_at` ms + `received_at_utc`, or stored `seen_at_ms` on history backfill; `received_at_utc` is `null` if a stored backfill timestamp is negative or year > 9999). Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
+| `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `received_at_utc`, `verified`, `trust_decision?`, `observed_origin?`, `direction?`, `request_id?`, `msg_id?` | DM arrives (`/ws/direct` only; protocol frames omitted unless `?include_protocol=true` with the durable owner token; `?backfill=N` requests best-effort history rows first and includes `direction` (`"inbound"` \| `"outbound"`), omitted on live frames; `received_at_utc` is `null` if a stored backfill `seen_at_ms` is negative or year > 9999; `request_id` is 32 hex and `msg_id` is 64 hex when available, omitted otherwise) |
+| `direct.typing` | `sender`, `machine_id`, `active`, `received_at_ms`, `received_at_utc` | A [typing indicator](#typing-indicators-2879) arrives (`/ws/direct?include_typing=true` only; dropped without a `resync` when the queue is full) |
+| `direct.request` | `data` (`DmRequestSummary`, including `received_at_ms` and `received_at_utc`) | Pending DM request stored in `dm_requests.db` (owner-only `/ws` and `/ws/direct`; `/ws/direct?backfill=N` also replays up to `N` pending requests before `live` and deduplicates live overlaps) |
 | `group.join_request` | `data` (`request_id`, `group_id`, `group_name`, `requester_agent_id`, `requester_user_id`, `requested_role`, `message`, `created_at`, `status`) | Pending join request for an administered group (`/ws` and `/ws/direct`; `subscribe` with `backfill` also replays pending join requests for that group's topic before `live`). Home and `OwnerCertified` group requests are visible only to the durable owner token |
-| `grant.data_changed` | `data` (`grant_id`, `agent_id`, `group_id`, `store_id`, `revision`, `received_at`) | Verified invalidation notice for an active received `ShareCap::Data` grant (`/ws` and `/ws/direct`, durable owner token only; `/ws?backfill=N` replays retained active invalidations before `live` and deduplicates live overlaps) |
+| `grant.data_changed` | `data` (`grant_id`, `agent_id`, `group_id`, `store_id`, `revision`, `received_at`, `received_at_utc`) | Verified invalidation notice for an active received `ShareCap::Data` grant (`/ws` and `/ws/direct`, durable owner token only; `/ws?backfill=N` replays retained active invalidations before `live` and deduplicates live overlaps) |
 | `resync` | `stream` (`"direct.request"` \| `"group.join_request"` \| `"direct_send"` \| `"grant.data_changed"` \| `"broadcast"` \| `"a2a"` \| `"direct_message"` \| `"identity.revoked"` \| `"topic"`), `topic?` (only with `"topic"`) | Frames were lost: an upstream broadcast receiver lagged, frames of a subscribed topic were dropped, or a `direct.request`, `group.join_request`, `group.join_request.*`, `grant.data_changed`, `direct_send.delivered`, `file:request` or `group.secure_message` frame was dropped under back-pressure, or this daemon dropped or could not yet verify inbound `grant.data_changed` notices. Coalesced to one pending `resync` per stream (for `"topic"`, per topic) and sent once the writer has capacity, except `a2a`, which is queued on each lag ahead of the replayed `a2a.push` frames. A lagged daemon broadcast receiver sends every stream (`"grant.data_changed"` and `"a2a"` with the durable owner token only; on `/ws/direct`, `"a2a"` also needs `?include_protocol=true`); there `"direct.request"` covers a lost `direct.request.accepted` / `direct.request.dropped`. Reconcile via `GET /direct/requests`, `GET /groups/:id/requests`, `GET /direct/receipts/:logical_id`, `/grants/data/:agent/:group/:store`, or `?backfill=N`. See [What to re-read on `resync`](#what-to-re-read-on-resync) |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`, `"events"` on `/ws?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
-| `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
+| `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp`, `timestamp_utc?` | An ingested, validated group message names the local agent (ADR-0040). `timestamp_utc` is the sender's claimed `timestamp` converted to RFC 3339 UTC ms (not verified, not local receive time; omitted when `timestamp == 0` or year > 9999). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
 | `pong` | — | Reply to `ping`; also the 30 s keepalive |
 | `error` | `message` | Malformed command, invalid base64, publish/send failure |
 | `system.health_verdict` / `system.upgrade_state` | `data` (same object as on `GET /events`) | (#1351) The M1 health verdict or its upgrade input changed; every `/ws` and `/ws/direct` session. See the SSE table |
@@ -6072,14 +6300,14 @@ structured push.
 
 | Stream | `event:` name | `data:` shape |
 |---|---|---|
-| `GET /events` | `message` | outer `{"type":"message","data":{subscription_id, topic, payload, sender?, verified, trust_level?}}` — only for active REST `/subscribe` subscriptions |
-| `GET /events` | `file:accepted` / `file:rejected` / `file:failed` / `file:progress` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","error"?}` in `data`, on both the sending and the receiving daemon. `file:accepted` is sent each time a transfer goes from `Pending` to `InProgress`; an accept that the sender does not confirm goes back to `Pending` without an event, and the accept call returns 500. `file:progress` is sent at most once per 250 ms for each transfer and never after its terminal event. Each transfer has one terminal event on each daemon: the first terminal status stands |
-| `GET /events` | `file:declined` | `{"transfer_id","direction":"Receiving","remote_agent_id","filename","total_size"}` in `data` — a stranger request was declined on this daemon |
-| `GET /events` | `file:deleted` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","error"?,"file_deleted":<bool>}` in `data` — a transfer record was deleted locally via `DELETE /files/transfers/:id` |
-| `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (offers queued in `/files/requests`; not emitted for inbound offers since #2476) carry `transfer_id`, `filename`, `size`, `sender`, while `file:complete` carries the `file:accepted` fields and `sha256`, on both daemons. Only the receiver has `path`, and there `filename` is the name of the stored file |
+| `GET /events` | `message` | outer `{"type":"message","data":{subscription_id, topic, payload, sender?, verified, trust_level?, received_at, received_at_utc}}` — only for active REST `/subscribe` subscriptions |
+| `GET /events` | `file:accepted` / `file:rejected` / `file:failed` / `file:progress` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","started_at_unix_ms","started_at_utc","completed_at_unix_ms"?,"completed_at_utc"?,"error"?}` in `data`, on both the sending and the receiving daemon. `file:accepted` is sent each time a transfer goes from `Pending` to `InProgress`; an accept that the sender does not confirm goes back to `Pending` without an event, and the accept call returns 500. `file:progress` is sent at most once per 250 ms for each transfer and never after its terminal event. Each transfer has one terminal event on each daemon: the first terminal status stands |
+| `GET /events` | `file:declined` | `{"transfer_id","direction":"Receiving","remote_agent_id","filename","total_size","received_at_unix_ms","received_at_utc"}` in `data` — a stranger request was declined on this daemon |
+| `GET /events` | `file:deleted` | `{"transfer_id","direction":"Sending"\|"Receiving","remote_agent_id","filename","status","bytes_transferred","total_size","started_at_unix_ms","started_at_utc","completed_at_unix_ms"?,"completed_at_utc"?,"error"?,"file_deleted":<bool>}` in `data` — a transfer record was deleted locally via `DELETE /files/transfers/:id` |
+| `GET /events` | `file:offer` / `file:request` / `file:complete` | outer `{"type":"file:offer"\|"file:request"\|"file:complete","data":{...}}`; `file:offer` (trusted offers in `/files/transfers`) and `file:request` (offers queued in `/files/requests`; not emitted for inbound offers since #2476) carry `transfer_id`, `filename`, `size`, `sender`, `received_at_unix_ms`, `received_at_utc`, while `file:complete` carries the `file:accepted` fields (including `started_at_unix_ms`, `started_at_utc`, `completed_at_unix_ms`, `completed_at_utc`) and `sha256`, on both daemons. Only the receiver has `path`, and there `filename` is the name of the stored file |
 | `GET /events` | `kv:changed` | (#1094) `{"type":"kv:changed","data":{"store_id":"<topic>","origins":["local"\|"remote"]}}` — a KV store this daemon has open changed: a local write or delete, or a merged peer record or direct delta. Notices within 200 ms are merged into one event per store. No keys or values: read the store through `/stores/:id/*`. `{"store_id":null,"lagged":true}` means notices were lost; re-read every store you show |
 | `GET /events` | `kv:deleted` | `{"type":"kv:deleted","data":{"store_id":"<topic>"}}` — emitted when `DELETE /stores/:id` removes a local KV store (`kv` webhook selector) |
-| `GET /events` | `grant.data_changed` | `{"type":"grant.data_changed","data":{"grant_id":"<64-hex>","agent_id":"<64-hex>","group_id":"<group>","store_id":"<store>","revision":<u64>,"received_at":<ms>}}` — a granted store covered by an active received `ShareCap::Data` grant mutated on `agent_id`. Coalesced on the grantor (200 ms window, 1/s max per store); no keys or values: re-read through `/grants/data/:agent/:group/:store` |
+| `GET /events` | `grant.data_changed` | `{"type":"grant.data_changed","data":{"grant_id":"<64-hex>","agent_id":"<64-hex>","group_id":"<group>","store_id":"<store>","revision":<u64>,"received_at":<ms>,"received_at_utc":"<rfc3339-ms>"}}` — a granted store covered by an active received `ShareCap::Data` grant mutated on `agent_id`. Coalesced on the grantor (200 ms window, 1/s max per store); no keys or values: re-read through `/grants/data/:agent/:group/:store` |
 | `GET /events` | `task:changed` | (#1094) `{"type":"task:changed","data":{"list_id":"<topic>","origins":["local"\|"remote"]}}` — a task list this daemon has open changed: a local add, claim, complete, reorder or board migration, or a merged peer delta. Merged per 200 ms window like `kv:changed`; no task content: read the list through `/task-lists/:id/*`. `{"list_id":null,"lagged":true}` means notices were lost |
 | `GET /events` | `task:deleted` | `{"type":"task:deleted","data":{"list_id":"<topic>"}}` — emitted when `DELETE /task-lists/:id` removes a local task list (`task` webhook selector) |
 | `GET /events` | `system.health_verdict` | (#1351) `{"type":"system.health_verdict","data":{"verdict":"ok"\|"degraded"\|"error","previous":"<verdict>","reasons":["..."],"at_unix":<secs>}}` — the M1 `/health` verdict changed. Checked every 5 s by the health refresher; the first check after start is the baseline and emits nothing, so read `GET /health` for the current value. `reasons` use the redacted wording (no measured values) |
@@ -6095,7 +6323,7 @@ structured push.
 | `GET /events`, `GET /direct/events` | `direct.request.dropped` | `{"type":"direct.request.dropped","data":{"id":"<32-hex>","dropped_id":"<32-hex>","sender_agent_id":"<64-hex>","blocked_sender":<bool>}}` — local notification emitted on `DELETE /direct/requests/:id` (owner-only; zero wire traffic) |
 | `GET /events` | `presence.agent_discovered` / `presence.machine_discovered` / `presence.machine_removed` / `presence.online` / `presence.offline` | Reactive discovery and presence transitions (`presence` webhook selector). `presence.agent_discovered` and `presence.machine_discovered` carry the `DiscoveredAgentEntry` / `DiscoveredMachineEntry` objects on initial discovery or externally visible field updates; `presence.online` carries `{"agent_id","machine_id","reachable","addresses","self_name"}` and `presence.offline` carries `{"agent_id","reason":"ttl_expired"\|"revoked"\|"evicted"}`. `presence.machine_removed` carries `{"machine_id","reason":"ttl_expired"\|"revoked"\|"evicted"}` when a machine leaves the live set of `GET /machines/discovered`, so drop that machine from your view; `revoked` also covers a machine removed with its revoked agent |
 | `GET /events` | `system.revocation_status` | `{"type":"system.revocation_status","data":{"revocation_resync_required":true,"message":"..."}}` (and `{"revocation_resync_required":false}` on recovery) — pushed immediately when a revocation carrier enters or leaves resync hold, and on `/events` connect or `system` webhook startup when already held. Only the durable owner token receives it on `/events` |
-| `GET /events` | `group.secure_message` | `{"group_id","msg_id":"<64-hex>","sender":"<daemon agent id>","sub_agent_id"?,"sent_at_ms","secret_epoch","direction":"inbound"\|"outbound","stored"}` in `data` — an encrypted group message was sent with `POST /groups/:id/secure/send` or received. It never has the text, the ciphertext or the mentions. When `stored` is `true` the row is already readable: `GET /history/message/:msg_id`. `stored` is `false` when history is off or the write failed. No webhook selector |
+| `GET /events` | `group.secure_message` | `{"group_id","msg_id":"<64-hex>","sender":"<daemon agent id>","sub_agent_id"?,"sent_at_ms","sent_at_utc","received_at"?,"received_at_utc"?,"secret_epoch","direction":"inbound"\|"outbound","stored"}` in `data` — an encrypted group message was sent with `POST /groups/:id/secure/send` or received (`received_at` and `received_at_utc` are present on `"inbound"` notices; `sent_at_utc` converts the sender's claimed `sent_at_ms` to UTC). It never has the text, the ciphertext or the mentions. When `stored` is `true` the row is already readable: `GET /history/message/:msg_id`. `stored` is `false` when history is off or the write failed. No webhook selector |
 | `GET /events` | `grant.refused` | `{"grant_id","recipient","reason"}` in `data` — a recipient refused a grant that this owner issued for good: once for each refusal in a `POST /grants` or `POST /grants/:id/renew` response, and once when a queued delivery is refused later and dropped. `reason` is a refusal code of [`POST /grants`](#share-grants-adr-0070-2). Durable owner token only. No webhook selector |
 | `GET /events` | `grant.issued` / `grant.renewed` / `grant.received` / `grant.revoked` | The first three carry the grant object of `GET /grants` in `data`; `grant.renewed` adds `renews` (the old grant id), and `grant.received` adds `sender` and `role` (`"received"`, or `"issued"` when this owner signed the grant on another install). `grant.revoked` carries `grant_id`, `owner`, `role`, `revoked_at` and covers local and gossiped revocations of grants this install issued or received. Durable owner token only. No webhook selector; `identity` gets the revocation as `identity.revoked` |
 | `GET /events` | `names.suggestion_received` | `{"label","user_id","owner_name","machines":[{"machine_id","machine_name"}],"suggested_at"}` in `data` — a grant carried name defaults that wait for `x0x names accept`. The names are text from another owner. A repeated grant with the same names sends nothing. Durable owner token only |
@@ -6108,7 +6336,7 @@ structured push.
 | `GET /events` | `harness_unread_manual_wake` | `{"type":"harness_unread_manual_wake","data":{"label":"<label>","unread_count":<n>,"sender_id":"<64-hex>","same_owner":<bool>}}` — messages to a harness enrolled with `auto_wake: false` are still unread 30 s after they arrived. At most one event per harness per 30 s, and none again for the same messages. `unread_count` counts the unread messages alerted since the daemon started (up to 256); `sender_id` (rider sub-agent id, or daemon agent id) and `same_owner` describe the newest one. No message text |
 | `GET /events` | `group.join_status` / `group.keys_ready` / `group.epoch_changed` / `group.join_request_outcome` / `group.member_changed` / `group.updated` | outer `{"type":"<event>","data":{...}}`; the fields are in **Group lifecycle events** |
 | `GET /presence/events` | `presence` | `{"event":"online","agent_id","reachable"}` / `{"event":"offline","agent_id"}` / `{"event":"machine_removed","machine_id","reason"}` (no `agent_id`; same `reason` values as `presence.machine_removed` on `/events`; the opening snapshot lists agents only, and a removal missed by a slow client is not replayed) (driven reactively from discovery-cache broadcast and deadline-driven TTL expiry, with no polling loop) |
-| `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`, `request_id?`, `msg_id?`); omits protocol frames by default (`?include_protocol=true` opts in, durable owner token only); `?backfill=N` attempts to replay `history_direct_message` rows (with additive `direction`: `"inbound"` \| `"outbound"`, plus `msg_id` and `request_id?`) then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
+| `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `received_at_utc`, `verified`, `trust_decision?`, `observed_origin?`, `request_id?`, `msg_id?`); omits protocol frames by default (`?include_protocol=true` opts in, durable owner token only); `?backfill=N` attempts to replay `history_direct_message` rows (with additive `direction`: `"inbound"` \| `"outbound"`, `received_at_utc`, plus `msg_id` and `request_id?`) then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
 | `GET /peers/events` | `peer-lifecycle` | `{"peer_id","event","at_ms"}` — `event` is the Debug text of the transition (`Established`, `Replaced`, `Closing`, `Closed`, `ReaderExited`); treat as open string |
 
 ## Voice and calls (ADR-0042, ADR-0073)
@@ -6198,7 +6426,11 @@ parameter.
   carry media at the same time. The media wire names a type but no call, so one
   type can be open only once for each peer machine. A second attach gets
   `409 media_busy`. Both sides must attach with the same `type`; a stream for a
-  type that is not open is reset.
+  type that is not open is reset. The `data` lane (`0x24`) is shared with
+  `GET /ws/webrtc`: holding it on either route makes the other return
+  `409 media_busy`, and a call's `type=data` socket on one peer will connect to
+  a `/ws/webrtc` session on the other (the call side still drops its oldest
+  frames when its queue is full).
 - **Audio-only calls:** `video` and `screen` can be opened on any accepted call,
   so an application can add them during the call. Nothing is captured or shown
   unless an application on that side opens the type.
@@ -6481,13 +6713,13 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 
 | Method | Endpoint | CLI | Purpose |
 |---|---|---|---|
-| GET | `/diagnostics/connectivity` | `x0x diagnostics connectivity` | ant-quic NodeStatus snapshot (UPnP/PCP/NAT-PMP port mapping, NAT, relay, mDNS, per-peer transport, and additive `migration` counters for `AQPM` v1 + `0x50C6` relay-to-direct migration) |
+| GET | `/diagnostics/connectivity` | `x0x diagnostics connectivity` | ant-quic NodeStatus snapshot (UPnP/PCP/NAT-PMP port mapping, NAT, relay, mDNS, per-peer transport with a [60 s loss window](#packet-loss-window), and additive `migration` counters for `AQPM` v1 + `0x50C6` relay-to-direct migration) |
 | GET | `/diagnostics/ack` | `x0x diagnostics ack` | ACK-v2 per-stage latency buckets and outcome counters |
-| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas) plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward excluding own publishes, `own_publish_bytes` / `own_publish_msgs` = own publishes on unsubscribed topics, `unsubscribed_refused_frames`), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the subscribed-topic epidemic-forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot verbatim) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus #2468 `wave2_negotiation` (`confirmed_wave2_sessions`, `connected_peers`, `confirmed_share`, `per_peer_available`) and `caps_churn` (`inbound` caps class, `outbound` per caps topic), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected`, plus [`bandwidth`](diagnostics.md#bandwidth-counters) (scheduled traffic by class, trigger and signer role) |
+| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas), with the per-topic and per-peer collections [paged](#paging-of-get-diagnosticsgossip), plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward excluding own publishes, `epidemic_forward_bytes` / `_msgs` = EAGER forwards of other nodes' messages, `own_publish_bytes` / `_msgs` = EAGER sends of this node's own messages on any topic, `repair_bytes` / `_msgs` = IHAVE, IWANT, anti-entropy, GRAFT, PRUNE and EAGER repair replies, `unsubscribed_refused_frames`; see [the C0 gate](380-c0-soak-gate.md) for the accuracy of the split), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot, with `by_topic_and_purpose` paged) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus #2468 `wave2_negotiation` (`confirmed_wave2_sessions`, `connected_peers`, `confirmed_share`, `per_peer_available`) and `caps_churn` (`inbound` caps class, `outbound` per caps topic), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected`, plus [`bandwidth`](diagnostics.md#bandwidth-counters) (scheduled traffic by class, trigger and signer role), plus #2872 `group_delivery` (`mode` and the [roster delivery counters](diagnostics.md#group-delivery-counters-2872)) |
 | GET | `/diagnostics/transport` | `x0x diagnostics transport` | Transport connection accounting (zombie-connection hunt, #368) |
 | GET | `/diagnostics/dm` | `x0x diagnostics dm [--agent <id>]` | Bounded local per-peer digest observations plus direct-message send/receive counters, per-peer health, bounded per-recipient strict durable-send records (`durable_sends`, up to 32 recipients, each with `recipient`, `outcome`, stage timers, `budget_stage`, and, when known, `request_id` and the `/direct/send` `logical_id`), per-peer `gossip_ack_ms_recent` (total ACK wait per send of the last 16 successful durable gossip-inbox sends, telemetry only) and `gossip_ack_ms_p95` (#2378), the latest strict durable-send record of any kind including refusals (`last_durable_send`, with `recipient`, `outcome`, and stage timers), recipient ACK-publish diagnostics (`last_ack_publish_ms`, `stats.ack_publish_route_failed`), capability-advert freshness pre-check counter (`caps_advert_prefiltered_stale`, #674) |
 | GET | `/diagnostics/groups` | `x0x diagnostics groups` | Per-group ingest counters, listener state, and drop buckets |
-| GET | `/diagnostics/state-sync` | `x0x diagnostics state-sync` | Cumulative local counters for currently open KV stores. `stores` is keyed by local store topic and includes `requests_sent`, `request_seal_failed`, `requests_received`, `requests_answered`, `retained_pages_served`, `refused_store_full_serves` (retained-image serves refused because the holder's canonical image is already past the 16 MiB hard limit; #1970), `incoming_record_merges`, `refused_store_full_merges` (incoming group merges, delta or retained image, refused because the merged image would pass that limit; #1970), `incomplete_retained_images_pruned` (paged retained images discarded after the inflight TTL), `digest_beacons_sent` (post-convergence sealed-plane digest beacons published; #1117), `digest_beacon_divergences` (peer beacons that disagreed with local state and re-armed the bounded repair tail), `digest_beacon_wakes_deferred` (divergent peer beacons whose wake was deferred: by the gate — pair suppression, the per-author rate cap, or the per-group wake budget; #1601 — or by the image back-off for the beacon's author, including a second OR-Set-matching beacon in one back-off window; #1970, #2110; added to `digest_beacon_divergences` it gives the store's total divergence pressure), and fixed rejection buckets: `rejected_verify`, `rejected_unauthorized_request`, `rejected_unauthorized_control`, `rejected_authorization_version`, `rejected_cooldown`, `rejected_no_retained`, `rejected_other`. Verify includes malformed or unverifiable control messages of any kind; authorization-version failures may have an unknown message type. On mixed-version fleets, `rejected_verify` also rises about once per sealed sender per 30 s while an older peer skips the additive #1117 beacon variant. `incoming_record_merges` includes live main-topic records and receives on any local role, and is not tied to a state request. Counters reset on store close or process restart; snapshots are approximate and contain no keys or payloads. |
+| GET | `/diagnostics/state-sync` | `x0x diagnostics state-sync` | Cumulative local counters for currently open KV stores. `stores` is keyed by local store topic and includes `requests_sent`, `request_seal_failed`, `requests_received`, `requests_answered`, `retained_pages_served`, `refused_store_full_serves` (retained-image serves refused because the holder's canonical image is already past the 16 MiB hard limit; #1970), `incoming_record_merges`, `refused_store_full_merges` (incoming group merges, delta or retained image, refused because the merged image would pass that limit; #1970), `incomplete_retained_images_pruned` (paged retained images discarded after the inflight TTL), `digest_beacons_sent` (post-convergence sealed-plane digest beacons published; #1117), `digest_beacon_divergences` (peer beacons that disagreed with local state and re-armed the bounded repair tail), `digest_beacon_wakes_deferred` (divergent peer beacons whose wake was deferred: by the gate — pair suppression, the per-author rate cap, or the per-group wake budget; #1601 — or by the image back-off for the beacon's author, including a second OR-Set-matching beacon in one back-off window; #1970, #2110; added to `digest_beacon_divergences` it gives the store's total divergence pressure), and fixed rejection buckets: `rejected_verify`, `rejected_unauthorized_request`, `rejected_unauthorized_control`, `rejected_authorization_version`, `rejected_cooldown`, `rejected_no_retained`, `rejected_other`. Verify includes malformed or unverifiable control messages of any kind; authorization-version failures may have an unknown message type. On mixed-version fleets, `rejected_verify` also rises about once per sealed sender per 30 s while an older peer skips the additive #1117 beacon variant. `incoming_record_merges` includes live main-topic records and receives on any local role, and is not tied to a state request. Counters reset on store close or process restart; snapshots are approximate and contain no keys or payloads. Each store also has a `delivery` object (`state`, `path`, `roster_members`, `admitted_connected`, `without_binding`); see [diagnostics.md](diagnostics.md#group-delivery-counters-2872). |
 | GET | `/diagnostics/exec` | `x0x diagnostics exec` | Remote exec counters, warnings, active sessions, and ACL summary |
 | GET | `/diagnostics/connect` | `x0x diagnostics connect` | Connect-ACL policy summary and stream allow/deny counters |
 | GET | `/diagnostics/ws` | `x0x diagnostics ws` | WebSocket outbound-queue health: capacity and drop/slow-consumer-close counters |
@@ -6495,6 +6727,75 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 | GET | `/diagnostics/history` | `x0x diagnostics history` | Durable-history writer/reaper counters (ADR-0023), including the ADR-0068 D1 quarantine-pin pair |
 | GET | `/diagnostics/sidecar-quarantine` | `x0x diagnostics sidecar-quarantine` | Read-only list of the ADR 0108 §5a quarantined sidecar copies, with their sizes (D148); see [below](#get-diagnosticssidecar-quarantine) |
 | GET | `/diagnostics/webhooks` | `x0x diagnostics webhooks` | Opt-in outbound webhook push status (`[[notify.webhook]]`), secret SHA-256 prefixes (never secrets), queue depth, and delivery counters (durable owner token only; riders and session tokens `403`). `events` accepts `"dm"`, `"mention"`, `"group:<group_id>"`, `"topic:<topic>"`, `"grant.data_changed"` (or `"grant"`), and `"direct_send"` (`"direct_send"` pushes fast-lane `kind: "direct_send.delivered" \| "direct_send.failed" \| "direct_send.cancelled" \| "direct_send.expired"` items with `from` set to the recipient `agent_id`, `request_id` set to the 32-hex request id, `flags: ["late"]` on late deliveries, no payload bytes, and `kind: "direct_send.resync"` with `flags: ["resync"]` if the broadcast stream lags). It also accepts `system` (every `system.*` event, so also `system.health_verdict`, `system.upgrade_state` and `system.network_resume`, not only `system.revocation_status`, plus `status`), `identity` (`identity.*`), `presence` (`presence.*`), `owner` (`owner.*`), `harness` (`harness.*` and `harness_unread_manual_wake`), `group.discovered`, `group_lifecycle` (`group.join_request`, `group.join_request.*` and the six [group lifecycle events](#group-lifecycle-events)), `call` (`call.*`), `file` (`file:*` except `file:progress`), `kv` (`kv:*`), `task` (`task:*`), `a2a` (`a2a.push` and `a2a.stream_end`, not the chunks) and `direct_request` (`direct.request` and `direct.request.*`). For these events `text` holds the event JSON, unless `body_mode` is `metadata`. When the daemon loses events before it can queue them, the sink gets an item with `flags: ["resync"]` and `kind` `broadcast.resync`, `direct_request.resync` or `dm.resync`: re-read the state you follow. Outbound `kind: "dm"` items carry optional `request_id` (32 hex) and `msg_id` (64 hex) when available |
+
+### Paging of `GET /diagnostics/gossip`
+
+| Query | Default | Range | Meaning |
+|---|---|---|---|
+| `limit` | 20 | 1 to 500; other values are clamped | Most rows returned per collection |
+| `offset` | 0 | 0 and up | Rows skipped in each collection |
+
+A `limit` or `offset` that is not a non-negative integer returns `400`.
+
+The same window applies to each of these collections:
+
+- `subscribed_topics`, `outbound_by_topic_named`, `inbound_by_topic`
+- `egress_budget.leaf_egress.by_topic_and_purpose`, and its copy in
+  `leaf_egress.leaf_egress_snapshot`
+- `relay_fanout.lazy_msgs_by_topic`, `recv_pump.per_peer`
+- in `pubsub_stages`: `outbound_by_topic`, `ingress_by_topic`,
+  `validator.by_topic`, `zero_fanout_publishes_by_topic`, `topic_caches`,
+  `peer_scores`, `peer_scores_v2`, `peer_scores_by_topic`, `suppressed_peers`,
+  `suppressed_peers_by_topic` and `admission_state_by_peer`
+
+Traffic and cache collections list the heaviest rows first. `peer_scores_v2`
+lists the worst score first. The other collections are in key order.
+`peer_scores_by_topic` and `suppressed_peers_by_topic` count one row per
+(topic, peer) pair. All other counters are totals and are never cut.
+
+`pubsub_stages_paging` reports what the page holds:
+
+```json
+{
+  "offset": 0,
+  "limit": 20,
+  "total": 1855,
+  "truncated": true,
+  "collections": {
+    "pubsub_stages.outbound_by_topic": { "total": 325, "returned": 20 }
+  }
+}
+```
+
+- `total` at the top is the size of the largest collection.
+- `truncated` is true when a collection has rows outside this page. It is also
+  true on the last page, so do not use it as a loop condition. To read all rows,
+  add `limit` to `offset` until `offset >= total`.
+- Use `collections.<path>.total` to count rows. Do not count the rows returned.
+- Each request takes a new snapshot. A row can move between pages, so remove
+  duplicates and compare the row count with `total`.
+
+`x0x diagnostics gossip` returns the default page. It has no paging flags. Use
+the HTTP endpoint to read more rows. In this repository,
+`scripts/gossip_diagnostics_pages.py` reads all pages.
+
+### Packet-loss window
+
+Each `per_peer_transport` row of `GET /diagnostics/connectivity` has:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `windowed_packet_loss_rate` | number or `null` | Lost divided by sent in the window, from 0.0 to 1.0. `null` when fewer than 200 packets were sent |
+| `window_sent_packets` | integer | Packets sent in the window |
+| `window_lost_packets` | integer | Packets lost in the window |
+| `window_secs` | integer | Longest window, always 60 |
+
+x0xd samples each connected peer every 5 s. The first request to this endpoint
+starts the sampling, so its response has no window. The window is shorter than
+60 s until a minute of samples exists, and it can end up to 5 s before the
+request. It restarts when the connection is replaced. A QUIC path migration
+keeps the connection, so the window spans it. `packet_loss_rate` is still the
+rate for the life of the connection.
 
 The inner-envelope verification fields are independent lock-free samples.
 Derived failure ratios and mean durations are approximate, especially over

@@ -1012,7 +1012,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "diagnostics gossip",
         description: "PubSub drop-detection counters (publish/deliver deltas)",
         category: "network",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[RequestField::query_api_only("limit"), RequestField::query_api_only("offset")]),
         retry_safe: true,
     },
     EndpointDef {
@@ -2607,6 +2607,18 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("backfill", false),
             RequestField::query("include_protocol", false),
             RequestField::query("include_typing", false),
+        ]),
+        retry_safe: true,
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/ws/webrtc",
+        cli_name: "ws webrtc",
+        description: "Owner-only raw binary WebRtcV1 data lane to one peer (no call; not WebRTC signalling)",
+        category: "websocket",
+        request: RequestSpec::Fields(&[
+            RequestField::query("peer", true),
+            RequestField::query("type", false),
         ]),
         retry_safe: true,
     },
