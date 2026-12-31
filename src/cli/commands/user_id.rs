@@ -1295,7 +1295,7 @@ pub(crate) enum StopMethod {
     LocalApi,
     #[cfg(unix)]
     Sigterm,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     WindowsTcpHandover,
 }
 

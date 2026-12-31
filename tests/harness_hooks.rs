@@ -78,6 +78,7 @@ impl Computer {
         std::fs::write(dir.join("state.json"), state.to_string()).unwrap();
         std::fs::write(dir.join("rider.token"), "test-rider-token\n").unwrap();
         let addr = daemon.local_addr().unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut guards = Vec::new();
         for root in [
             self.xdg_data.join("x0x"),

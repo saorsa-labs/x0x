@@ -32,7 +32,7 @@ use x0x_api::local_endpoint::{current_euid, peer_is_trusted, verify_client_socke
 #[cfg(windows)]
 use x0x_api::local_endpoint::{current_user_sid, pipe_owner_is, WINDOWS_PIPE_SECURITY_ANONYMOUS};
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::path::Path;
 #[cfg(test)]
 use std::sync::Arc;
