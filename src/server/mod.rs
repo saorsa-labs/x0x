@@ -4542,6 +4542,12 @@ async fn serve_with_options_inner(
                         if participation != x0x::gossip::ParticipationMode::Full {
                             continue;
                         }
+                        if tap_agent
+                            .pubsub()
+                            .is_some_and(|ps| ps.withholds_from_leaf_filter(&topic_id))
+                        {
+                            continue;
+                        }
                         let now = std::time::Instant::now();
                         let leaves: Vec<_> = tap_registry
                             .lock()
@@ -4664,7 +4670,7 @@ async fn serve_with_options_inner(
                     };
                     let participation = pubsub.participation();
                     let connected = maint_agent.connected_agents().await;
-                    let subscribed_topics = pubsub.subscribed_topic_ids_snapshot();
+                    let subscribed_topics = pubsub.leaf_filter_topic_ids();
                     let eligible_relays = if participation == x0x::gossip::ParticipationMode::Leaf
                         && !connected.is_empty()
                     {
@@ -6130,7 +6136,9 @@ async fn handle_leaf_protocol_inbound(
                     return None;
                 }
                 let ps = pubsub?;
-                if !ps.is_topic_subscribed_by_id(&topic_id) {
+                if !ps.is_topic_subscribed_by_id(&topic_id)
+                    || !ps.admits_leaf_push(&topic_id, &sender)
+                {
                     return None;
                 }
                 let decoded =
@@ -6229,7 +6237,8 @@ async fn handle_leaf_protocol_inbound(
                                     d.topic.as_bytes(),
                                 )
                                 .as_bytes()
-                                    == topic_id =>
+                                    == topic_id
+                                && pubsub.is_none_or(|ps| ps.admits_lightpush(&topic, &sender)) =>
                         {
                             d
                         }
@@ -6256,10 +6265,11 @@ async fn handle_leaf_protocol_inbound(
                         if let Some(ps) = pubsub {
                             let raw_bytes = bytes::Bytes::from(ltp_payload);
                             match ps
-                                .inject_verified_carrier_payload(
+                                .inject_verified(
                                     &topic_id,
                                     &decoded,
                                     raw_bytes.clone(),
+                                    Some(&sender),
                                 )
                                 .await
                             {
@@ -9745,7 +9755,7 @@ mod revocation_group_seen_tests {
         let (relay_tap_tx, mut relay_tap_rx) = tokio::sync::mpsc::channel(16);
         let (leaf_tap_tx, _leaf_tap_rx) = tokio::sync::mpsc::channel(16);
         let req_counter = AtomicU64::new(1);
-        let now = std::time::Instant::now();
+        let now = super::leaf_group_delivery_tests::real_now();
 
         let planned = plan_leaf_maintenance_ops(
             ParticipationMode::Leaf,
@@ -10036,6 +10046,271 @@ mod revocation_group_seen_tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod leaf_group_delivery_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::handle_leaf_protocol_inbound;
+    use crate::gossip::{
+        GossipConfig, GroupDelivery, GroupGossipRoster, ParticipationMode, PubSubManager,
+        SigningContext,
+    };
+    use crate::identity::{AgentId, AgentKeypair};
+    use crate::leaf_protocol::{
+        leaf_topic_id, LeafFilterMessage, LeafFilterOp, LeafLightPushMessage, LeafLightPushStatus,
+        LeafProtocolHandle, NotFullRelayCooldown, PreVerifyLightPushLimiter,
+        DEFAULT_LEAF_LEASE_SECS,
+    };
+    use crate::network::{NetworkConfig, NetworkNode};
+    use std::sync::{atomic::Ordering, Arc, Mutex};
+
+    pub(super) fn real_now() -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    async fn manager(
+        keypair: &AgentKeypair,
+        participation: ParticipationMode,
+        group_delivery: GroupDelivery,
+    ) -> PubSubManager {
+        let network = NetworkNode::new(
+            NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                ..NetworkConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut manager = PubSubManager::new_with_participation(
+            Arc::new(network),
+            Arc::new(SigningContext::from_keypair(keypair)),
+            None,
+            participation,
+            "leaf_group_delivery_tests",
+        )
+        .unwrap();
+        manager
+            .configure_egress(&GossipConfig {
+                group_delivery,
+                ..GossipConfig::default()
+            })
+            .await
+            .unwrap();
+        manager
+    }
+
+    async fn sealed_envelope(author: &PubSubManager, topic: &str) -> bytes::Bytes {
+        author
+            .publish_topic_id_with_envelope(
+                topic.to_string(),
+                saorsa_gossip_types::TopicId::new(leaf_topic_id(topic)),
+                bytes::Bytes::from_static(b"sealed"),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn lightpush(topic: &str, envelope: &[u8]) -> Vec<u8> {
+        LeafLightPushMessage::Request {
+            request_id: 3,
+            topic: topic.to_string(),
+            payload: envelope.to_vec(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn lightpush_status(reply: Option<Vec<u8>>) -> LeafLightPushStatus {
+        let LeafLightPushMessage::Response { status, .. } =
+            LeafLightPushMessage::decode(&reply.unwrap()).unwrap()
+        else {
+            panic!("not a response");
+        };
+        status
+    }
+
+    #[tokio::test]
+    async fn observe_carries_a_non_members_lightpush_and_records_only_a_members_topic() {
+        let now = real_now();
+        let (member, stranger, local) = (
+            AgentKeypair::generate().unwrap(),
+            AgentKeypair::generate().unwrap(),
+            AgentKeypair::generate().unwrap(),
+        );
+        let group = "ab".repeat(32);
+        let author = manager(&member, ParticipationMode::Full, GroupDelivery::Open).await;
+        let relay = manager(&local, ParticipationMode::Full, GroupDelivery::Observe).await;
+        relay
+            .replace_group_rosters_with_policy(vec![GroupGossipRoster {
+                stable_group_id: group.clone(),
+                metadata_topic: String::new(),
+                active_agents: vec![member.agent_id(), local.agent_id()],
+                restricted: true,
+            }])
+            .await;
+
+        let handle = LeafProtocolHandle::new();
+        let cooldown = Mutex::new(NotFullRelayCooldown::new());
+        let preverify = Mutex::new(PreVerifyLightPushLimiter::new());
+        let (tap_tx, mut tap_rx) = tokio::sync::mpsc::channel(4);
+        for (store, sender, admitted, recorded) in [("01", &stranger, 1, 0), ("02", &member, 2, 1)]
+        {
+            let topic = format!("x0x/group/{group}/kv/{store}");
+            let envelope = sealed_envelope(&author, &topic).await;
+            let reply = handle_leaf_protocol_inbound(
+                sender.agent_id(),
+                &lightpush(&topic, &envelope),
+                Some(&relay),
+                &handle,
+                &cooldown,
+                &preverify,
+                &tap_tx,
+                now,
+            )
+            .await;
+            assert_eq!(lightpush_status(reply), LeafLightPushStatus::Accepted);
+            assert_eq!(
+                handle.metrics.lightpush_admitted.load(Ordering::Relaxed),
+                admitted
+            );
+            assert!(tap_rx.try_recv().is_ok());
+            let stats = relay.group_delivery_stats();
+            assert_eq!(
+                (stats.restricted_topics, stats.lightpush_refused),
+                (recorded, 0)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_and_lightpush_on_a_restricted_topic_need_a_roster_sender() {
+        let now = real_now();
+        let (member, stranger, local) = (
+            AgentKeypair::generate().unwrap(),
+            AgentKeypair::generate().unwrap(),
+            AgentKeypair::generate().unwrap(),
+        );
+        let group = "ab".repeat(32);
+        let topic = format!("x0x/group/{group}/kv/01");
+        let roster = vec![GroupGossipRoster {
+            stable_group_id: group,
+            metadata_topic: String::new(),
+            active_agents: vec![member.agent_id(), local.agent_id()],
+            restricted: true,
+        }];
+        let leaf = manager(&local, ParticipationMode::Leaf, GroupDelivery::Roster).await;
+        let relay = manager(&local, ParticipationMode::Full, GroupDelivery::Roster).await;
+        for node in [&leaf, &relay] {
+            node.replace_group_rosters_with_policy(roster.clone()).await;
+        }
+        let mut subscription = leaf.subscribe(topic.clone()).await;
+        let envelope = sealed_envelope(&relay, &topic).await;
+
+        let handle = LeafProtocolHandle::new();
+        let cooldown = Mutex::new(NotFullRelayCooldown::new());
+        let preverify = Mutex::new(PreVerifyLightPushLimiter::new());
+        let (tap_tx, mut tap_rx) = tokio::sync::mpsc::channel(4);
+        let send = async |node: &PubSubManager, sender: AgentId, frame: Vec<u8>| {
+            handle_leaf_protocol_inbound(
+                sender,
+                &frame,
+                Some(node),
+                &handle,
+                &cooldown,
+                &preverify,
+                &tap_tx,
+                now,
+            )
+            .await
+        };
+
+        for (request_id, relay_agent) in [(1, &stranger), (2, &member)] {
+            let topics = vec![leaf_topic_id(&topic)];
+            let op = LeafFilterOp::Subscribe {
+                topics,
+                lease_secs: DEFAULT_LEAF_LEASE_SECS,
+            };
+            handle.client.lock().unwrap().register_pending_op(
+                request_id,
+                relay_agent.agent_id(),
+                &op,
+                now,
+            );
+            let accept = LeafFilterMessage::Response {
+                request_id,
+                status: crate::leaf_protocol::LeafFilterStatus::Accepted,
+                active_topic_count: 1,
+                lease_secs: DEFAULT_LEAF_LEASE_SECS,
+            };
+            send(&leaf, relay_agent.agent_id(), accept.encode().unwrap()).await;
+        }
+        let push = LeafFilterMessage::Push {
+            topic_id: leaf_topic_id(&topic),
+            payload: envelope.to_vec(),
+        }
+        .encode()
+        .unwrap();
+        send(&leaf, stranger.agent_id(), push.clone()).await;
+        assert_eq!(handle.metrics.push_received.load(Ordering::Relaxed), 0);
+        assert_eq!(leaf.group_delivery_stats().leaf_push_refused, 1);
+        send(&leaf, member.agent_id(), push).await;
+        assert_eq!(handle.metrics.push_received.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            subscription.recv().await.unwrap().payload.as_ref(),
+            b"sealed"
+        );
+
+        let known = relay.group_delivery_stats().restricted_topics;
+        let invented = format!("{topic}-invented");
+        let invented_envelope = sealed_envelope(&leaf, &invented).await;
+        for (sender, named, envelope, expected, injected, refused) in [
+            (
+                &stranger,
+                &invented,
+                &invented_envelope,
+                LeafLightPushStatus::PayloadRejected,
+                0,
+                1,
+            ),
+            (
+                &stranger,
+                &topic,
+                &envelope,
+                LeafLightPushStatus::PayloadRejected,
+                0,
+                2,
+            ),
+            (
+                &member,
+                &topic,
+                &envelope,
+                LeafLightPushStatus::Accepted,
+                1,
+                2,
+            ),
+        ] {
+            let reply = send(&relay, sender.agent_id(), lightpush(named, envelope)).await;
+            assert_eq!(lightpush_status(reply), expected);
+            assert_eq!(
+                handle.metrics.lightpush_admitted.load(Ordering::Relaxed),
+                injected
+            );
+            assert_eq!(tap_rx.try_recv().is_ok(), injected == 1);
+            let stats = relay.group_delivery_stats();
+            assert_eq!(stats.lightpush_refused, refused);
+            if injected == 0 {
+                assert_eq!(stats.restricted_topics, known, "a refusal records no topic");
+            }
+        }
     }
 }
 

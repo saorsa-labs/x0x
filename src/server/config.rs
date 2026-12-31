@@ -380,6 +380,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unknown_group_delivery_mode_is_a_config_error() {
+        use crate::gossip::GroupDelivery;
+        for (gossip, mode) in [
+            ("group_delivery = \"roster\"", GroupDelivery::Roster),
+            ("", GroupDelivery::Observe),
+        ] {
+            let (config, findings) = analyze(&format!("[gossip]\n{gossip}\n")).unwrap();
+            assert!(findings.is_clean());
+            assert_eq!(config.gossip.group_delivery, mode);
+        }
+        for value in ["\"Roster\"", "\"sealed\"", "true"] {
+            let error = analyze(&format!("[gossip]\ngroup_delivery = {value}\n"))
+                .expect_err("not a mode")
+                .to_string();
+            assert!(error.contains("group_delivery"), "{error}");
+        }
+    }
+
+    #[test]
     fn plane_key_under_a_section_is_fatal_at_any_depth() {
         // N7: exactly the testnet-on-prod shape, plus a deeper table.
         let src = "bind_address = '127.0.0.1:6483'

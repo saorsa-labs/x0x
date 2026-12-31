@@ -5,6 +5,7 @@
 
 pub mod config;
 mod egress;
+pub mod group_delivery;
 pub(crate) mod join_seeds;
 pub mod participation;
 pub mod per_kind;
@@ -16,6 +17,9 @@ pub(crate) mod wire;
 
 pub use config::{ContentBoundMsgIdPolicy, GossipConfig, LeafBytePolicy};
 pub use egress::{EgressBudgetWarning, EgressTopicUsage, SUSTAINED_EGRESS_EXCEED_SECS};
+pub use group_delivery::{
+    GroupDelivery, GroupDeliveryStats, GroupGossipRoster, GroupStoreDelivery,
+};
 pub use participation::{
     classify_outbound_relay_json, leaf_refuses_unsubscribed_passthrough, resolve_participation,
     AutoPromoteTransition, ParticipationInputs, ParticipationMode, ParticipationSelection,

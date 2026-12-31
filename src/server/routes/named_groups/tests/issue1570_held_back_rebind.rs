@@ -363,11 +363,12 @@ async fn a_held_back_roster_is_not_published_by_another_refresh() -> Result<()> 
     // Another caller's refresh, as after a different group's durable save.
     refresh_group_rosters_for_gossip(state).await;
     let published = state.group_roster_gossip_lock.lock().await;
-    let (_, _, agents) = published
+    let agents = published
         .get(&stable)
         .cloned()
         .flatten()
-        .ok_or_else(|| anyhow::anyhow!("the group keeps a published hint"))?;
+        .ok_or_else(|| anyhow::anyhow!("the group keeps a published hint"))?
+        .active_agents;
     let mut agents: Vec<String> = agents.iter().map(|a| hex::encode(a.as_bytes())).collect();
     agents.sort();
     assert_eq!(agents, before, "the hint stays at the durable roster");

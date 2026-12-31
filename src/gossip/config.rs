@@ -1,5 +1,6 @@
 //! Configuration for the gossip overlay network.
 
+use super::group_delivery::GroupDelivery;
 use super::participation::ParticipationMode;
 use serde::{Deserialize, Serialize};
 
@@ -139,6 +140,11 @@ pub struct GossipConfig {
     #[serde(default)]
     pub content_bound_msg_id_policy: ContentBoundMsgIdPolicy,
 
+    /// Who may receive the store topics of a non-public group. Read at start
+    /// only. See [`GroupDelivery`].
+    #[serde(default)]
+    pub group_delivery: GroupDelivery,
+
     /// Per-topic budget for *eager* re-forwarding of relayed
     /// messages on topics this node subscribes to. Within budget, verdicts
     /// stay `ForwardAndDeliver`; beyond it the topic
@@ -230,6 +236,7 @@ impl Default for GossipConfig {
             leaf_egress_burst_bytes: default_leaf_egress_burst(),
             byte_policy: LeafBytePolicy::ObserveOnly,
             content_bound_msg_id_policy: ContentBoundMsgIdPolicy::AcceptOnly,
+            group_delivery: GroupDelivery::default(),
             relay_fanout_budget_msgs_per_sec: default_relay_fanout_budget_msgs_per_sec(),
             relay_fanout_budget_bytes_per_sec: default_relay_fanout_budget_bytes_per_sec(),
             relay: false,
