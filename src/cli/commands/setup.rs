@@ -4908,7 +4908,8 @@ mod tests {
 
         let probe_err = rider_token_works(&rig.host, None, &rig.daemon.url, "claude")
             .await
-            .expect_err("rider_token_works must refuse --api mode (daemon_dir = None)")
+            .err()
+            .expect("rider_token_works must refuse --api mode (daemon_dir = None)")
             .to_string();
         assert!(
             probe_err.contains("--api") && probe_err.contains("local rider token"),
