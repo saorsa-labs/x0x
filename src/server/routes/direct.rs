@@ -5092,10 +5092,9 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let json: serde_json::Value = serde_json::from_slice(
-            &http_body_util::BodyExt::collect(resp.into_body())
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
-                .expect("body")
-                .to_bytes(),
+                .expect("body"),
         )
         .expect("json");
         assert_eq!(json["ok"], true);

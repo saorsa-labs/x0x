@@ -380,11 +380,12 @@ mod tests {
     use super::*;
     use crate::server::rider_auth::ActorContext;
     use axum::body::Bytes;
-    use http_body_util::BodyExt;
 
     async fn read_json(resp: Response) -> (StatusCode, serde_json::Value) {
         let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let val = serde_json::from_slice(&bytes).unwrap();
         (status, val)
     }
