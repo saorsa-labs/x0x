@@ -15,7 +15,9 @@ use x0x_identity::cert_disclosure::{
 
 use crate::dm_inbox::{DmTypedPayload, DmTypedPayloadCompletion};
 use crate::identity::{AgentId, Identity, UserId};
+use crate::succession::SuccessionStore;
 use crate::trust::TrustDecision;
+use x0x_identity::user_key_link::Stance;
 
 /// File name for persisted disclosure state inside `data_dir`.
 pub const DISCLOSURE_POLICY_FILE: &str = "disclosure_policy_v1.json";
@@ -338,6 +340,16 @@ impl DisclosureStore {
         peer_user_id: Option<&str>,
         now_ms: u64,
     ) -> Result<DisclosurePrompt, EnqueuePromptError> {
+        self.enqueue_prompt_with_succession(peer_agent_id, peer_user_id, now_ms, None)
+    }
+
+    pub(crate) fn enqueue_prompt_with_succession(
+        &self,
+        peer_agent_id: &str,
+        peer_user_id: Option<&str>,
+        now_ms: u64,
+        succession: Option<&SuccessionStore>,
+    ) -> Result<DisclosurePrompt, EnqueuePromptError> {
         let peer_agent_id =
             validate_hex_id(peer_agent_id).map_err(EnqueuePromptError::InvalidInput)?;
         let peer_user_id = match peer_user_id {
@@ -352,7 +364,9 @@ impl DisclosureStore {
         let mut next = guard.clone();
         let swept = sweep_expired_locked(&mut next, now_ms);
 
-        if let Some(decision) = decision_for_state(&next, &peer_agent_id, peer_user_id.as_deref()) {
+        if let Some(decision) =
+            decision_for_state(&next, &peer_agent_id, peer_user_id.as_deref(), succession)
+        {
             if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
                 *guard = next;
             }
@@ -664,6 +678,16 @@ impl DisclosureStore {
         default_action: DisclosureDefault,
         now_ms: u64,
     ) -> Result<(bool, DisclosurePolicyAction), String> {
+        self.ingest_verified_disclosure_with_succession(disclosure, default_action, now_ms, None)
+    }
+
+    pub(crate) fn ingest_verified_disclosure_with_succession(
+        &self,
+        disclosure: &VerifiedDisclosure,
+        default_action: DisclosureDefault,
+        now_ms: u64,
+        succession: Option<&SuccessionStore>,
+    ) -> Result<(bool, DisclosurePolicyAction), String> {
         let sender_hex = hex::encode(disclosure.sender);
         let user_hex = hex::encode(disclosure.user_id);
 
@@ -680,6 +704,7 @@ impl DisclosureStore {
             Some(&user_hex),
             default_action,
             now_ms,
+            succession,
         );
 
         let cert_inserted = insert_persisted_disclosure_locked(&mut next, disclosure, &sender_hex);
@@ -737,6 +762,15 @@ impl DisclosureStore {
         peer_agent_id: &str,
         peer_user_id: Option<&str>,
     ) -> Option<DisclosureDecision> {
+        self.decision_for_with_succession(peer_agent_id, peer_user_id, None)
+    }
+
+    pub(crate) fn decision_for_with_succession(
+        &self,
+        peer_agent_id: &str,
+        peer_user_id: Option<&str>,
+        succession: Option<&SuccessionStore>,
+    ) -> Option<DisclosureDecision> {
         let guard = self.inner.lock().ok()?;
         let agent_id = validate_hex_id(peer_agent_id).ok();
         let user_id = peer_user_id.and_then(|uid| validate_hex_id(uid).ok());
@@ -745,12 +779,8 @@ impl DisclosureStore {
                 return Some(entry.decision);
             }
         }
-        if let Some(ref uid) = user_id {
-            if let Some(entry) = guard.policies.get(&format!("user:{uid}")) {
-                return Some(entry.decision);
-            }
-        }
-        None
+        let uid = user_id.as_deref()?;
+        resolve_peer_user_decision(&guard.policies, uid, succession)
     }
 }
 
@@ -963,6 +993,7 @@ impl Drop for OutboundDisclosureGuard {
 pub struct DisclosureRuntime {
     store: Arc<DisclosureStore>,
     default_action: DisclosureDefault,
+    succession: Option<Arc<std::sync::RwLock<SuccessionStore>>>,
     received_certs: Mutex<DisclosedCertStore>,
     sent_to_peers: Mutex<SentDisclosureCache>,
 }
@@ -981,9 +1012,28 @@ impl DisclosureRuntime {
         Self {
             store,
             default_action,
+            succession: None,
             received_certs: Mutex::new(received),
             sent_to_peers: Mutex::new(SentDisclosureCache::default()),
         }
+    }
+
+    /// Attach a shared user-key succession store for read-time `PeerUser`
+    /// policy carry-over.
+    #[must_use]
+    pub fn with_succession_store(
+        mut self,
+        succession: Arc<std::sync::RwLock<SuccessionStore>>,
+    ) -> Self {
+        self.succession = Some(succession);
+        self
+    }
+
+    fn read_succession(&self) -> Option<std::sync::RwLockReadGuard<'_, SuccessionStore>> {
+        self.succession.as_ref().map(|slot| {
+            slot.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
     }
 
     /// Underlying persisted disclosure policy and prompt store.
@@ -1024,19 +1074,23 @@ impl DisclosureRuntime {
     ) -> Result<DisclosurePolicyAction, String> {
         let peer_agent_hex = hex::encode(peer_agent_id.0);
         let peer_user_hex = peer_user_id.map(|u| hex::encode(u.0));
-        match self
-            .store
-            .decision_for(&peer_agent_hex, peer_user_hex.as_deref())
-        {
+        let succession_guard = self.read_succession();
+        let succession = succession_guard.as_deref();
+        match self.store.decision_for_with_succession(
+            &peer_agent_hex,
+            peer_user_hex.as_deref(),
+            succession,
+        ) {
             Some(DisclosureDecision::Allow) => Ok(DisclosurePolicyAction::Allow),
             Some(DisclosureDecision::Deny) => Ok(DisclosurePolicyAction::Deny),
             None => match self.default_action {
                 DisclosureDefault::Never => Ok(DisclosurePolicyAction::NeverDefault),
                 DisclosureDefault::Ask => {
-                    match self.store.enqueue_prompt(
+                    match self.store.enqueue_prompt_with_succession(
                         &peer_agent_hex,
                         peer_user_hex.as_deref(),
                         now_ms,
+                        succession,
                     ) {
                         Ok(prompt) => Ok(DisclosurePolicyAction::PromptQueued {
                             prompt_id: prompt.prompt_id,
@@ -1117,11 +1171,15 @@ impl DisclosureRuntime {
         }
         let peer_agent_hex = hex::encode(audience.0);
         let peer_user_hex = peer_user_id.map(|u| hex::encode(u.0));
-        if self
-            .store
-            .decision_for(&peer_agent_hex, peer_user_hex.as_deref())
-            != Some(DisclosureDecision::Allow)
-        {
+        let decision = {
+            let succession_guard = self.read_succession();
+            self.store.decision_for_with_succession(
+                &peer_agent_hex,
+                peer_user_hex.as_deref(),
+                succession_guard.as_deref(),
+            )
+        };
+        if decision != Some(DisclosureDecision::Allow) {
             return Ok(None);
         }
         let (Some(user_id), Some(cert)) = (identity.user_id(), identity.agent_certificate()) else {
@@ -1164,11 +1222,15 @@ impl DisclosureRuntime {
         }
         let peer_agent_hex = hex::encode(audience.0);
         let peer_user_hex = peer_user_id.map(|u| hex::encode(u.0));
-        if self
-            .store
-            .decision_for(&peer_agent_hex, peer_user_hex.as_deref())
-            != Some(DisclosureDecision::Allow)
-        {
+        let decision = {
+            let succession_guard = self.read_succession();
+            self.store.decision_for_with_succession(
+                &peer_agent_hex,
+                peer_user_hex.as_deref(),
+                succession_guard.as_deref(),
+            )
+        };
+        if decision != Some(DisclosureDecision::Allow) {
             return Ok(None);
         }
         let (Some(user_id), Some(cert)) = (identity.user_id(), identity.agent_certificate()) else {
@@ -1286,11 +1348,16 @@ impl DisclosureRuntime {
 
         // Persist the verified disclosure and any prompt transition atomically
         // (`0600` via `write_secret_file`) before resolving the durable v2 ACK.
-        let (inserted, policy_action) = match self.store.ingest_verified_disclosure(
-            &verified_disclosure,
-            self.default_action,
-            now_ms,
-        ) {
+        let ingest_result = {
+            let succession_guard = self.read_succession();
+            self.store.ingest_verified_disclosure_with_succession(
+                &verified_disclosure,
+                self.default_action,
+                now_ms,
+                succession_guard.as_deref(),
+            )
+        };
+        let (inserted, policy_action) = match ingest_result {
             Ok(result) => result,
             Err(err) => {
                 if let Some(tx) = completion {
@@ -1335,8 +1402,9 @@ fn evaluate_policy_on_state(
     peer_user_id: Option<&str>,
     default_action: DisclosureDefault,
     now_ms: u64,
+    succession: Option<&SuccessionStore>,
 ) -> (DisclosurePolicyAction, bool) {
-    if let Some(decision) = decision_for_state(state, peer_agent_id, peer_user_id) {
+    if let Some(decision) = decision_for_state(state, peer_agent_id, peer_user_id, succession) {
         return (
             match decision {
                 DisclosureDecision::Allow => DisclosurePolicyAction::Allow,
@@ -1457,16 +1525,57 @@ fn decision_for_state(
     state: &PersistedDisclosureState,
     peer_agent_id: &str,
     peer_user_id: Option<&str>,
+    succession: Option<&SuccessionStore>,
 ) -> Option<DisclosureDecision> {
     if let Some(entry) = state.policies.get(&format!("agent:{peer_agent_id}")) {
         return Some(entry.decision);
     }
-    if let Some(uid) = peer_user_id {
-        if let Some(entry) = state.policies.get(&format!("user:{uid}")) {
-            return Some(entry.decision);
+    let uid = peer_user_id?;
+    resolve_peer_user_decision(&state.policies, uid, succession)
+}
+
+fn resolve_peer_user_decision(
+    policies: &BTreeMap<String, DisclosurePolicyEntry>,
+    uid_hex: &str,
+    succession: Option<&SuccessionStore>,
+) -> Option<DisclosureDecision> {
+    if let Some(store) = succession {
+        if !store.is_user_ledger_empty() {
+            let mut raw = [0u8; 32];
+            if hex::decode_to_slice(uid_hex, &mut raw).is_ok() {
+                let any_deny = policies.values().any(|entry| {
+                    entry.target_kind == DisclosureScope::PeerUser
+                        && entry.decision == DisclosureDecision::Deny
+                });
+                if let Some(resolved) =
+                    store.resolve_user_stance_with(&UserId(raw), any_deny, || {
+                        policies
+                            .values()
+                            .filter(|entry| entry.target_kind == DisclosureScope::PeerUser)
+                            .filter_map(|entry| {
+                                let mut id = [0u8; 32];
+                                hex::decode_to_slice(&entry.target_id, &mut id).ok()?;
+                                let stance = match entry.decision {
+                                    DisclosureDecision::Allow => Stance::Disclose,
+                                    DisclosureDecision::Deny => Stance::Block,
+                                };
+                                Some((UserId(id), stance))
+                            })
+                            .collect()
+                    })
+                {
+                    return match resolved {
+                        Some(Stance::Block) => Some(DisclosureDecision::Deny),
+                        Some(Stance::Disclose | Stance::Allow) => Some(DisclosureDecision::Allow),
+                        None => None,
+                    };
+                }
+            }
         }
     }
-    None
+    policies
+        .get(&format!("user:{uid_hex}"))
+        .map(|entry| entry.decision)
 }
 
 fn validate_hex_id(raw: &str) -> Result<String, String> {
@@ -2545,6 +2654,155 @@ mod tests {
         assert!(runtime.has_already_disclosed_cert(&AgentId([0x62; 32]), &[0u8; 32]));
         assert!(runtime
             .reserve_outbound_disclosure(AgentId([0x62; 32]), [0u8; 32])
+            .is_none());
+    }
+
+    #[test]
+    fn peer_user_disclosure_policy_carries_over_across_succession_lineage() {
+        use crate::identity::{AgentCertificate, AgentKeypair, UserKeypair};
+        use x0x_identity::user_key_link::{NextKeyCommitment, UserKeyLink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = make_local_identity_with_cert();
+        let old_user = UserKeypair::generate().expect("old user");
+        let new_user = UserKeypair::generate().expect("new user");
+        let peer_agent = AgentKeypair::generate().expect("peer agent");
+        let now = 1_800_000_000_000u64;
+
+        // Empty succession store preserves exact existing behavior (no carry-over).
+        let store = Arc::new(DisclosureStore::in_memory());
+        let empty_succession = Arc::new(std::sync::RwLock::new(SuccessionStore::new()));
+        let runtime = Arc::new(
+            DisclosureRuntime::new(Arc::clone(&store), DisclosureDefault::Ask)
+                .with_succession_store(Arc::clone(&empty_succession)),
+        );
+        store
+            .upsert_policy(
+                DisclosureTarget::PeerUser(hex::encode(old_user.user_id().0)),
+                DisclosureDecision::Allow,
+                now,
+            )
+            .expect("allow old_user");
+        assert!(runtime
+            .build_authorized_disclosure(
+                &local,
+                &peer_agent.agent_id(),
+                Some(&new_user.user_id()),
+                now
+            )
+            .expect("build")
+            .is_none());
+
+        // Record valid O1 -> O2 link in the shared SuccessionStore.
+        {
+            let path = dir.path().join(crate::succession::USER_SUCCESSION_FILE);
+            let mut s = empty_succession.write().expect("write");
+            let c = NextKeyCommitment::issue(&old_user, new_user.public_key().as_bytes(), 1, 100)
+                .expect("commitment");
+            assert!(s.record_commitment(&path, c).expect("commit"));
+            let link = UserKeyLink::issue(&old_user, &new_user, 2, 200).expect("link");
+            assert!(s.record_link(&path, link, 1_000).expect("link"));
+        }
+
+        // Allow on old_user carries over to new_user without mutating stored policies.
+        assert_eq!(
+            runtime
+                .evaluate_outbound_policy(&peer_agent.agent_id(), Some(&new_user.user_id()), now)
+                .expect("eval"),
+            DisclosurePolicyAction::Allow
+        );
+        assert!(runtime
+            .build_authorized_disclosure(
+                &local,
+                &peer_agent.agent_id(),
+                Some(&new_user.user_id()),
+                now
+            )
+            .expect("build")
+            .is_some());
+        let reserved = runtime
+            .reserve_and_build_authorized_disclosure(
+                &local,
+                &peer_agent.agent_id(),
+                Some(&new_user.user_id()),
+                now,
+            )
+            .expect("reserve")
+            .expect("authorized");
+        drop(reserved);
+
+        // Inbound CertDisclosureV1 from peer_agent certified by new_user resolves to Allow.
+        let cert_bytes = AgentCertificate::issue(&new_user, &peer_agent)
+            .expect("cert")
+            .to_storage_bytes()
+            .expect("cert bytes");
+        let payload = sign_disclosure(
+            &peer_agent,
+            new_user.user_id().0,
+            cert_bytes,
+            local.agent_id().0,
+            now,
+        )
+        .expect("sign");
+        let (typed, mut rx) = make_typed_payload(
+            peer_agent.agent_id(),
+            payload,
+            true,
+            Some(TrustDecision::Unknown),
+            now,
+        );
+        let outcome = runtime.handle_inbound_payload(local.agent_id(), typed, false, false, now);
+        assert!(matches!(
+            outcome,
+            InboundDisclosureOutcome::Accepted {
+                policy_action: DisclosurePolicyAction::Allow,
+                ..
+            }
+        ));
+        assert!(rx.try_recv().expect("ack").is_ok());
+        assert!(store
+            .list_prompts(true, None, 64, now)
+            .expect("prompts")
+            .is_empty());
+        assert_eq!(
+            store.list_policies(None, None).expect("policies").len(),
+            1,
+            "read-time resolution must not mutate persisted policies"
+        );
+
+        // Deny on old_user beats Allow on new_user (no laundering via key rotation).
+        store
+            .upsert_policy(
+                DisclosureTarget::PeerUser(hex::encode(old_user.user_id().0)),
+                DisclosureDecision::Deny,
+                now + 1,
+            )
+            .expect("deny old_user");
+        store
+            .upsert_policy(
+                DisclosureTarget::PeerUser(hex::encode(new_user.user_id().0)),
+                DisclosureDecision::Allow,
+                now + 2,
+            )
+            .expect("allow new_user");
+        assert_eq!(
+            runtime
+                .evaluate_outbound_policy(
+                    &peer_agent.agent_id(),
+                    Some(&new_user.user_id()),
+                    now + 3,
+                )
+                .expect("eval"),
+            DisclosurePolicyAction::Deny
+        );
+        assert!(runtime
+            .build_authorized_disclosure(
+                &local,
+                &peer_agent.agent_id(),
+                Some(&new_user.user_id()),
+                now + 3,
+            )
+            .expect("build")
             .is_none());
     }
 }

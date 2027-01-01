@@ -67305,16 +67305,27 @@ pub(in crate::server) mod tests {
 
         let (delegation_floors_path, delegation_floors) =
             crate::server::load_delegation_floors_for_data_dir(data_dir).await;
+        let succession_path = data_dir.join(x0x::succession::USER_SUCCESSION_FILE);
+        let succession = Arc::new(std::sync::RwLock::new(
+            match x0x::succession::SuccessionStore::load(&succession_path) {
+                Ok(store) => store,
+                Err(err) => x0x::succession::SuccessionStore::poisoned(err.to_string()),
+            },
+        ));
+        agent.install_succession_store(Arc::clone(&succession));
         let disclosure_store = Arc::new(
             x0x::disclosure::DisclosureStore::open(
                 data_dir.join(x0x::disclosure::DISCLOSURE_POLICY_FILE),
             )
             .expect("open test disclosure_policy_v1.json"),
         );
-        let disclosure_runtime = Arc::new(x0x::disclosure::DisclosureRuntime::new(
-            Arc::clone(&disclosure_store),
-            x0x::disclosure::DisclosureDefault::Ask,
-        ));
+        let disclosure_runtime = Arc::new(
+            x0x::disclosure::DisclosureRuntime::new(
+                Arc::clone(&disclosure_store),
+                x0x::disclosure::DisclosureDefault::Ask,
+            )
+            .with_succession_store(Arc::clone(&succession)),
+        );
         let state = Arc::new(AppState {
             inference: std::sync::RwLock::new(None),
             // ADR-0043 r4: the shared test state runs the ceremony ENABLED so
@@ -67370,8 +67381,8 @@ pub(in crate::server) mod tests {
             delegation_floors_persistence_lock: Mutex::new(
                 crate::server::state::DelegationFloorsPersistenceState::default(),
             ),
-            succession: RwLock::new(x0x::succession::SuccessionStore::new()),
-            succession_path: data_dir.join(x0x::succession::USER_SUCCESSION_FILE),
+            succession,
+            succession_path,
             directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
             directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
             directory_subscriptions_path: data_dir.join("directory-subscriptions.json"),

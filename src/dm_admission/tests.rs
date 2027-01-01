@@ -700,3 +700,188 @@ async fn typed_route_does_not_see_an_allowed_human() {
     assert_eq!(message.payload, b"hello");
     assert_eq!(message.trust_decision, Some(TrustDecision::Accept));
 }
+
+fn link_user_keys(
+    dir: &std::path::Path,
+    old: &UserKeypair,
+    new: &UserKeypair,
+) -> std::sync::Arc<std::sync::RwLock<crate::succession::SuccessionStore>> {
+    use x0x_identity::user_key_link::{NextKeyCommitment, UserKeyLink};
+
+    let path = dir.join(crate::succession::USER_SUCCESSION_FILE);
+    let mut store = crate::succession::SuccessionStore::new();
+    let commitment =
+        NextKeyCommitment::issue(old, new.public_key().as_bytes(), 1, 100).expect("commitment");
+    assert!(store.record_commitment(&path, commitment).expect("commit"));
+    let link = UserKeyLink::issue(old, new, 2, 200).expect("link");
+    assert!(store.record_link(&path, link, 1_000).expect("link"));
+    std::sync::Arc::new(std::sync::RwLock::new(store))
+}
+
+#[tokio::test]
+async fn user_trust_lineage_blocked_ancestor_beats_newer_allow_no_laundering() {
+    let (dir, agent, owner, devices, peer) = owned_daemon_with_sync_and_peer().await;
+    let old_human = UserKeypair::generate().unwrap();
+    let new_human = UserKeypair::generate().unwrap();
+    let succession = link_user_keys(dir.path(), &old_human, &new_human);
+    agent.install_succession_store(std::sync::Arc::clone(&succession));
+
+    announce(&agent, &peer, Some(&new_human)).await;
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Blocked {
+                user_id: old_human.user_id().0,
+                label: Some("Spam".into()),
+                blocked_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Allowed {
+                user_id: new_human.user_id().0,
+                label: Some("Rotated".into()),
+                allowed_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::RejectBlocked)
+    );
+
+    agent
+        .contact_store
+        .write()
+        .await
+        .set_trust(&peer.agent.agent_id(), TrustLevel::Trusted);
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::RejectBlocked)
+    );
+    agent
+        .contact_store
+        .write()
+        .await
+        .remove(&peer.agent.agent_id());
+
+    let index = devices.user_trust_index().await;
+    assert!(index.is_blocked(&old_human.user_id().0));
+    assert!(index.is_allowed(&new_human.user_id().0));
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Removed {
+                user_id: old_human.user_id().0,
+                deleted_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+    let after_unblock = admission(&agent, &peer, &peer.machine_id(), false).await;
+    assert_eq!(after_unblock.reason, Some(DmAcceptReason::AllowedHuman));
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Removed {
+                user_id: new_human.user_id().0,
+                deleted_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+}
+
+#[tokio::test]
+async fn user_trust_lineage_allowed_carries_over_across_user_key_link() {
+    use x0x_identity::user_key_link::UserKeyRevocation;
+
+    let (dir, agent, owner, devices, peer) = owned_daemon_with_sync_and_peer().await;
+    let old_human = UserKeypair::generate().unwrap();
+    let new_human = UserKeypair::generate().unwrap();
+    let succession = link_user_keys(dir.path(), &old_human, &new_human);
+    agent.install_succession_store(std::sync::Arc::clone(&succession));
+
+    announce(&agent, &peer, Some(&new_human)).await;
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Allowed {
+                user_id: old_human.user_id().0,
+                label: Some("Ben".into()),
+                allowed_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+
+    let admitted = admission(&agent, &peer, &peer.machine_id(), false).await;
+    assert_eq!(admitted.decision, TrustDecision::Accept);
+    assert_eq!(admitted.reason, Some(DmAcceptReason::AllowedHuman));
+    assert!(devices
+        .user_trust_index()
+        .await
+        .get(&new_human.user_id().0)
+        .is_none());
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Removed {
+                user_id: old_human.user_id().0,
+                deleted_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Allowed {
+                user_id: old_human.user_id().0,
+                label: Some("Ben".into()),
+                allowed_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+    let rev = UserKeyRevocation::issue_self(&new_human, 1, 500).expect("revocation");
+    succession
+        .write()
+        .unwrap()
+        .record_revocation(
+            &dir.path().join(crate::succession::USER_SUCCESSION_FILE),
+            rev,
+            2_000,
+        )
+        .expect("record revocation");
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+}

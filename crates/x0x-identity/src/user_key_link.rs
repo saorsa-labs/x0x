@@ -1091,6 +1091,21 @@ impl SuccessionLedger {
         self.keys.keys().map(|k| k.0).collect()
     }
 
+    /// Whether the ledger contains no user-key statements.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Verified ML-DSA-65 public key recorded for `id`, if known to the ledger.
+    #[must_use]
+    pub fn public_key_for(&self, id: &UserId) -> Option<&[u8]> {
+        self.keys
+            .get(id)
+            .filter(|s| !s.public_key.is_empty())
+            .map(|s| s.public_key.as_slice())
+    }
+
     /// Whether the ledger holds a commitment from `id`.
     #[must_use]
     pub fn has_commitment(&self, id: &UserId) -> bool {

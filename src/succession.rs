@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use x0x_identity::agent_key_link::{AgentKeyLinkError, AgentKeySuccession};
 use x0x_identity::identity::{AgentCertificate, AgentId, UserId};
 use x0x_identity::user_key_link::{
-    NextKeyCommitment, SuccessionLedger, UserKeyLink, UserKeyLinkError, UserKeyRecovery,
+    NextKeyCommitment, Stance, SuccessionLedger, UserKeyLink, UserKeyLinkError, UserKeyRecovery,
     UserKeyRevocation, MAX_LINEAGE_DEPTH, MAX_STATEMENTS_PER_KIND, USER_PUBLIC_KEY_LEN,
 };
 
@@ -660,6 +660,38 @@ impl SuccessionStore {
     #[must_use]
     pub fn ledger(&self) -> &SuccessionLedger {
         &self.ledger
+    }
+
+    #[must_use]
+    pub fn is_user_ledger_empty(&self) -> bool {
+        self.poisoned_reason.is_none() && self.ledger.is_empty()
+    }
+
+    /// Resolve a stance map for `user_id` via [`SuccessionLedger::resolve_stance`].
+    ///
+    /// Returns `None` without calling `build_stances` when the store is healthy
+    /// and `user_id` has no entry in the ledger, letting callers take a direct
+    /// zero-allocation lookup. When poisoned, fails closed (`Some(Some(Block))`
+    /// if `any_block`, else `Some(None)`).
+    #[must_use]
+    pub fn resolve_user_stance_with<F>(
+        &self,
+        user_id: &UserId,
+        any_block: bool,
+        build_stances: F,
+    ) -> Option<Option<Stance>>
+    where
+        F: FnOnce() -> HashMap<UserId, Stance>,
+    {
+        if self.poisoned_reason.is_some() {
+            return Some(any_block.then_some(Stance::Block));
+        }
+        let pk = self.ledger.public_key_for(user_id)?;
+        let stances = build_stances();
+        match self.ledger.resolve_stance(pk, &stances) {
+            Ok(resolved) => Some(resolved.stance),
+            Err(_) => Some(Some(Stance::Block)),
+        }
     }
 }
 

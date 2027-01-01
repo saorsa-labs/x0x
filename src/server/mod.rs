@@ -2031,6 +2031,21 @@ async fn serve_with_options_inner(
 
     let (delegation_floors_path, delegation_floors) =
         load_delegation_floors_for_data_dir(&config.data_dir).await;
+    let succession_path = config.data_dir.join(x0x::succession::USER_SUCCESSION_FILE);
+    let succession = Arc::new(std::sync::RwLock::new(
+        match x0x::succession::SuccessionStore::load(&succession_path) {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::error!(
+                    %err,
+                    path = %succession_path.display(),
+                    "failed to load user-succession.bin; failing closed without modifying file"
+                );
+                x0x::succession::SuccessionStore::poisoned(err.to_string())
+            }
+        },
+    ));
+    agent.install_succession_store(Arc::clone(&succession));
     let disclosure_store = Arc::new(
         x0x::disclosure::DisclosureStore::open(
             config
@@ -2039,10 +2054,13 @@ async fn serve_with_options_inner(
         )
         .map_err(|e| anyhow::anyhow!("failed to open disclosure store: {e}"))?,
     );
-    let disclosure_runtime = Arc::new(x0x::disclosure::DisclosureRuntime::new(
-        Arc::clone(&disclosure_store),
-        config.identity.disclosure_default,
-    ));
+    let disclosure_runtime = Arc::new(
+        x0x::disclosure::DisclosureRuntime::new(
+            Arc::clone(&disclosure_store),
+            config.identity.disclosure_default,
+        )
+        .with_succession_store(Arc::clone(&succession)),
+    );
     let state = Arc::new(AppState {
         agent: Arc::clone(&agent),
         instance_name,
@@ -2088,21 +2106,8 @@ async fn serve_with_options_inner(
         delegation_floors_persistence_lock: Mutex::new(
             state::DelegationFloorsPersistenceState::default(),
         ),
-        succession: RwLock::new({
-            let succession_path = config.data_dir.join(x0x::succession::USER_SUCCESSION_FILE);
-            match x0x::succession::SuccessionStore::load(&succession_path) {
-                Ok(store) => store,
-                Err(err) => {
-                    tracing::error!(
-                        %err,
-                        path = %succession_path.display(),
-                        "failed to load user-succession.bin; failing closed without modifying file"
-                    );
-                    x0x::succession::SuccessionStore::poisoned(err.to_string())
-                }
-            }
-        }),
-        succession_path: config.data_dir.join(x0x::succession::USER_SUCCESSION_FILE),
+        succession,
+        succession_path,
         directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
         directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
         directory_subscriptions_path: config.data_dir.join("directory-subscriptions.json"),
