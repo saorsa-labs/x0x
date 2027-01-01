@@ -10103,17 +10103,25 @@ pub(crate) async fn ingest_share_grant_revocation_records(
 
 /// Verify and apply one inbound `x0x.revocation.v4` payload (#2478).
 ///
-/// Decodes strictly with size bounds, runs stateless signature and structural
-/// verification outside the store lock, then applies and atomically persists
-/// to `path` under the shared [`succession::SuccessionStore`] write lock.
-/// Invalid, duplicate, or poisoned-store writes are ignored cleanly without
-/// panicking. Returns `true` when the store state changed and was persisted.
-pub(crate) fn ingest_revocation_v4_payload(
+/// Decodes strictly with size bounds, refuses remote `AgentSuccession`
+/// records (fail-closed until dual-consent / agent-signed proof is defined),
+/// drops user-key records for untracked `user_id`s before signature checks or
+/// disk writes (preventing global `LedgerFull` DoS), runs stateless signature
+/// and structural verification outside the store lock, then applies and
+/// atomically persists to `path` under the shared [`succession::SuccessionStore`]
+/// write lock. Invalid, duplicate, or poisoned-store writes are ignored
+/// cleanly without panicking. Returns `true` when the store state changed and
+/// was persisted.
+pub(crate) fn ingest_revocation_v4_payload<F>(
     store: &std::sync::RwLock<succession::SuccessionStore>,
     path: &std::path::Path,
     payload: &[u8],
     now_ms: u64,
-) -> bool {
+    is_tracked_externally: F,
+) -> bool
+where
+    F: FnOnce(&identity::UserId) -> bool,
+{
     if payload.len() > succession::MAX_REVOCATION_V4_PAYLOAD_BYTES {
         tracing::debug!(
             len = payload.len(),
@@ -10128,6 +10136,39 @@ pub(crate) fn ingest_revocation_v4_payload(
             return false;
         }
     };
+    let subject_user_id = match record.subject_user_id() {
+        Ok(Some(user_id)) => user_id,
+        Ok(None) => {
+            tracing::debug!(
+                "v4 AgentSuccession ignored on remote gossip: requires local durable-owner route"
+            );
+            return false;
+        }
+        Err(err) => {
+            tracing::debug!(%err, "v4 succession payload rejected: invalid subject key");
+            return false;
+        }
+    };
+    let (poisoned, in_store) = {
+        let guard = store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            guard.poisoned_reason().is_some(),
+            guard.tracks_user(&subject_user_id),
+        )
+    };
+    if poisoned {
+        tracing::warn!("v4 succession payload ignored: local succession store is poisoned");
+        return false;
+    }
+    if !in_store && !is_tracked_externally(&subject_user_id) {
+        tracing::debug!(
+            user_id = %hex::encode(subject_user_id.0),
+            "v4 succession payload ignored: user_id is not tracked locally"
+        );
+        return false;
+    }
     if let Err(err) = record.verify_stateless(now_ms / 1000) {
         tracing::debug!(
             %err,
@@ -10152,6 +10193,61 @@ pub(crate) fn ingest_revocation_v4_payload(
             false
         }
     }
+}
+
+async fn ingest_revocation_v4_for_listener(
+    owner_trust: &owner_trust::OwnerTrust,
+    identity_dir: Option<&std::path::Path>,
+    payload: bytes::Bytes,
+    now_ms: u64,
+) -> bool {
+    let Some(store) = owner_trust.succession_store() else {
+        return false;
+    };
+    let Some(path) = owner_trust
+        .succession_path()
+        .or_else(|| identity_dir.map(|dir| dir.join(succession::USER_SUCCESSION_FILE)))
+    else {
+        return false;
+    };
+    if payload.len() > succession::MAX_REVOCATION_V4_PAYLOAD_BYTES {
+        return false;
+    }
+    let Ok(record) = succession::SuccessionWireRecord::decode(&payload) else {
+        return false;
+    };
+    let Ok(Some(subject_user_id)) = record.subject_user_id() else {
+        return false;
+    };
+    let (poisoned, in_store) = {
+        let guard = store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            guard.poisoned_reason().is_some(),
+            guard.tracks_user(&subject_user_id),
+        )
+    };
+    if poisoned {
+        return false;
+    }
+    let tracked_externally = if in_store {
+        false
+    } else {
+        owner_trust
+            .tracks_user_for_succession(&subject_user_id)
+            .await
+    };
+    if !in_store && !tracked_externally {
+        return false;
+    }
+    tokio::task::spawn_blocking(move || {
+        ingest_revocation_v4_payload(&store, &path, &payload, now_ms, |uid| {
+            tracked_externally && *uid == subject_user_id
+        })
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// #1107: whether the consent record at `path` applies to `identity`.
@@ -21294,29 +21390,22 @@ impl Agent {
                         .await;
                         continue;
                     }
-                    // #2478 / #2750: user-key and agent-key succession records on the v4 carrier.
+                    // #2478 / #2750: user-key succession records on the v4 carrier.
                     DiscoveryMessage::RevocationV4(msg) => {
                         if !msg.verified {
                             continue;
                         }
-                        if let Some(store) = owner_trust_for_listener.succession_store() {
-                            let path = owner_trust_for_listener.succession_path().or_else(|| {
-                                identity_dir_for_listener
-                                    .as_ref()
-                                    .map(|dir| dir.join(succession::USER_SUCCESSION_FILE))
-                            });
-                            if let Some(path) = path {
-                                let payload = msg.payload;
-                                let now_ms = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                                    .unwrap_or(0);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    ingest_revocation_v4_payload(&store, &path, &payload, now_ms)
-                                })
-                                .await;
-                            }
-                        }
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                            .unwrap_or(0);
+                        let _ = ingest_revocation_v4_for_listener(
+                            &owner_trust_for_listener,
+                            identity_dir_for_listener.as_deref(),
+                            msg.payload,
+                            now_ms,
+                        )
+                        .await;
                         continue;
                     }
                     // ADR-0043 §3.3: a carried ActivationBundle under the
@@ -73960,6 +74049,7 @@ mod announce_blob_consent_tests {
 
         let o1 = identity::UserKeypair::generate().unwrap();
         let o2 = identity::UserKeypair::generate().unwrap();
+        let tracked = o1.user_id();
         let commitment = x0x_identity::user_key_link::NextKeyCommitment::issue(
             &o1,
             o2.public_key().as_bytes(),
@@ -73978,13 +74068,18 @@ mod announce_blob_consent_tests {
 
         // Malformed, oversized, and tampered payloads are rejected cleanly.
         assert!(!ingest_revocation_v4_payload(
-            &store, &path, b"garbage", 1_000
+            &store,
+            &path,
+            b"garbage",
+            1_000,
+            |uid| *uid == tracked,
         ));
         assert!(!ingest_revocation_v4_payload(
             &store,
             &path,
             &vec![0u8; succession::MAX_REVOCATION_V4_PAYLOAD_BYTES + 1],
             1_000,
+            |uid| *uid == tracked,
         ));
         let mut bad_commit = commitment;
         bad_commit.signature[0] ^= 0x55;
@@ -73995,22 +74090,25 @@ mod announce_blob_consent_tests {
             &store,
             &path,
             &bad_commit_bytes,
-            1_000
+            1_000,
+            |uid| *uid == tracked,
         ));
         assert!(!path.exists());
 
-        // Valid commitment persists; duplicate replay is a clean no-op.
+        // Valid commitment for a tracked user persists; duplicate replay is a clean no-op.
         assert!(ingest_revocation_v4_payload(
             &store,
             &path,
             &commit_bytes,
-            1_000
+            1_000,
+            |uid| *uid == tracked,
         ));
         assert!(!ingest_revocation_v4_payload(
             &store,
             &path,
             &commit_bytes,
-            1_500
+            1_500,
+            |uid| *uid == tracked,
         ));
 
         // Valid link persists; duplicate replay is a clean no-op.
@@ -74018,17 +74116,35 @@ mod announce_blob_consent_tests {
             &store,
             &path,
             &link_bytes,
-            2_000
+            2_000,
+            |_| false,
         ));
         assert!(!ingest_revocation_v4_payload(
             &store,
             &path,
             &link_bytes,
-            2_500
+            2_500,
+            |_| false,
+        ));
+
+        // Successor O2 is now tracked via the ledger itself, so O2 revocations
+        // are accepted without needing an external tracker entry for O2.
+        let o2_rev =
+            x0x_identity::user_key_link::UserKeyRevocation::issue_self(&o2, 1, 300).unwrap();
+        let o2_rev_bytes = succession::SuccessionWireRecord::UserKeyRevocation(o2_rev)
+            .encode()
+            .unwrap();
+        assert!(ingest_revocation_v4_payload(
+            &store,
+            &path,
+            &o2_rev_bytes,
+            3_000,
+            |_| false,
         ));
 
         let reloaded = succession::SuccessionStore::load(&path).unwrap();
         assert!(reloaded.user_lineage(&o1.user_id()).retired);
+        assert!(reloaded.user_lineage(&o2.user_id()).revoked);
         assert_eq!(
             reloaded.user_lineage(&o1.user_id()).successor,
             Some(hex::encode(o2.user_id().0))
@@ -74043,8 +74159,154 @@ mod announce_blob_consent_tests {
             &poisoned,
             &poisoned_path,
             &commit_bytes,
-            3_000
+            3_000,
+            |_| true,
         ));
         assert_eq!(std::fs::read(&poisoned_path).unwrap(), b"corrupt-on-disk");
+    }
+
+    #[test]
+    fn revocation_v4_inbound_refuses_foreign_owner_agent_succession_hijack() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(succession::USER_SUCCESSION_FILE);
+        let store = std::sync::RwLock::new(succession::SuccessionStore::new());
+
+        let real_owner = identity::UserKeypair::generate().unwrap();
+        let attacker_owner = identity::UserKeypair::generate().unwrap();
+        let victim_agent = identity::AgentKeypair::generate().unwrap();
+        let attacker_agent = identity::AgentKeypair::generate().unwrap();
+        let real_successor = identity::AgentKeypair::generate().unwrap();
+
+        // Attacker certifies victim's public key unilaterally without agent consent.
+        let forged_cert = identity::AgentCertificate::issue_for_public_key(
+            &attacker_owner,
+            victim_agent.public_key().as_bytes(),
+            None,
+        )
+        .unwrap();
+        let hijack_succ = x0x_identity::agent_key_link::AgentKeySuccession::issue(
+            &attacker_owner,
+            victim_agent.agent_id(),
+            &attacker_agent,
+            1,
+            100,
+            "hijack".into(),
+        )
+        .unwrap();
+        let hijack_bytes = succession::SuccessionWireRecord::AgentSuccession {
+            succession: hijack_succ,
+            owner_cert: forged_cert,
+        }
+        .encode()
+        .unwrap();
+
+        // Remote v4 ingest refuses AgentSuccession fail-closed.
+        assert!(!ingest_revocation_v4_payload(
+            &store,
+            &path,
+            &hijack_bytes,
+            1_000,
+            |_| true,
+        ));
+        assert!(!path.exists());
+        assert_eq!(
+            store
+                .read()
+                .unwrap()
+                .agent_lineage(&victim_agent.agent_id())
+                .successor,
+            None
+        );
+
+        // Victim's real owner can still record the legitimate succession locally.
+        let real_cert = identity::AgentCertificate::issue(&real_owner, &victim_agent).unwrap();
+        let real_succ = x0x_identity::agent_key_link::AgentKeySuccession::issue(
+            &real_owner,
+            victim_agent.agent_id(),
+            &real_successor,
+            1,
+            200,
+            "legitimate rotate".into(),
+        )
+        .unwrap();
+        assert!(store
+            .write()
+            .unwrap()
+            .record_agent_succession(&path, real_succ, &real_cert, 2_000)
+            .unwrap());
+        assert_eq!(
+            store
+                .read()
+                .unwrap()
+                .agent_lineage(&victim_agent.agent_id())
+                .successor,
+            Some(hex::encode(real_successor.agent_id().as_bytes()))
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_v4_inbound_drops_untracked_flood_and_preserves_owner_capacity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(succession::USER_SUCCESSION_FILE);
+        let store = std::sync::Arc::new(std::sync::RwLock::new(succession::SuccessionStore::new()));
+        let local_owner = identity::UserKeypair::generate().unwrap();
+        let owner_trust = owner_trust::OwnerTrust::new(
+            Some(local_owner.user_id()),
+            dm_inbox::AuthenticatedMachineBindings::default(),
+        );
+        owner_trust.install_succession_store_with_path(std::sync::Arc::clone(&store), path.clone());
+
+        // Flood with throwaway self-signed user revocations and commitments.
+        for i in 0..64u64 {
+            let throwaway = identity::UserKeypair::generate().unwrap();
+            let rev =
+                x0x_identity::user_key_link::UserKeyRevocation::issue_self(&throwaway, 1, 100 + i)
+                    .unwrap();
+            let rev_bytes = bytes::Bytes::from(
+                succession::SuccessionWireRecord::UserKeyRevocation(rev)
+                    .encode()
+                    .unwrap(),
+            );
+            assert!(
+                !ingest_revocation_v4_for_listener(&owner_trust, None, rev_bytes, 1_000 + i,).await
+            );
+
+            let throwaway_next = identity::UserKeypair::generate().unwrap();
+            let commit = x0x_identity::user_key_link::NextKeyCommitment::issue(
+                &throwaway,
+                throwaway_next.public_key().as_bytes(),
+                1,
+                100 + i,
+            )
+            .unwrap();
+            let commit_bytes = bytes::Bytes::from(
+                succession::SuccessionWireRecord::NextKeyCommitment(commit)
+                    .encode()
+                    .unwrap(),
+            );
+            assert!(
+                !ingest_revocation_v4_for_listener(&owner_trust, None, commit_bytes, 2_000 + i,)
+                    .await
+            );
+        }
+
+        // Untracked flood neither wrote to disk nor consumed any ledger slots.
+        assert_eq!(store.read().unwrap().persisted_event_count(), 0);
+        assert!(!path.exists());
+
+        // Local owner's own revocation succeeds cleanly with full capacity intact.
+        let owner_rev =
+            x0x_identity::user_key_link::UserKeyRevocation::issue_self(&local_owner, 1, 500)
+                .unwrap();
+        store
+            .write()
+            .unwrap()
+            .record_revocation(&path, owner_rev, 5_000)
+            .unwrap();
+        assert_eq!(store.read().unwrap().persisted_event_count(), 1);
+        assert!(store
+            .read()
+            .unwrap()
+            .is_owner_retired_or_revoked(&local_owner.user_id()));
     }
 }

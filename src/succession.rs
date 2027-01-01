@@ -126,6 +126,22 @@ impl SuccessionWireRecord {
             .map_err(|e| SuccessionWireError::Bincode(e.to_string()))
     }
 
+    /// The subject [`UserId`] for user-key succession records, or `None` for
+    /// [`Self::AgentSuccession`].
+    pub fn subject_user_id(&self) -> Result<Option<UserId>, SuccessionError> {
+        match self {
+            Self::NextKeyCommitment(commitment) => Ok(Some(commitment.current_user_id()?)),
+            Self::UserKeyLink(link) => Ok(Some(user_id_from_pk_bytes(&link.old_public_key)?)),
+            Self::UserKeyRecovery(recovery) => {
+                Ok(Some(user_id_from_pk_bytes(&recovery.old_public_key)?))
+            }
+            Self::UserKeyRevocation(revocation) => {
+                Ok(Some(user_id_from_pk_bytes(&revocation.user_public_key)?))
+            }
+            Self::AgentSuccession { .. } => Ok(None),
+        }
+    }
+
     /// Stateless structural and cryptographic check without local ledger state.
     ///
     /// Used by the storm-control relay validator and as a pre-lock check on
@@ -863,6 +879,12 @@ impl SuccessionStore {
     #[must_use]
     pub fn is_user_ledger_empty(&self) -> bool {
         self.poisoned_reason.is_none() && self.ledger.is_empty()
+    }
+
+    /// Whether `user_id` is already present in this store's verified user ledger.
+    #[must_use]
+    pub fn tracks_user(&self, user_id: &UserId) -> bool {
+        self.poisoned_reason.is_none() && self.ledger.public_key_for(user_id).is_some()
     }
 
     /// Total number of persisted user-key and agent-key succession events.

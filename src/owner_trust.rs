@@ -826,6 +826,36 @@ impl OwnerTrust {
             .clone()
     }
 
+    /// Whether this node tracks `user_id` outside `SuccessionStore`: as the
+    /// local owner (keypair or installed local owner cert) or as an active
+    /// `Allowed`/`Blocked` entry in [`OwnerSyncStore::user_trust_index`].
+    pub(crate) async fn tracks_user_for_succession(&self, user_id: &UserId) -> bool {
+        if self.local_owner == Some(*user_id) {
+            return true;
+        }
+        let cert_owner = self
+            .local_owner_cert
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|c| c.user_id().ok()));
+        if cert_owner == Some(*user_id) {
+            return true;
+        }
+        if let Some(devices) = self.device_store() {
+            let index = devices.user_trust_index().await;
+            if matches!(
+                index.get(&user_id.0),
+                Some(
+                    crate::user_trust::UserTrustState::Allowed { .. }
+                        | crate::user_trust::UserTrustState::Blocked { .. }
+                )
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether the transport-authenticated `machine_id` is in this device's
     /// VERIFIED owner enrollment set (#1040): this install has an owner, the
     /// device set is installed, the machine is not in the ADR-0018
