@@ -32,6 +32,8 @@ pub(super) enum OutboundDisclosureAttempt {
 fn disclosure_send_config() -> x0x::dm::DmSendConfig {
     x0x::dm::DmSendConfig {
         require_gossip: true,
+        require_gossip_ack: true,
+        require_durable_app_ack: true,
         prefer_raw_quic_if_connected: false,
         dial_for_raw_quic: false,
         raw_quic_receive_ack_timeout: None,
@@ -320,6 +322,8 @@ mod tests {
     fn disclosure_send_config_is_gossip_only_durable() {
         let cfg = disclosure_send_config();
         assert!(cfg.require_gossip);
+        assert!(cfg.require_gossip_ack);
+        assert!(cfg.require_durable_app_ack);
         assert!(!cfg.prefer_raw_quic_if_connected);
         assert!(!cfg.dial_for_raw_quic);
         assert!(cfg.raw_quic_receive_ack_timeout.is_none());
