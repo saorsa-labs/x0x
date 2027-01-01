@@ -2604,7 +2604,6 @@ enum FileRequestsSub {
     },
 }
 
-/// Key lifecycle sub-actions (`x0x identity revoke`, `x0x identity revocations`).
 #[derive(Subcommand)]
 enum IdentityUserKeySub {
     /// Commit this daemon's user key to a next-key digest for pre-rotation.
@@ -2639,6 +2638,7 @@ enum IdentityUserKeySub {
     },
 }
 
+/// Key lifecycle sub-actions (`x0x identity revoke`, `x0x identity revocations`).
 #[derive(Subcommand)]
 enum IdentitySub {
     /// Revoke this daemon's agent or machine, or an owner-authorized

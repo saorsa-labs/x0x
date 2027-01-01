@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 277,
+  "endpoint_count": 284,
   "endpoints": [
     {
       "category": "status",
@@ -618,7 +618,15 @@
       "method": "POST",
       "path": "/identity/user-key/rotate",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "link",
+            "required": true
+          }
+        ],
+        "kind": "fields"
       },
       "reversible": false,
       "since": "unreleased"
@@ -631,7 +639,15 @@
       "method": "POST",
       "path": "/identity/user-key/recover",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "recovery",
+            "required": true
+          }
+        ],
+        "kind": "fields"
       },
       "reversible": false,
       "since": "unreleased"
@@ -644,7 +660,33 @@
       "method": "POST",
       "path": "/identity/user-key/revoke",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "authority",
+            "required": true
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "revocation",
+            "required": false
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "seq",
+            "required": false
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "issued_at",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       },
       "reversible": false,
       "since": "unreleased"
@@ -657,15 +699,7 @@
       "method": "GET",
       "path": "/users/:user_id/lineage",
       "request": {
-        "fields": [
-          {
-            "cli": "USER_ID",
-            "in": "path",
-            "name": "user_id",
-            "required": true
-          }
-        ],
-        "kind": "fields"
+        "kind": "none"
       },
       "reversible": true,
       "since": "unreleased"
@@ -678,7 +712,21 @@
       "method": "POST",
       "path": "/owner/agents/:id/succeed",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "succession",
+            "required": true
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "agent_cert",
+            "required": true
+          }
+        ],
+        "kind": "fields"
       },
       "reversible": false,
       "since": "unreleased"
@@ -691,15 +739,7 @@
       "method": "GET",
       "path": "/agents/:agent_id/lineage",
       "request": {
-        "fields": [
-          {
-            "cli": "AGENT_ID",
-            "in": "path",
-            "name": "agent_id",
-            "required": true
-          }
-        ],
-        "kind": "fields"
+        "kind": "none"
       },
       "reversible": true,
       "since": "unreleased"

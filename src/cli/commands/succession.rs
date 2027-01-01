@@ -2,8 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use super::print_value;
-use crate::cli::client::DaemonClient;
+use crate::cli::{print_value, DaemonClient};
 
 fn parse_json_arg(raw: &str, what: &str) -> Result<serde_json::Value> {
     serde_json::from_str(raw).with_context(|| format!("invalid JSON for {what}"))

@@ -2072,8 +2072,12 @@ async fn serve_with_options_inner(
             match x0x::succession::SuccessionStore::load(&succession_path) {
                 Ok(store) => store,
                 Err(err) => {
-                    tracing::warn!(%err, path = %succession_path.display(), "failed to load user-succession.bin; starting empty");
-                    x0x::succession::SuccessionStore::new()
+                    tracing::error!(
+                        %err,
+                        path = %succession_path.display(),
+                        "failed to load user-succession.bin; failing closed without modifying file"
+                    );
+                    x0x::succession::SuccessionStore::poisoned(err.to_string())
                 }
             }
         }),

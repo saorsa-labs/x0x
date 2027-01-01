@@ -692,6 +692,7 @@ impl UploadCap {
             crate::REVOCATION_TOPIC,
             crate::REVOCATION_V2_TOPIC,
             crate::REVOCATION_V3_TOPIC,
+            crate::REVOCATION_V4_TOPIC,
         ] {
             never_wait_topics.insert(TopicId::from_entity(topic.as_bytes()));
         }

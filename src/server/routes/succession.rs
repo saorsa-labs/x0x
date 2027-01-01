@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use x0x_identity::agent_key_link::AgentKeySuccession;
-use x0x_identity::identity::{AgentId, UserId};
+use x0x_identity::identity::{AgentCertificate, AgentId, UserId};
 use x0x_identity::user_key_link::{
     NextKeyCommitment, UserKeyLink, UserKeyRecovery, UserKeyRevocation,
 };
@@ -21,6 +21,7 @@ use super::super::{api_error, bad_request};
 use crate::succession::SuccessionError;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::server) struct CommitmentRequest {
     next_public_key_b64: String,
     seq: u64,
@@ -29,17 +30,29 @@ pub(in crate::server) struct CommitmentRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::server) struct RotateRequest {
     link: UserKeyLink,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::server) struct RecoverRequest {
     recovery: UserKeyRecovery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::server) enum RevokeAuthorityArg {
+    #[serde(rename = "self")]
+    SelfKey,
+    CommittedNext,
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::server) struct RevokeUserKeyRequest {
+    authority: RevokeAuthorityArg,
     #[serde(default)]
     revocation: Option<UserKeyRevocation>,
     #[serde(default)]
@@ -49,8 +62,10 @@ pub(in crate::server) struct RevokeUserKeyRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::server) struct SucceedAgentRequest {
     succession: AgentKeySuccession,
+    agent_cert: AgentCertificate,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,8 +109,14 @@ fn map_succession_error(err: SuccessionError) -> (StatusCode, Json<serde_json::V
         ),
         SuccessionError::InvalidAgentLineage => api_error(
             StatusCode::CONFLICT,
-            "agent succession would create a cycle or exceed lineage depth",
+            "agent succession would create a cycle, duplicate, or exceed lineage depth",
         ),
+        SuccessionError::InvalidAgentCert(msg) => {
+            bad_request(format!("invalid owner agent certificate: {msg}"))
+        }
+        SuccessionError::LedgerFull => {
+            api_error(StatusCode::CONFLICT, "agent succession ledger is full")
+        }
         SuccessionError::Io(e) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to persist user-succession.bin: {e}"),
@@ -224,9 +245,24 @@ pub(in crate::server) async fn user_key_revoke(
     if let Some(err) = require_durable_owner(&actor) {
         return err;
     }
-    let revocation = match req.revocation {
-        Some(rev) => rev,
-        None => {
+    let revocation = match (req.authority, req.revocation) {
+        (RevokeAuthorityArg::SelfKey, Some(rev)) => {
+            if rev.authority != 0 {
+                return bad_request(
+                    "revocation.authority does not match requested authority \"self\"",
+                );
+            }
+            rev
+        }
+        (RevokeAuthorityArg::CommittedNext, Some(rev)) => {
+            if rev.authority != 1 {
+                return bad_request(
+                    "revocation.authority does not match requested authority \"committed_next\"",
+                );
+            }
+            rev
+        }
+        (RevokeAuthorityArg::SelfKey, None) => {
             let Some(user_kp) = state.agent.identity().user_keypair() else {
                 return api_error(
                     StatusCode::CONFLICT,
@@ -240,9 +276,22 @@ pub(in crate::server) async fn user_key_revoke(
                 Err(e) => return bad_request(format!("failed to issue revocation: {e}")),
             }
         }
+        (RevokeAuthorityArg::CommittedNext, None) => {
+            return bad_request("authority \"committed_next\" requires a signed revocation record");
+        }
     };
+    let revocation_bytes = match bincode::serialize(&revocation) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to encode revocation: {e}"),
+            );
+        }
+    };
+    let accepted_at_ms = unix_now_ms();
     let mut store = state.succession.write().await;
-    if let Err(e) = store.record_revocation(&state.succession_path, revocation) {
+    if let Err(e) = store.record_revocation(&state.succession_path, revocation, accepted_at_ms) {
         return map_succession_error(e);
     }
     (
@@ -251,6 +300,7 @@ pub(in crate::server) async fn user_key_revoke(
             "ok": true,
             "data": {
                 "revoked": true,
+                "revocation_b64": BASE64.encode(&revocation_bytes),
             }
         })),
     )
@@ -298,7 +348,12 @@ pub(in crate::server) async fn owner_agent_succeed(
     let now_ms = unix_now_ms();
     let accepted = {
         let mut store = state.succession.write().await;
-        match store.record_agent_succession(&state.succession_path, req.succession, now_ms) {
+        match store.record_agent_succession(
+            &state.succession_path,
+            req.succession,
+            &req.agent_cert,
+            now_ms,
+        ) {
             Ok(accepted) => accepted,
             Err(e) => return map_succession_error(e),
         }
@@ -481,6 +536,8 @@ mod tests {
 
     #[tokio::test]
     async fn user_key_revoke_route_round_trip() {
+        assert!(serde_json::from_str::<RevokeUserKeyRequest>("{}").is_err());
+
         let (state, _dir) = test_state().await;
         let o1 = UserKeypair::generate().unwrap();
         let rev = UserKeyRevocation::issue_self(&o1, 1, 100).unwrap();
@@ -489,6 +546,7 @@ mod tests {
                 State(Arc::clone(&state)),
                 Extension(owner_actor()),
                 Json(RevokeUserKeyRequest {
+                    authority: RevokeAuthorityArg::SelfKey,
                     revocation: Some(rev),
                     seq: None,
                     issued_at: None,
@@ -499,6 +557,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["revoked"], true);
+        assert!(body["data"]["revocation_b64"].as_str().is_some());
         assert!(state
             .succession
             .read()
@@ -512,6 +571,7 @@ mod tests {
         let owner = UserKeypair::generate().unwrap();
         let a1 = AgentKeypair::generate().unwrap();
         let a2 = AgentKeypair::generate().unwrap();
+        let agent_cert = AgentCertificate::issue(&owner, &a1).unwrap();
         let succession =
             AgentKeySuccession::issue(&owner, a1.agent_id(), &a2, 1, 100, "rotate".into()).unwrap();
 
@@ -520,7 +580,10 @@ mod tests {
                 State(Arc::clone(&state)),
                 Extension(owner_actor()),
                 Path(hex::encode(a1.agent_id().as_bytes())),
-                Json(SucceedAgentRequest { succession }),
+                Json(SucceedAgentRequest {
+                    succession,
+                    agent_cert,
+                }),
             )
             .await,
         )

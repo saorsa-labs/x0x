@@ -6131,7 +6131,7 @@ const BULK_TOPIC_PREFIXES: &[&str] = &[
 
 /// Returns the X0X-0074 admission priority for an x0x topic name.
 ///
-/// The three revocation carriers match by exact name. Every other Critical
+/// The four revocation carriers match by exact name. Every other Critical
 /// or Bulk name matches a prefix. Critical prefixes are checked before Bulk
 /// so e.g. `x0x.test.discover.v1` lands on Critical even though `x0x.test.`
 /// is a substring of other bulk topics. Anything unmatched (presence,
@@ -6197,6 +6197,7 @@ fn register_x0x_topic_priorities(
         crate::REVOCATION_TOPIC,
         crate::REVOCATION_V2_TOPIC,
         crate::REVOCATION_V3_TOPIC,
+        crate::REVOCATION_V4_TOPIC,
     ] {
         registry.register(
             TopicId::from_entity(topic.as_bytes()),

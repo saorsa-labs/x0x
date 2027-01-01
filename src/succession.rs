@@ -12,10 +12,10 @@ use std::path::Path;
 use ant_quic::crypto::raw_public_keys::pqc::MlDsaPublicKey;
 use serde::{Deserialize, Serialize};
 use x0x_identity::agent_key_link::{AgentKeyLinkError, AgentKeySuccession};
-use x0x_identity::identity::{AgentId, UserId};
+use x0x_identity::identity::{AgentCertificate, AgentId, UserId};
 use x0x_identity::user_key_link::{
     NextKeyCommitment, SuccessionLedger, UserKeyLink, UserKeyLinkError, UserKeyRecovery,
-    UserKeyRevocation, MAX_LINEAGE_DEPTH, USER_PUBLIC_KEY_LEN,
+    UserKeyRevocation, MAX_LINEAGE_DEPTH, MAX_STATEMENTS_PER_KIND, USER_PUBLIC_KEY_LEN,
 };
 
 pub const USER_SUCCESSION_FILE: &str = "user-succession.bin";
@@ -31,8 +31,12 @@ pub enum SuccessionError {
     AgentKey(#[from] AgentKeyLinkError),
     #[error("owner key {0} is retired or revoked")]
     OwnerRetiredOrRevoked(String),
-    #[error("agent succession would create a cycle or exceed lineage depth")]
+    #[error("agent succession would create a cycle, duplicate, or exceed lineage depth")]
     InvalidAgentLineage,
+    #[error("agent succession missing valid owner certificate: {0}")]
+    InvalidAgentCert(String),
+    #[error("agent succession ledger is full (max {MAX_STATEMENTS_PER_KIND})")]
+    LedgerFull,
     #[error("persistence failed: {0}")]
     Io(#[from] io::Error),
     #[error("corrupt user-succession.bin: {0}")]
@@ -46,6 +50,7 @@ struct PersistedSuccession {
     recoveries: Vec<UserKeyRecovery>,
     revocations: Vec<UserKeyRevocation>,
     retired_at_ms: BTreeMap<[u8; 32], u64>,
+    revoked_at_ms: BTreeMap<[u8; 32], u64>,
     agent_successions: Vec<AgentKeySuccession>,
 }
 
@@ -92,6 +97,7 @@ pub struct SuccessionStore {
     ledger: SuccessionLedger,
     agent_successor: HashMap<[u8; 32], AgentKeySuccession>,
     agent_predecessors: HashMap<[u8; 32], Vec<[u8; 32]>>,
+    poisoned_reason: Option<String>,
 }
 
 fn user_id_from_pk_bytes(bytes: &[u8]) -> Result<UserId, UserKeyLinkError> {
@@ -107,6 +113,29 @@ impl SuccessionStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Fail-closed placeholder returned when `user-succession.bin` cannot be
+    /// loaded or decoded. All writes are refused without touching the file on
+    /// disk, and signature checks fail closed.
+    #[must_use]
+    pub fn poisoned(reason: String) -> Self {
+        Self {
+            poisoned_reason: Some(reason),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn poisoned_reason(&self) -> Option<&str> {
+        self.poisoned_reason.as_deref()
+    }
+
+    fn ensure_writable(&self) -> Result<(), SuccessionError> {
+        if let Some(reason) = &self.poisoned_reason {
+            return Err(SuccessionError::Corrupt(reason.clone()));
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Self, SuccessionError> {
@@ -157,13 +186,32 @@ impl SuccessionStore {
         for rev in &persisted.revocations {
             store.ledger.insert_revocation(rev)?;
         }
+        if persisted.agent_successions.len() > MAX_STATEMENTS_PER_KIND {
+            return Err(SuccessionError::LedgerFull);
+        }
         for succ in &persisted.agent_successions {
             succ.verify()?;
             let new_id = *succ.new_agent_id()?.as_bytes();
+            if store.agent_successor.contains_key(&succ.old_agent_id) {
+                return Err(SuccessionError::Corrupt(
+                    "duplicate agent succession old_agent_id".into(),
+                ));
+            }
+            if store
+                .agent_predecessors
+                .get(&new_id)
+                .is_some_and(|preds| !preds.is_empty())
+            {
+                return Err(SuccessionError::Corrupt(
+                    "duplicate agent succession new_agent_id".into(),
+                ));
+            }
+            if store.agent_would_cycle(succ.old_agent_id, new_id) {
+                return Err(SuccessionError::Corrupt("agent succession cycle".into()));
+            }
             store
                 .agent_successor
-                .entry(succ.old_agent_id)
-                .or_insert_with(|| succ.clone());
+                .insert(succ.old_agent_id, succ.clone());
             store
                 .agent_predecessors
                 .entry(new_id)
@@ -181,6 +229,7 @@ impl SuccessionStore {
     }
 
     pub fn persist_to(&self, path: &Path) -> Result<(), SuccessionError> {
+        self.ensure_writable()?;
         Self::persist_candidate(self, path)
     }
 
@@ -190,9 +239,14 @@ impl SuccessionStore {
         path: &Path,
         commitment: NextKeyCommitment,
     ) -> Result<bool, SuccessionError> {
+        self.ensure_writable()?;
+        let old_id = commitment.current_user_id()?;
+        let was_conflicted = self.ledger.lineage(&old_id).conflicted;
         let mut candidate = self.clone();
         let accepted = candidate.ledger.insert_commitment(commitment.clone())?;
-        if accepted
+        let became_conflicted = !was_conflicted && candidate.ledger.lineage(&old_id).conflicted;
+        let should_persist = accepted || became_conflicted;
+        if should_persist
             && !candidate
                 .persisted
                 .commitments
@@ -201,8 +255,10 @@ impl SuccessionStore {
         {
             candidate.persisted.commitments.push(commitment);
         }
-        Self::persist_candidate(&candidate, path)?;
-        *self = candidate;
+        if should_persist {
+            Self::persist_candidate(&candidate, path)?;
+            *self = candidate;
+        }
         Ok(accepted)
     }
 
@@ -213,21 +269,27 @@ impl SuccessionStore {
         link: UserKeyLink,
         accepted_at_ms: u64,
     ) -> Result<bool, SuccessionError> {
-        let mut candidate = self.clone();
+        self.ensure_writable()?;
         let old_id = user_id_from_pk_bytes(&link.old_public_key)?;
+        let was_conflicted = self.ledger.lineage(&old_id).conflicted;
+        let mut candidate = self.clone();
         let accepted = candidate.ledger.insert_link(&link)?;
+        let became_conflicted = !was_conflicted && candidate.ledger.lineage(&old_id).conflicted;
+        let should_persist = accepted || became_conflicted;
+        if should_persist && !candidate.persisted.links.iter().any(|l| l == &link) {
+            candidate.persisted.links.push(link);
+        }
         if accepted {
-            if !candidate.persisted.links.iter().any(|l| l == &link) {
-                candidate.persisted.links.push(link);
-            }
             candidate
                 .persisted
                 .retired_at_ms
                 .entry(old_id.0)
                 .or_insert(accepted_at_ms);
         }
-        Self::persist_candidate(&candidate, path)?;
-        *self = candidate;
+        if should_persist {
+            Self::persist_candidate(&candidate, path)?;
+            *self = candidate;
+        }
         Ok(accepted)
     }
 
@@ -238,26 +300,33 @@ impl SuccessionStore {
         recovery: UserKeyRecovery,
         accepted_at_ms: u64,
     ) -> Result<bool, SuccessionError> {
-        let mut candidate = self.clone();
+        self.ensure_writable()?;
         let old_id = user_id_from_pk_bytes(&recovery.old_public_key)?;
+        let was_conflicted = self.ledger.lineage(&old_id).conflicted;
+        let mut candidate = self.clone();
         let accepted = candidate.ledger.insert_recovery(&recovery)?;
-        if accepted {
-            if !candidate
+        let became_conflicted = !was_conflicted && candidate.ledger.lineage(&old_id).conflicted;
+        let should_persist = accepted || became_conflicted;
+        if should_persist
+            && !candidate
                 .persisted
                 .recoveries
                 .iter()
                 .any(|r| r == &recovery)
-            {
-                candidate.persisted.recoveries.push(recovery);
-            }
+        {
+            candidate.persisted.recoveries.push(recovery);
+        }
+        if accepted {
             candidate
                 .persisted
                 .retired_at_ms
                 .entry(old_id.0)
                 .or_insert(accepted_at_ms);
         }
-        Self::persist_candidate(&candidate, path)?;
-        *self = candidate;
+        if should_persist {
+            Self::persist_candidate(&candidate, path)?;
+            *self = candidate;
+        }
         Ok(accepted)
     }
 
@@ -266,7 +335,10 @@ impl SuccessionStore {
         &mut self,
         path: &Path,
         revocation: UserKeyRevocation,
+        accepted_at_ms: u64,
     ) -> Result<(), SuccessionError> {
+        self.ensure_writable()?;
+        let id = user_id_from_pk_bytes(&revocation.user_public_key)?;
         let mut candidate = self.clone();
         candidate.ledger.insert_revocation(&revocation)?;
         if !candidate
@@ -277,6 +349,12 @@ impl SuccessionStore {
         {
             candidate.persisted.revocations.push(revocation);
         }
+        candidate
+            .persisted
+            .revoked_at_ms
+            .entry(id.0)
+            .and_modify(|ts| *ts = (*ts).min(accepted_at_ms))
+            .or_insert(accepted_at_ms);
         Self::persist_candidate(&candidate, path)?;
         *self = candidate;
         Ok(())
@@ -287,23 +365,54 @@ impl SuccessionStore {
         &mut self,
         path: &Path,
         succession: AgentKeySuccession,
+        owner_cert: &AgentCertificate,
         now_ms: u64,
     ) -> Result<bool, SuccessionError> {
+        self.ensure_writable()?;
         succession.verify()?;
-        let owner_id = succession.owner_user_id()?;
-        if !self.is_new_owner_sig_allowed(&owner_id, now_ms) {
-            return Err(SuccessionError::OwnerRetiredOrRevoked(hex::encode(
-                owner_id.0,
-            )));
+        owner_cert
+            .verify()
+            .map_err(|e| SuccessionError::InvalidAgentCert(e.to_string()))?;
+        if owner_cert.user_public_key_bytes() != succession.owner_public_key.as_slice() {
+            return Err(SuccessionError::InvalidAgentCert(
+                "certificate issuer does not match succession owner".into(),
+            ));
         }
+        let cert_agent_id = owner_cert
+            .agent_id()
+            .map_err(|e| SuccessionError::InvalidAgentCert(e.to_string()))?;
+        if *cert_agent_id.as_bytes() != succession.old_agent_id {
+            return Err(SuccessionError::InvalidAgentCert(
+                "certificate agent does not match succession old_agent_id".into(),
+            ));
+        }
+        let owner_id = succession.owner_user_id()?;
         let new_id = *succession.new_agent_id()?.as_bytes();
         if let Some(existing) = self.agent_successor.get(&succession.old_agent_id) {
             if existing == &succession {
                 return Ok(true);
             }
-            return Ok(false);
+            return Err(SuccessionError::InvalidAgentLineage);
+        }
+        if !self.is_new_owner_sig_allowed(&owner_id, now_ms) {
+            return Err(SuccessionError::OwnerRetiredOrRevoked(hex::encode(
+                owner_id.0,
+            )));
+        }
+        if self.persisted.agent_successions.len() >= MAX_STATEMENTS_PER_KIND {
+            return Err(SuccessionError::LedgerFull);
+        }
+        if self
+            .agent_predecessors
+            .get(&new_id)
+            .is_some_and(|preds| !preds.is_empty())
+        {
+            return Err(SuccessionError::InvalidAgentLineage);
         }
         if self.agent_would_cycle(succession.old_agent_id, new_id) {
+            return Err(SuccessionError::InvalidAgentLineage);
+        }
+        if self.agent_chain_hops(succession.old_agent_id, new_id) > MAX_LINEAGE_DEPTH {
             return Err(SuccessionError::InvalidAgentLineage);
         }
 
@@ -320,6 +429,34 @@ impl SuccessionStore {
         Self::persist_candidate(&candidate, path)?;
         *self = candidate;
         Ok(true)
+    }
+
+    fn agent_chain_hops(&self, old: [u8; 32], new: [u8; 32]) -> usize {
+        let mut ancestor_hops = 0usize;
+        let mut cursor = old;
+        while let Some(preds) = self.agent_predecessors.get(&cursor) {
+            let Some(prev) = preds.first().copied() else {
+                break;
+            };
+            ancestor_hops += 1;
+            if ancestor_hops > MAX_LINEAGE_DEPTH {
+                return ancestor_hops;
+            }
+            cursor = prev;
+        }
+        let mut descendant_hops = 0usize;
+        let mut cursor = new;
+        while let Some(succ) = self.agent_successor.get(&cursor) {
+            let Ok(next_id) = succ.new_agent_id() else {
+                return MAX_LINEAGE_DEPTH + 1;
+            };
+            descendant_hops += 1;
+            if ancestor_hops + 1 + descendant_hops > MAX_LINEAGE_DEPTH {
+                return ancestor_hops + 1 + descendant_hops;
+            }
+            cursor = *next_id.as_bytes();
+        }
+        ancestor_hops + 1 + descendant_hops
     }
 
     fn agent_would_cycle(&self, old: [u8; 32], new: [u8; 32]) -> bool {
@@ -342,23 +479,35 @@ impl SuccessionStore {
     /// Whether `owner_id` has an accepted successor (retired) or is revoked.
     #[must_use]
     pub fn is_owner_retired_or_revoked(&self, owner_id: &UserId) -> bool {
-        self.ledger.is_retired(owner_id) || self.ledger.is_revoked(owner_id)
+        self.poisoned_reason.is_some()
+            || self.ledger.is_retired(owner_id)
+            || self.ledger.is_revoked(owner_id)
     }
 
     /// David's #2750 grace rule (2027-01-01):
     /// historical commits/certs signed by `O1` before `O1 -> O2` acceptance stay
     /// valid for replay/audit, while all *new* signatures from `O1` are rejected.
+    /// When a key was revoked and subsequently recovered, the cutoff is the
+    /// earlier of `revoked_at_ms` and `retired_at_ms` so signatures made after
+    /// revocation are never re-allowed.
     #[must_use]
     pub fn is_new_owner_sig_allowed(&self, owner_id: &UserId, signed_at_ms: u64) -> bool {
-        if self.ledger.is_revoked(owner_id) {
+        if self.poisoned_reason.is_some() {
             return false;
         }
         if self.ledger.is_retired(owner_id) {
-            return self
-                .persisted
-                .retired_at_ms
-                .get(&owner_id.0)
-                .is_some_and(|retired_ms| signed_at_ms < *retired_ms);
+            let retired = self.persisted.retired_at_ms.get(&owner_id.0).copied();
+            let revoked = self.persisted.revoked_at_ms.get(&owner_id.0).copied();
+            let cutoff = match (retired, revoked) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return false,
+            };
+            return signed_at_ms < cutoff;
+        }
+        if self.ledger.is_revoked(owner_id) {
+            return false;
         }
         true
     }
@@ -377,7 +526,7 @@ impl SuccessionStore {
             revoked: l.revoked,
             revoked_by_self: l.revoked_by_self,
             revoked_by_next: l.revoked_by_next,
-            conflicted: l.conflicted,
+            conflicted: l.conflicted || self.poisoned_reason.is_some(),
             retired_at_ms: self.persisted.retired_at_ms.get(&user_id.0).copied(),
         }
     }
@@ -461,7 +610,7 @@ impl SuccessionStore {
             ancestors: ancestors.iter().map(hex::encode).collect(),
             descendants: descendants.iter().map(hex::encode).collect(),
             successor,
-            conflicted,
+            conflicted: conflicted || self.poisoned_reason.is_some(),
             successions,
         }
     }
@@ -550,9 +699,86 @@ mod tests {
 
         // Revoked key is rejected unconditionally.
         let rev = UserKeyRevocation::issue_self(&o2, 3, 300).unwrap();
-        store.record_revocation(&path, rev).unwrap();
+        store.record_revocation(&path, rev, 12_000).unwrap();
         assert!(store.is_owner_retired_or_revoked(&o2.user_id()));
         assert!(!store.is_new_owner_sig_allowed(&o2.user_id(), 1));
+    }
+
+    #[test]
+    fn revoked_then_recovered_keeps_earliest_revocation_cutoff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(USER_SUCCESSION_FILE);
+        let (o1, o2) = (user(), user());
+
+        let mut store = SuccessionStore::new();
+        let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        assert!(store.record_commitment(&path, c.clone()).unwrap());
+        let rev = UserKeyRevocation::issue_self(&o1, 2, 200).unwrap();
+        store.record_revocation(&path, rev, 5_000).unwrap();
+        assert!(!store.is_new_owner_sig_allowed(&o1.user_id(), 4_000));
+
+        let recovery = UserKeyRecovery::issue(o1.public_key().as_bytes(), &o2, &c, 3, 300).unwrap();
+        assert!(store.record_recovery(&path, recovery, 10_000).unwrap());
+
+        assert!(store.is_new_owner_sig_allowed(&o1.user_id(), 4_000));
+        assert!(!store.is_new_owner_sig_allowed(&o1.user_id(), 5_000));
+        assert!(!store.is_new_owner_sig_allowed(&o1.user_id(), 7_000));
+
+        let reloaded = SuccessionStore::load(&path).unwrap();
+        assert!(reloaded.is_new_owner_sig_allowed(&o1.user_id(), 4_000));
+        assert!(!reloaded.is_new_owner_sig_allowed(&o1.user_id(), 7_000));
+    }
+
+    #[test]
+    fn conflicting_commitment_and_link_persist_across_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(USER_SUCCESSION_FILE);
+        let (o1, o2, o3) = (user(), user(), user());
+
+        let mut store = SuccessionStore::new();
+        let c1 = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let c2 = NextKeyCommitment::issue(&o1, o3.public_key().as_bytes(), 2, 110).unwrap();
+        assert!(store.record_commitment(&path, c1).unwrap());
+        assert!(!store.record_commitment(&path, c2).unwrap());
+        assert!(store.user_lineage(&o1.user_id()).conflicted);
+
+        let reloaded = SuccessionStore::load(&path).unwrap();
+        assert!(reloaded.user_lineage(&o1.user_id()).conflicted);
+
+        let path2 = dir.path().join("link-conflict.bin");
+        let (x1, x2, shared) = (user(), user(), user());
+        let mut s2 = SuccessionStore::new();
+        let cx1 = NextKeyCommitment::issue(&x1, shared.public_key().as_bytes(), 1, 100).unwrap();
+        let cx2 = NextKeyCommitment::issue(&x2, shared.public_key().as_bytes(), 1, 100).unwrap();
+        assert!(s2.record_commitment(&path2, cx1).unwrap());
+        assert!(s2.record_commitment(&path2, cx2).unwrap());
+        let l1 = UserKeyLink::issue(&x1, &shared, 2, 200).unwrap();
+        let l2 = UserKeyLink::issue(&x2, &shared, 2, 200).unwrap();
+        assert!(s2.record_link(&path2, l1, 1_000).unwrap());
+        assert!(!s2.record_link(&path2, l2, 2_000).unwrap());
+        assert!(s2.user_lineage(&x2.user_id()).conflicted);
+
+        let reloaded2 = SuccessionStore::load(&path2).unwrap();
+        assert!(reloaded2.user_lineage(&x2.user_id()).conflicted);
+    }
+
+    #[test]
+    fn poisoned_store_fails_closed_without_writing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(USER_SUCCESSION_FILE);
+        std::fs::write(&path, b"corrupt-bytes").unwrap();
+        let (o1, o2) = (user(), user());
+
+        let mut store = SuccessionStore::poisoned("bad magic".into());
+        let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        assert!(matches!(
+            store.record_commitment(&path, c),
+            Err(SuccessionError::Corrupt(_))
+        ));
+        assert!(store.is_owner_retired_or_revoked(&o1.user_id()));
+        assert!(!store.is_new_owner_sig_allowed(&o1.user_id(), 0));
+        assert!(store.user_lineage(&o1.user_id()).conflicted);
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt-bytes");
     }
 
     #[test]
@@ -561,14 +787,21 @@ mod tests {
         let path = dir.path().join(USER_SUCCESSION_FILE);
         let (o1, o2) = (user(), user());
         let (a1, a2, a3) = (agent(), agent(), agent());
+        let cert_a1 = AgentCertificate::issue(&o1, &a1).unwrap();
+        let cert_a2 = AgentCertificate::issue(&o1, &a2).unwrap();
+        let cert_a3 = AgentCertificate::issue(&o1, &a3).unwrap();
 
         let mut store = SuccessionStore::new();
         let s1 = AgentKeySuccession::issue(&o1, a1.agent_id(), &a2, 1, 100, "hw upgrade".into())
             .unwrap();
-        assert!(store.record_agent_succession(&path, s1, 1_000).unwrap());
+        assert!(store
+            .record_agent_succession(&path, s1.clone(), &cert_a1, 1_000)
+            .unwrap());
         let s2 =
             AgentKeySuccession::issue(&o1, a2.agent_id(), &a3, 2, 200, "rotate".into()).unwrap();
-        assert!(store.record_agent_succession(&path, s2, 2_000).unwrap());
+        assert!(store
+            .record_agent_succession(&path, s2, &cert_a2, 2_000)
+            .unwrap());
 
         let lin = store.agent_lineage(&a2.agent_id());
         assert_eq!(lin.root, hex::encode(a1.agent_id().as_bytes()));
@@ -577,16 +810,48 @@ mod tests {
         assert_eq!(lin.successor, Some(hex::encode(a3.agent_id().as_bytes())));
         assert_eq!(lin.successions.len(), 2);
 
+        // Wrong owner certificate is rejected.
+        let wrong_cert = AgentCertificate::issue(&o2, &a3).unwrap();
+        let a4 = agent();
+        let bad = AgentKeySuccession::issue(&o1, a3.agent_id(), &a4, 3, 300, "wrong cert".into())
+            .unwrap();
+        assert!(matches!(
+            store.record_agent_succession(&path, bad, &wrong_cert, 3_000),
+            Err(SuccessionError::InvalidAgentCert(_))
+        ));
+
+        // Duplicate old_agent_id with different succession is rejected.
+        let dup_old =
+            AgentKeySuccession::issue(&o1, a1.agent_id(), &a4, 3, 300, "dup old".into()).unwrap();
+        assert!(matches!(
+            store.record_agent_succession(&path, dup_old, &cert_a1, 3_000),
+            Err(SuccessionError::InvalidAgentLineage)
+        ));
+
+        // Two old agents succeeding to the same new_agent_id is rejected.
+        let a5 = agent();
+        let cert_a5 = AgentCertificate::issue(&o1, &a5).unwrap();
+        let dup_new =
+            AgentKeySuccession::issue(&o1, a5.agent_id(), &a2, 3, 300, "dup new".into()).unwrap();
+        assert!(matches!(
+            store.record_agent_succession(&path, dup_new, &cert_a5, 3_000),
+            Err(SuccessionError::InvalidAgentLineage)
+        ));
+
         let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 3, 300).unwrap();
         store.record_commitment(&path, c).unwrap();
         let link = UserKeyLink::issue(&o1, &o2, 4, 400).unwrap();
         store.record_link(&path, link, 5_000).unwrap();
 
-        let a4 = agent();
+        // Idempotent replay stays Ok(true) even after the owner key is retired.
+        assert!(store
+            .record_agent_succession(&path, s1, &cert_a1, 5_000)
+            .unwrap());
+
         let late =
             AgentKeySuccession::issue(&o1, a3.agent_id(), &a4, 5, 500, "too late".into()).unwrap();
         assert!(matches!(
-            store.record_agent_succession(&path, late, 5_000),
+            store.record_agent_succession(&path, late, &cert_a3, 5_000),
             Err(SuccessionError::OwnerRetiredOrRevoked(_))
         ));
     }
