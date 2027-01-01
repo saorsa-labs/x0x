@@ -1,8 +1,10 @@
 use super::group_delivery::GroupDeliveryPolicy;
+use crate::leaf_protocol::{LeafPushSkippedByReasonSnapshot, LeafPushSkippedCounters};
 use saorsa_gossip_pubsub::{TopicValidator, ValidationAction};
 use saorsa_gossip_types::TopicId;
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -333,6 +335,130 @@ impl RegisteredTopics {
     }
 }
 
+/// Traffic class for pass-through (unsubscribed) frames relayed via [`RelayFanout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayPassthroughClass {
+    DmInbox,
+    DmBus,
+    GroupStore,
+    GroupCard,
+    IdentityMachine,
+    Caps,
+    Revocation,
+    KvCrdt,
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct RelayPassthroughBytesCounters {
+    dm_inbox: AtomicU64,
+    dm_bus: AtomicU64,
+    group_store: AtomicU64,
+    group_card: AtomicU64,
+    identity_machine: AtomicU64,
+    caps: AtomicU64,
+    revocation: AtomicU64,
+    kv_crdt: AtomicU64,
+    other: AtomicU64,
+}
+
+impl RelayPassthroughBytesCounters {
+    fn record(&self, class: RelayPassthroughClass, bytes: u64) {
+        let counter = match class {
+            RelayPassthroughClass::DmInbox => &self.dm_inbox,
+            RelayPassthroughClass::DmBus => &self.dm_bus,
+            RelayPassthroughClass::GroupStore => &self.group_store,
+            RelayPassthroughClass::GroupCard => &self.group_card,
+            RelayPassthroughClass::IdentityMachine => &self.identity_machine,
+            RelayPassthroughClass::Caps => &self.caps,
+            RelayPassthroughClass::Revocation => &self.revocation,
+            RelayPassthroughClass::KvCrdt => &self.kv_crdt,
+            RelayPassthroughClass::Other => &self.other,
+        };
+        counter.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> RelayPassthroughBytesByClassSnapshot {
+        RelayPassthroughBytesByClassSnapshot {
+            dm_inbox: self.dm_inbox.load(Ordering::Relaxed),
+            dm_bus: self.dm_bus.load(Ordering::Relaxed),
+            group_store: self.group_store.load(Ordering::Relaxed),
+            group_card: self.group_card.load(Ordering::Relaxed),
+            identity_machine: self.identity_machine.load(Ordering::Relaxed),
+            caps: self.caps.load(Ordering::Relaxed),
+            revocation: self.revocation.load(Ordering::Relaxed),
+            kv_crdt: self.kv_crdt.load(Ordering::Relaxed),
+            other: self.other.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Serialisable pass-through payload byte totals per traffic class.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct RelayPassthroughBytesByClassSnapshot {
+    pub(crate) dm_inbox: u64,
+    pub(crate) dm_bus: u64,
+    pub(crate) group_store: u64,
+    pub(crate) group_card: u64,
+    pub(crate) identity_machine: u64,
+    pub(crate) caps: u64,
+    pub(crate) revocation: u64,
+    pub(crate) kv_crdt: u64,
+    pub(crate) other: u64,
+}
+
+fn classify_passthrough_topic(
+    topic: &TopicId,
+    dm_bus_topic: &TopicId,
+    payload: &[u8],
+) -> RelayPassthroughClass {
+    if *topic == *dm_bus_topic {
+        return RelayPassthroughClass::DmBus;
+    }
+    let Some(name) = versioned_topic_name(payload) else {
+        return RelayPassthroughClass::Other;
+    };
+    if name.starts_with(DM_INBOX_TOPIC_NAME_PREFIX) {
+        RelayPassthroughClass::DmInbox
+    } else if name == crate::dm_inbox::DM_BUS_TOPIC.as_bytes() {
+        RelayPassthroughClass::DmBus
+    } else if name.starts_with(b"x0x/group/") {
+        RelayPassthroughClass::GroupStore
+    } else if name.starts_with(b"x0x.discovery.groups")
+        || name.starts_with(b"x0x.directory.")
+        || name.starts_with(b"x0x.group.cards.")
+    {
+        RelayPassthroughClass::GroupCard
+    } else if name.starts_with(b"x0x.identity.")
+        || name.starts_with(b"x0x.machine.")
+        || name.starts_with(b"x0x.user.")
+        || name.starts_with(b"x0x/announce/")
+    {
+        RelayPassthroughClass::IdentityMachine
+    } else if name.starts_with(b"x0x/caps/") {
+        RelayPassthroughClass::Caps
+    } else if name.starts_with(b"x0x.revocation.") {
+        RelayPassthroughClass::Revocation
+    } else if name.starts_with(b"x0x.kv.")
+        || name.starts_with(b"x0x/kv/")
+        || name.starts_with(b"x0x.crdt.")
+        || name.starts_with(b"x0x/crdt/")
+        || name.starts_with(b"x0x.tasks.")
+        || name.starts_with(b"x0x/tasks/")
+        || name.starts_with(b"x0x.store.")
+        || name.starts_with(b"x0x/store/")
+        || (name.starts_with(b"x0x.group.")
+            && name
+                .windows(b".symphony.".len())
+                .any(|w| w == b".symphony."))
+        || name.ends_with(b"/state-sync")
+    {
+        RelayPassthroughClass::KvCrdt
+    } else {
+        RelayPassthroughClass::Other
+    }
+}
+
 pub(crate) struct RelayFanout {
     base: RwLock<HashMap<TopicId, TopicValidator>>,
     /// sg keeps validators in a separate map from topic state, so they
@@ -365,9 +491,12 @@ pub(crate) struct RelayFanout {
         Option<(
             tokio::sync::mpsc::Sender<([u8; 32], bytes::Bytes, Option<crate::identity::AgentId>)>,
             Arc<AtomicU64>,
-            Arc<std::sync::atomic::AtomicBool>,
+            Arc<AtomicBool>,
         )>,
     >,
+    leaf_push_tap_installed: AtomicBool,
+    leaf_push_skipped: LeafPushSkippedCounters,
+    passthrough_bytes_by_class: RelayPassthroughBytesCounters,
     group_delivery: std::sync::OnceLock<Arc<GroupDeliveryPolicy>>,
 }
 
@@ -476,6 +605,9 @@ impl RelayFanout {
             relayed_inbox_priority_hook: std::sync::OnceLock::new(),
             relayed_inbox_priority_saturated: AtomicU64::new(0),
             leaf_push_tap: std::sync::Mutex::new(None),
+            leaf_push_tap_installed: AtomicBool::new(false),
+            leaf_push_skipped: LeafPushSkippedCounters::default(),
+            passthrough_bytes_by_class: RelayPassthroughBytesCounters::default(),
             group_delivery: std::sync::OnceLock::new(),
         })
     }
@@ -594,13 +726,33 @@ impl RelayFanout {
         &self,
         tx: tokio::sync::mpsc::Sender<([u8; 32], bytes::Bytes, Option<crate::identity::AgentId>)>,
         dropped_counter: Arc<AtomicU64>,
-        has_subscribers: Arc<std::sync::atomic::AtomicBool>,
+        has_subscribers: Arc<AtomicBool>,
     ) {
         *self
             .leaf_push_tap
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((tx, dropped_counter, has_subscribers));
+        self.leaf_push_tap_installed.store(true, Ordering::Release);
+    }
+
+    fn has_leaf_subscribers(&self) -> bool {
+        if !self.leaf_push_tap_installed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.leaf_push_tap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(_, _, has_subs)| has_subs.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn leaf_push_skipped_by_reason(&self) -> LeafPushSkippedByReasonSnapshot {
+        self.leaf_push_skipped.snapshot()
+    }
+
+    pub(crate) fn passthrough_bytes_by_class(&self) -> RelayPassthroughBytesByClassSnapshot {
+        self.passthrough_bytes_by_class.snapshot()
     }
 
     pub(crate) fn register_base(&self, topic: TopicId, validator: TopicValidator) {
@@ -747,10 +899,16 @@ impl RelayFanout {
     }
 
     fn verdict(&self, topic: &TopicId, payload: &[u8]) -> ValidationAction {
+        let is_signed_v2_or_v3 = matches!(payload.first(), Some(0x02 | 0x03));
         // #2487: a node that opted out of the legacy bus neither delivers nor
         // forwards it, whatever its participation mode.
         if *topic == self.dm_bus_topic && self.skip_legacy_dm_bus() {
             self.legacy_dm_bus_dropped.fetch_add(1, Ordering::Relaxed);
+            if is_signed_v2_or_v3 && self.has_leaf_subscribers() {
+                self.leaf_push_skipped
+                    .dm_excluded
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return ValidationAction::Drop;
         }
         // #1226: the machine's valid outer signature cannot authorize an
@@ -766,6 +924,17 @@ impl RelayFanout {
         if let Some(validator) = base {
             let action = validator(topic, payload);
             if action != ValidationAction::ForwardAndDeliver {
+                if is_signed_v2_or_v3 && self.has_leaf_subscribers() {
+                    if *topic == self.dm_bus_topic || is_dm_topic_frame(payload) {
+                        self.leaf_push_skipped
+                            .dm_excluded
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.leaf_push_skipped
+                            .guard_drop_or_deliver_only
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 return action;
             }
         }
@@ -773,15 +942,29 @@ impl RelayFanout {
         if let Some(policy) = group_delivery {
             if versioned_topic_name(payload).is_some_and(|name| !policy.observe_frame(name, *topic))
             {
+                if is_signed_v2_or_v3 && self.has_leaf_subscribers() {
+                    self.leaf_push_skipped
+                        .withheld_by_roster
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 return ValidationAction::Drop;
             }
         }
-        if matches!(payload.first(), Some(0x02 | 0x03))
-            && *topic != self.dm_bus_topic
-            && !is_dm_topic_frame(payload)
-            && !group_delivery.is_some_and(|policy| policy.withholds_from_leaf_filter(topic))
-        {
-            if let Some((tap, dropped, has_subscribers)) = self
+        if is_signed_v2_or_v3 {
+            if *topic == self.dm_bus_topic || is_dm_topic_frame(payload) {
+                if self.has_leaf_subscribers() {
+                    self.leaf_push_skipped
+                        .dm_excluded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            } else if group_delivery.is_some_and(|policy| policy.withholds_from_leaf_filter(topic))
+            {
+                if self.has_leaf_subscribers() {
+                    self.leaf_push_skipped
+                        .withheld_by_roster
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            } else if let Some((tap, dropped, has_subscribers)) = self
                 .leaf_push_tap
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -797,10 +980,16 @@ impl RelayFanout {
                         .is_err()
                 {
                     dropped.fetch_add(1, Ordering::Relaxed);
+                    self.leaf_push_skipped
+                        .queue_full
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
         if !read_unpoisoned(&self.subscribed_topic_ids).contains(topic) {
+            let class = classify_passthrough_topic(topic, &self.dm_bus_topic, payload);
+            self.passthrough_bytes_by_class
+                .record(class, payload.len() as u64);
             self.note_relayed_dm_inbox_topic(topic, payload);
             return ValidationAction::LazyForward;
         }
@@ -2017,5 +2206,145 @@ mod tests {
             fanout.verdict(&bus, &frame),
             ValidationAction::ForwardAndDeliver
         );
+    }
+
+    #[test]
+    fn leaf_push_skipped_by_reason_counts_all_tap_reasons_and_stays_zero_without_subscribers() {
+        let fanout = RelayFanout::new(subscriber_set());
+        assert_eq!(
+            fanout.leaf_push_skipped_by_reason(),
+            LeafPushSkippedByReasonSnapshot::default()
+        );
+
+        let dropped = Arc::new(AtomicU64::new(0));
+        let has_subscribers = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        fanout.install_leaf_push_tap(tx, Arc::clone(&dropped), Arc::clone(&has_subscribers));
+
+        let bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let inbox_name = format!("x0x/dm/v1/inbox/{}", hex::encode([0x44; 32]));
+        let inbox = TopicId::from_entity(inbox_name.as_bytes());
+        let guarded_drop = TopicId::from_entity(b"x0x.guarded.drop");
+        let guarded_deliver_only = TopicId::from_entity(b"x0x.guarded.deliver_only");
+        fanout.register_base(guarded_drop, Arc::new(|_, _| ValidationAction::Drop));
+        fanout.register_base(
+            guarded_deliver_only,
+            Arc::new(|_, _| ValidationAction::DeliverOnly),
+        );
+
+        // No leaf subscribers attached: none of these should increment skip counters.
+        fanout.verdict(&bus, &signed_inner(0x02, crate::dm_inbox::DM_BUS_TOPIC));
+        fanout.verdict(&guarded_drop, &signed_inner(0x02, "x0x.guarded.drop"));
+        assert_eq!(
+            fanout.leaf_push_skipped_by_reason(),
+            LeafPushSkippedByReasonSnapshot::default()
+        );
+
+        // Attach a leaf subscriber and exercise every tap-side skip reason.
+        has_subscribers.store(true, Ordering::Relaxed);
+
+        let policy = GroupDeliveryPolicy::new(crate::gossip::GroupDelivery::Roster);
+        let withheld_name = format!("x0x/group/{}/kv/{}", "aa".repeat(32), "bb".repeat(32));
+        let withheld_topic = TopicId::from_entity(withheld_name.as_bytes());
+        let _ = policy.note_opened(&withheld_name, withheld_topic);
+        fanout.set_group_delivery(policy);
+
+        fanout.verdict(&bus, &signed_inner(0x02, crate::dm_inbox::DM_BUS_TOPIC));
+        fanout.verdict(&inbox, &signed_inner(0x03, &inbox_name));
+        fanout.set_skip_legacy_dm_bus(true);
+        fanout.verdict(&bus, &signed_inner(0x02, crate::dm_inbox::DM_BUS_TOPIC));
+        fanout.set_skip_legacy_dm_bus(false);
+
+        fanout.verdict(&guarded_drop, &signed_inner(0x02, "x0x.guarded.drop"));
+        fanout.verdict(
+            &guarded_deliver_only,
+            &signed_inner(0x02, "x0x.guarded.deliver_only"),
+        );
+
+        fanout.verdict(&withheld_topic, &signed_inner(0x02, &withheld_name));
+
+        // Fill the 1-slot tap channel, then overflow it once.
+        let app_topic = TopicId::from_entity(b"x0x.app.chat");
+        let app_frame = signed_inner(0x02, "x0x.app.chat");
+        fanout.verdict(&app_topic, &app_frame);
+        fanout.verdict(&app_topic, &app_frame);
+
+        let snap = fanout.leaf_push_skipped_by_reason();
+        assert_eq!(snap.dm_excluded, 3);
+        assert_eq!(snap.guard_drop_or_deliver_only, 2);
+        assert_eq!(snap.withheld_by_roster, 1);
+        assert_eq!(snap.queue_full, 1);
+        assert_eq!(snap.semaphore_full, 0);
+        assert_eq!(snap.oversize, 0);
+        assert_eq!(snap.no_direct_conn, 0);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        let json = serde_json::to_value(snap).expect("leaf_push_skipped_by_reason json");
+        for key in [
+            "dm_excluded",
+            "guard_drop_or_deliver_only",
+            "withheld_by_roster",
+            "queue_full",
+            "semaphore_full",
+            "oversize",
+            "no_direct_conn",
+        ] {
+            assert!(json.get(key).is_some(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn relay_passthrough_bytes_by_class_default_increment_and_json_shape() {
+        let subscribed = subscriber_set();
+        let sub_topic = TopicId::from_entity(b"x0x.identity.announce.v2");
+        subscribed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sub_topic);
+        let fanout = RelayFanout::new(subscribed);
+        assert_eq!(
+            fanout.passthrough_bytes_by_class(),
+            RelayPassthroughBytesByClassSnapshot::default()
+        );
+
+        // Subscribed topic is NOT pass-through.
+        let sub_frame = signed_inner(0x02, "x0x.identity.announce.v2");
+        assert_eq!(
+            fanout.verdict(&sub_topic, &sub_frame),
+            ValidationAction::ForwardAndDeliver
+        );
+        assert_eq!(
+            fanout.passthrough_bytes_by_class(),
+            RelayPassthroughBytesByClassSnapshot::default()
+        );
+
+        let cases: [(&str, &str); 9] = [
+            ("x0x/dm/v1/inbox/012345", "dm_inbox"),
+            (crate::dm_inbox::DM_BUS_TOPIC, "dm_bus"),
+            ("x0x/group/abab/kv/01", "group_store"),
+            ("x0x.directory.tag.42", "group_card"),
+            ("x0x.machine.announce.v3", "identity_machine"),
+            ("x0x/caps/v1", "caps"),
+            ("x0x.revocation.v3", "revocation"),
+            ("x0x.group.deadbeef.symphony.board", "kv_crdt"),
+            ("x0x.custom.unclassified", "other"),
+        ];
+        let mut expected = std::collections::HashMap::new();
+        for (name, class) in cases {
+            let tid = TopicId::from_entity(name.as_bytes());
+            let frame = signed_inner(0x02, name);
+            assert_eq!(fanout.verdict(&tid, &frame), ValidationAction::LazyForward);
+            *expected.entry(class).or_insert(0_u64) += frame.len() as u64;
+        }
+
+        let snap = fanout.passthrough_bytes_by_class();
+        let json = serde_json::to_value(snap).expect("passthrough bytes json");
+        for (class, bytes) in expected {
+            assert_eq!(
+                json[class].as_u64(),
+                Some(bytes),
+                "class {class} byte count mismatch"
+            );
+        }
     }
 }

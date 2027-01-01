@@ -62,6 +62,31 @@ pub enum BandwidthKind {
 
 const KIND_COUNT: usize = 4;
 
+/// The three saorsa-gossip stream lanes carried under [`BandwidthKind::Gossip`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GossipLane {
+    PubSub,
+    Membership,
+    Bulk,
+}
+
+const GOSSIP_LANE_COUNT: usize = 3;
+
+/// Cumulative bytes and frame counts sent on one gossip stream lane.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GossipLaneTotals {
+    pub bytes: u64,
+    pub frames: u64,
+}
+
+/// Outbound bytes and frame counts split across the three saorsa-gossip lanes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GossipLaneBytesAndFrames {
+    pub pubsub: GossipLaneTotals,
+    pub membership: GossipLaneTotals,
+    pub bulk: GossipLaneTotals,
+}
+
 /// Per-kind byte totals for one direction. `total` is the sum of the four
 /// kinds: every counted frame is classified exactly once.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -137,6 +162,8 @@ pub struct BandwidthUsage {
     pub down_bps: BandwidthRates,
     /// The span the rates were computed over (see the module docs).
     pub window_secs: f64,
+    /// Outbound gossip bytes and frame counts split by lane (`pubsub`, `membership`, `bulk`).
+    pub gossip_lane_bytes_and_frames: GossipLaneBytesAndFrames,
 }
 
 /// Clock and samples for the read-side rate window. One lock covers both
@@ -158,6 +185,8 @@ struct RateWindow {
 pub struct BandwidthCounters {
     tx: [AtomicU64; KIND_COUNT],
     rx: [AtomicU64; KIND_COUNT],
+    gossip_lane_tx_bytes: [AtomicU64; GOSSIP_LANE_COUNT],
+    gossip_lane_tx_frames: [AtomicU64; GOSSIP_LANE_COUNT],
     rate_window: Duration,
     window: Mutex<RateWindow>,
 }
@@ -181,6 +210,8 @@ impl BandwidthCounters {
         Self {
             tx: std::array::from_fn(|_| AtomicU64::new(0)),
             rx: std::array::from_fn(|_| AtomicU64::new(0)),
+            gossip_lane_tx_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
+            gossip_lane_tx_frames: std::array::from_fn(|_| AtomicU64::new(0)),
             rate_window,
             window: Mutex::new(RateWindow {
                 birth: Instant::now(),
@@ -192,6 +223,32 @@ impl BandwidthCounters {
     /// Record `bytes` handed to the transport for `kind`.
     pub fn record_sent(&self, kind: BandwidthKind, bytes: u64) {
         self.tx[kind as usize].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Record one gossip frame of `bytes` sent on `lane`, updating both the
+    /// aggregate [`BandwidthKind::Gossip`] counter and the per-lane byte/frame totals.
+    pub fn record_gossip_sent(&self, lane: GossipLane, bytes: u64) {
+        self.record_sent(BandwidthKind::Gossip, bytes);
+        let idx = lane as usize;
+        self.gossip_lane_tx_bytes[idx].fetch_add(bytes, Ordering::Relaxed);
+        self.gossip_lane_tx_frames[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Point-in-time snapshot of outbound bytes and frame counts per gossip lane.
+    #[must_use]
+    pub fn gossip_lane_snapshot(&self) -> GossipLaneBytesAndFrames {
+        let lane = |l: GossipLane| {
+            let idx = l as usize;
+            GossipLaneTotals {
+                bytes: self.gossip_lane_tx_bytes[idx].load(Ordering::Relaxed),
+                frames: self.gossip_lane_tx_frames[idx].load(Ordering::Relaxed),
+            }
+        };
+        GossipLaneBytesAndFrames {
+            pubsub: lane(GossipLane::PubSub),
+            membership: lane(GossipLane::Membership),
+            bulk: lane(GossipLane::Bulk),
+        }
     }
 
     /// Record `bytes` received from the transport for `kind`.
@@ -246,6 +303,7 @@ impl BandwidthCounters {
             up_bps: BandwidthRates::from_deltas(tx, tx0, secs),
             down_bps: BandwidthRates::from_deltas(rx, rx0, secs),
             window_secs: secs,
+            gossip_lane_bytes_and_frames: self.gossip_lane_snapshot(),
         }
     }
 
@@ -426,5 +484,41 @@ mod tests {
         assert!(json["sent_bytes"]["total"].is_u64());
         assert!(json["up_bps"]["relay"].is_f64());
         assert!(json["window_secs"].as_f64().unwrap() >= 0.0);
+    }
+
+    #[test]
+    fn gossip_lane_bytes_and_frames_default_increment_and_json_shape() {
+        let counters = BandwidthCounters::new();
+        let empty = counters.snapshot();
+        assert_eq!(
+            empty.gossip_lane_bytes_and_frames,
+            GossipLaneBytesAndFrames::default()
+        );
+        assert_eq!(empty.sent_bytes.gossip, 0);
+
+        counters.record_gossip_sent(GossipLane::PubSub, 1_200);
+        counters.record_gossip_sent(GossipLane::PubSub, 300);
+        counters.record_gossip_sent(GossipLane::Membership, 64);
+        counters.record_gossip_sent(GossipLane::Bulk, 4_096);
+        counters.record_gossip_sent(GossipLane::Bulk, 2_048);
+        counters.record_gossip_sent(GossipLane::Bulk, 1_024);
+
+        let usage = counters.snapshot();
+        assert_eq!(usage.gossip_lane_bytes_and_frames.pubsub.bytes, 1_500);
+        assert_eq!(usage.gossip_lane_bytes_and_frames.pubsub.frames, 2);
+        assert_eq!(usage.gossip_lane_bytes_and_frames.membership.bytes, 64);
+        assert_eq!(usage.gossip_lane_bytes_and_frames.membership.frames, 1);
+        assert_eq!(usage.gossip_lane_bytes_and_frames.bulk.bytes, 7_168);
+        assert_eq!(usage.gossip_lane_bytes_and_frames.bulk.frames, 3);
+        assert_eq!(usage.sent_bytes.gossip, 1_500 + 64 + 7_168);
+
+        let json = serde_json::to_value(usage).expect("usage json");
+        let lanes = &json["gossip_lane_bytes_and_frames"];
+        assert_eq!(lanes["pubsub"]["bytes"], 1_500);
+        assert_eq!(lanes["pubsub"]["frames"], 2);
+        assert_eq!(lanes["membership"]["bytes"], 64);
+        assert_eq!(lanes["membership"]["frames"], 1);
+        assert_eq!(lanes["bulk"]["bytes"], 7_168);
+        assert_eq!(lanes["bulk"]["frames"], 3);
     }
 }

@@ -16,7 +16,14 @@ use crate::groups::CardSignerRole;
 pub(crate) enum IdentityPublishTrigger {
     /// Scheduled periodic heartbeat timer tick.
     PeriodicHeartbeat,
-    /// Startup join, delayed join reannounce, new/deferred gossip neighbour, or enrolled peer connect.
+    /// Startup join and initial post-join re-announcement.
+    Boot,
+    /// `PeerReannounceGate` trigger on new/returning neighbour or deferred deadline.
+    NeighbourGate,
+    /// Enrolled owner-machine reconnect (`reannounce_identity` from `owner_sync`).
+    OwnerReconnect,
+    /// Legacy aggregate connect trigger (retained for callers/tests without a sub-split).
+    #[cfg_attr(not(test), allow(dead_code))]
     OnConnect,
     /// Local reachability, relay address, auto-promote/demote, resume, or consent/cert change.
     OnChange,
@@ -24,6 +31,67 @@ pub(crate) enum IdentityPublishTrigger {
     Manual,
     /// Other identity-class origin publishes (announce blob requests/responses or fallback).
     Other,
+}
+
+#[derive(Debug, Default)]
+struct ReconnectClassWouldSkipCounters {
+    would_skip: AtomicU64,
+    would_dial: AtomicU64,
+}
+
+impl ReconnectClassWouldSkipCounters {
+    fn record(&self, would_skip: bool) {
+        if would_skip {
+            bump(&self.would_skip);
+        } else {
+            bump(&self.would_dial);
+        }
+    }
+
+    fn snapshot(&self) -> ReconnectClassWouldSkipSnapshot {
+        ReconnectClassWouldSkipSnapshot {
+            would_skip: self.would_skip.load(Ordering::Relaxed),
+            would_dial: self.would_dial.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReconnectWouldSkipCounters {
+    contact: ReconnectClassWouldSkipCounters,
+    recent_dm: ReconnectClassWouldSkipCounters,
+    group_partner: ReconnectClassWouldSkipCounters,
+    crdt_partner: ReconnectClassWouldSkipCounters,
+    join_seed: ReconnectClassWouldSkipCounters,
+    other: ReconnectClassWouldSkipCounters,
+    unknown: ReconnectClassWouldSkipCounters,
+}
+
+impl ReconnectWouldSkipCounters {
+    fn record(&self, class: crate::ReconnectPeerClass, would_skip: bool) {
+        let bucket = match class {
+            crate::ReconnectPeerClass::Contact => &self.contact,
+            crate::ReconnectPeerClass::RecentDm => &self.recent_dm,
+            crate::ReconnectPeerClass::GroupPartner => &self.group_partner,
+            crate::ReconnectPeerClass::CrdtPartner => &self.crdt_partner,
+            crate::ReconnectPeerClass::JoinSeed => &self.join_seed,
+            crate::ReconnectPeerClass::Other => &self.other,
+            crate::ReconnectPeerClass::Unknown => &self.unknown,
+        };
+        bucket.record(would_skip);
+    }
+
+    fn snapshot(&self) -> ReconnectWouldSkipByClassSnapshot {
+        ReconnectWouldSkipByClassSnapshot {
+            contact: self.contact.snapshot(),
+            recent_dm: self.recent_dm.snapshot(),
+            group_partner: self.group_partner.snapshot(),
+            crdt_partner: self.crdt_partner.snapshot(),
+            join_seed: self.join_seed.snapshot(),
+            other: self.other.snapshot(),
+            unknown: self.unknown.snapshot(),
+        }
+    }
 }
 
 const IDENTITY_RATE_WINDOW_SECS: u64 = 60;
@@ -128,7 +196,13 @@ pub(crate) struct BandwidthStats {
     pub(crate) caps_targeted_neg_cache_evictions: AtomicU64,
     /// Identity-class publishes originated by periodic heartbeat ticks.
     pub(crate) identity_publish_periodic_heartbeat: AtomicU64,
-    /// Identity-class publishes originated by peer/network connect or neighbour triggers.
+    /// Identity-class publishes originated at startup join and initial post-join reannounce.
+    pub(crate) identity_publish_boot: AtomicU64,
+    /// Identity-class publishes originated by `PeerReannounceGate` on neighbour changes/deadlines.
+    pub(crate) identity_publish_neighbour_gate: AtomicU64,
+    /// Identity-class publishes originated when an enrolled owner machine reconnects.
+    pub(crate) identity_publish_owner_reconnect: AtomicU64,
+    /// Identity-class publishes originated by uncategorized connect triggers.
     pub(crate) identity_publish_on_connect: AtomicU64,
     /// Identity-class publishes originated by local state/reachability/consent changes.
     pub(crate) identity_publish_on_change: AtomicU64,
@@ -136,6 +210,8 @@ pub(crate) struct BandwidthStats {
     pub(crate) identity_publish_manual: AtomicU64,
     /// Identity-class publishes originated by other paths (e.g. announce blob traffic).
     pub(crate) identity_publish_other: AtomicU64,
+    /// Per-class proactive reconnect `would_skip` vs `would_dial` counts.
+    reconnect_would_skip: ReconnectWouldSkipCounters,
     /// Monotonic origin for average and sliding-window origin-rate computation.
     origin: Instant,
     /// Synchronized two-bucket 60-second sliding window for recent origin rate.
@@ -180,10 +256,14 @@ impl Default for BandwidthStats {
             caps_targeted_neg_cache_clears: AtomicU64::new(0),
             caps_targeted_neg_cache_evictions: AtomicU64::new(0),
             identity_publish_periodic_heartbeat: AtomicU64::new(0),
+            identity_publish_boot: AtomicU64::new(0),
+            identity_publish_neighbour_gate: AtomicU64::new(0),
+            identity_publish_owner_reconnect: AtomicU64::new(0),
             identity_publish_on_connect: AtomicU64::new(0),
             identity_publish_on_change: AtomicU64::new(0),
             identity_publish_manual: AtomicU64::new(0),
             identity_publish_other: AtomicU64::new(0),
+            reconnect_would_skip: ReconnectWouldSkipCounters::default(),
             origin: Instant::now(),
             identity_rate_window: Mutex::new(IdentityRateWindow::default()),
         }
@@ -263,8 +343,30 @@ pub(crate) struct IdentityPublishesSnapshot {
     pub(crate) on_change: u64,
     pub(crate) manual: u64,
     pub(crate) other: u64,
+    pub(crate) boot: u64,
+    pub(crate) neighbour_gate: u64,
+    pub(crate) owner_reconnect: u64,
+    pub(crate) heartbeat: u64,
+    pub(crate) change: u64,
     pub(crate) recent_per_minute: f64,
     pub(crate) avg_per_minute: f64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct ReconnectClassWouldSkipSnapshot {
+    pub(crate) would_skip: u64,
+    pub(crate) would_dial: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct ReconnectWouldSkipByClassSnapshot {
+    pub(crate) contact: ReconnectClassWouldSkipSnapshot,
+    pub(crate) recent_dm: ReconnectClassWouldSkipSnapshot,
+    pub(crate) group_partner: ReconnectClassWouldSkipSnapshot,
+    pub(crate) crdt_partner: ReconnectClassWouldSkipSnapshot,
+    pub(crate) join_seed: ReconnectClassWouldSkipSnapshot,
+    pub(crate) other: ReconnectClassWouldSkipSnapshot,
+    pub(crate) unknown: ReconnectClassWouldSkipSnapshot,
 }
 
 /// Immutable snapshot of [`BandwidthStats`], serialized into `GET /diagnostics/gossip`.
@@ -276,6 +378,7 @@ pub(crate) struct BandwidthStatsSnapshot {
     pub(crate) bootstrap_outbox: BootstrapOutboxSnapshot,
     pub(crate) capability_digest_extension: CapabilityDigestExtensionSnapshot,
     pub(crate) identity_publishes: IdentityPublishesSnapshot,
+    pub(crate) reconnect_would_skip_by_class: ReconnectWouldSkipByClassSnapshot,
 }
 
 static STATS: std::sync::LazyLock<BandwidthStats> =
@@ -307,11 +410,23 @@ impl BandwidthStats {
     fn bump_identity_trigger(&self, trigger: IdentityPublishTrigger) {
         bump(match trigger {
             IdentityPublishTrigger::PeriodicHeartbeat => &self.identity_publish_periodic_heartbeat,
+            IdentityPublishTrigger::Boot => &self.identity_publish_boot,
+            IdentityPublishTrigger::NeighbourGate => &self.identity_publish_neighbour_gate,
+            IdentityPublishTrigger::OwnerReconnect => &self.identity_publish_owner_reconnect,
             IdentityPublishTrigger::OnConnect => &self.identity_publish_on_connect,
             IdentityPublishTrigger::OnChange => &self.identity_publish_on_change,
             IdentityPublishTrigger::Manual => &self.identity_publish_manual,
             IdentityPublishTrigger::Other => &self.identity_publish_other,
         });
+    }
+
+    /// Record the `would_skip` outcome of one proactive reconnect sequence by peer class.
+    pub(crate) fn record_reconnect_would_skip(
+        &self,
+        class: crate::ReconnectPeerClass,
+        would_skip: bool,
+    ) {
+        self.reconnect_would_skip.record(class, would_skip);
     }
 
     /// Record one originated identity-class gossip publish attributed to `trigger`.
@@ -388,7 +503,13 @@ impl BandwidthStats {
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
 
         let periodic_heartbeat = read(&self.identity_publish_periodic_heartbeat);
-        let on_connect = read(&self.identity_publish_on_connect);
+        let boot = read(&self.identity_publish_boot);
+        let neighbour_gate = read(&self.identity_publish_neighbour_gate);
+        let owner_reconnect = read(&self.identity_publish_owner_reconnect);
+        let on_connect = read(&self.identity_publish_on_connect)
+            .saturating_add(boot)
+            .saturating_add(neighbour_gate)
+            .saturating_add(owner_reconnect);
         let on_change = read(&self.identity_publish_on_change);
         let manual = read(&self.identity_publish_manual);
         let other = read(&self.identity_publish_other);
@@ -452,9 +573,15 @@ impl BandwidthStats {
                 on_change,
                 manual,
                 other,
+                boot,
+                neighbour_gate,
+                owner_reconnect,
+                heartbeat: periodic_heartbeat,
+                change: on_change,
                 recent_per_minute,
                 avg_per_minute,
             },
+            reconnect_would_skip_by_class: self.reconnect_would_skip.snapshot(),
         }
     }
 
@@ -694,5 +821,92 @@ mod tests {
             final_snap.identity_publishes.on_change,
             threads * per_thread
         );
+    }
+
+    #[test]
+    fn identity_publish_split_counters_default_increment_and_json_shape() {
+        let stats = BandwidthStats::default();
+        let empty = stats.snapshot_at(1);
+        assert_eq!(empty.identity_publishes.total, 0);
+        assert_eq!(empty.identity_publishes.boot, 0);
+        assert_eq!(empty.identity_publishes.neighbour_gate, 0);
+        assert_eq!(empty.identity_publishes.owner_reconnect, 0);
+        assert_eq!(empty.identity_publishes.heartbeat, 0);
+        assert_eq!(empty.identity_publishes.change, 0);
+        assert_eq!(empty.identity_publishes.on_connect, 0);
+
+        stats.record_identity_publish_at(IdentityPublishTrigger::Boot, 1);
+        stats.record_identity_publish_at(IdentityPublishTrigger::Boot, 2);
+        stats.record_identity_publish_at(IdentityPublishTrigger::NeighbourGate, 3);
+        stats.record_identity_publish_at(IdentityPublishTrigger::OwnerReconnect, 4);
+        stats.record_identity_publish_at(IdentityPublishTrigger::OwnerReconnect, 5);
+        stats.record_identity_publish_at(IdentityPublishTrigger::OwnerReconnect, 6);
+        stats.record_identity_publish_at(IdentityPublishTrigger::PeriodicHeartbeat, 7);
+        stats.record_identity_publish_at(IdentityPublishTrigger::OnChange, 8);
+        stats.record_identity_publish_at(IdentityPublishTrigger::OnChange, 9);
+
+        let snap = stats.snapshot_at(60);
+        assert_eq!(snap.identity_publishes.boot, 2);
+        assert_eq!(snap.identity_publishes.neighbour_gate, 1);
+        assert_eq!(snap.identity_publishes.owner_reconnect, 3);
+        assert_eq!(snap.identity_publishes.on_connect, 6);
+        assert_eq!(snap.identity_publishes.heartbeat, 1);
+        assert_eq!(snap.identity_publishes.periodic_heartbeat, 1);
+        assert_eq!(snap.identity_publishes.change, 2);
+        assert_eq!(snap.identity_publishes.on_change, 2);
+        assert_eq!(snap.identity_publishes.total, 9);
+
+        let json = serde_json::to_value(&snap).expect("snapshot json");
+        let id = &json["identity_publishes"];
+        assert_eq!(id["boot"], 2);
+        assert_eq!(id["neighbour_gate"], 1);
+        assert_eq!(id["owner_reconnect"], 3);
+        assert_eq!(id["heartbeat"], 1);
+        assert_eq!(id["change"], 2);
+        assert_eq!(id["on_connect"], 6);
+        assert_eq!(id["total"], 9);
+    }
+
+    #[test]
+    fn reconnect_would_skip_by_class_default_increment_and_json_shape() {
+        let stats = BandwidthStats::default();
+        let empty = stats.snapshot_at(1);
+        assert_eq!(
+            empty.reconnect_would_skip_by_class,
+            ReconnectWouldSkipByClassSnapshot::default()
+        );
+
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Contact, false);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::RecentDm, false);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::GroupPartner, false);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::CrdtPartner, false);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::JoinSeed, false);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, true);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, true);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, false);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Unknown, false);
+
+        let json = stats.to_json();
+        let by_class = &json["reconnect_would_skip_by_class"];
+        for key in [
+            "contact",
+            "recent_dm",
+            "group_partner",
+            "crdt_partner",
+            "join_seed",
+            "other",
+            "unknown",
+        ] {
+            assert!(by_class[key]["would_skip"].is_u64(), "{key}.would_skip");
+            assert!(by_class[key]["would_dial"].is_u64(), "{key}.would_dial");
+        }
+        assert_eq!(by_class["contact"]["would_dial"], 1);
+        assert_eq!(by_class["recent_dm"]["would_dial"], 1);
+        assert_eq!(by_class["group_partner"]["would_dial"], 1);
+        assert_eq!(by_class["crdt_partner"]["would_dial"], 1);
+        assert_eq!(by_class["join_seed"]["would_dial"], 1);
+        assert_eq!(by_class["other"]["would_skip"], 2);
+        assert_eq!(by_class["other"]["would_dial"], 1);
+        assert_eq!(by_class["unknown"]["would_dial"], 1);
     }
 }

@@ -12611,6 +12611,16 @@ impl Agent {
             .map(|rt| rt.pubsub().relay_fanout_diagnostics())
     }
 
+    /// Tap-side per-reason leaf push skip counters from [`gossip::RelayFanout`].
+    #[must_use]
+    pub fn gossip_leaf_push_skipped_by_reason(
+        &self,
+    ) -> Option<leaf_protocol::LeafPushSkippedByReasonSnapshot> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().leaf_push_skipped_by_reason())
+    }
+
     /// Snapshot of ant-quic → gossip receive-pump diagnostics.
     ///
     /// Returns `None` when this agent was built without a network node.
@@ -22491,7 +22501,7 @@ impl Agent {
             .announce_identity_with_trigger(
                 consented,
                 consented,
-                bandwidth_stats::IdentityPublishTrigger::OnConnect,
+                bandwidth_stats::IdentityPublishTrigger::Boot,
             )
             .await
         {
@@ -22538,7 +22548,7 @@ impl Agent {
             self.spawn_tracked(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 if let Err(e) = ctx
-                    .announce(bandwidth_stats::IdentityPublishTrigger::OnConnect)
+                    .announce(bandwidth_stats::IdentityPublishTrigger::Boot)
                     .await
                 {
                     tracing::warn!("Delayed identity re-announcement failed: {e}");
@@ -28231,7 +28241,7 @@ impl Agent {
     pub(crate) async fn reannounce_identity(&self) -> error::Result<()> {
         self.reannounce_identity_with_options(
             true,
-            bandwidth_stats::IdentityPublishTrigger::OnConnect,
+            bandwidth_stats::IdentityPublishTrigger::OwnerReconnect,
         )
         .await
     }
@@ -30000,7 +30010,7 @@ impl Agent {
                                 peer_gate.on_peer_trigger(now, trigger),
                                 PeerReannounceDecision::AnnounceNow
                             )
-                            .then_some(bandwidth_stats::IdentityPublishTrigger::OnConnect),
+                            .then_some(bandwidth_stats::IdentityPublishTrigger::NeighbourGate),
                             false,
                         )
                     }
@@ -30043,7 +30053,7 @@ impl Agent {
                                 PeerReannounceDecision::AnnounceNow
                             )
                         {
-                            trigger = Some(bandwidth_stats::IdentityPublishTrigger::OnConnect);
+                            trigger = Some(bandwidth_stats::IdentityPublishTrigger::NeighbourGate);
                         }
                         (trigger, false)
                     }
@@ -31942,7 +31952,7 @@ async fn run_peerless_bootstrap_loop(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReconnectPeerClass {
+pub(crate) enum ReconnectPeerClass {
     Contact,
     RecentDm,
     GroupPartner,
@@ -32122,6 +32132,7 @@ impl ReconnectOutcomeGuard {
             return;
         }
         self.logged = true;
+        bandwidth_stats::stats().record_reconnect_would_skip(self.class, self.would_skip);
         let unknown_reason = self.unknown_reason.map(ReconnectUnknownReason::as_str);
         if self.class.log_at_info() {
             tracing::info!(
@@ -65619,6 +65630,10 @@ mod tests {
             after_join.on_connect > before_join.on_connect,
             "join_network must attribute startup announces to on_connect"
         );
+        assert!(
+            after_join.boot > before_join.boot,
+            "join_network must attribute startup announces to boot"
+        );
 
         let before_manual = bandwidth_stats::stats().snapshot().identity_publishes;
         alice
@@ -65641,6 +65656,10 @@ mod tests {
             after_change.on_change > before_change.on_change,
             "reannounce_identity_lightweight must attribute publishes to on_change"
         );
+        assert!(
+            after_change.change > before_change.change,
+            "reannounce_identity_lightweight must attribute publishes to change"
+        );
 
         let json = bandwidth_stats::stats().to_json();
         assert!(
@@ -65657,6 +65676,11 @@ mod tests {
             "on_change",
             "manual",
             "other",
+            "boot",
+            "neighbour_gate",
+            "owner_reconnect",
+            "heartbeat",
+            "change",
             "recent_per_minute",
             "avg_per_minute",
         ] {
