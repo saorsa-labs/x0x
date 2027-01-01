@@ -796,8 +796,10 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
                 || is_direct_request_path(path)
                 || is_contact_request_path(path)
                 || is_contact_dm_allow_path(path)
+                || is_trust_user_path(path)
                 || (path.starts_with("/owner/riders/") && path.ends_with("/vetoes"))
         }
+        Method::PUT => is_trust_user_path(path),
         // ADR 0116 §3: the local history policy, with its counters and the
         // fork-quarantine pins, is an owner-only read.
         // Outbound webhook diagnostics are also durable-owner only.
@@ -806,12 +808,18 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         Method::GET => {
             matches!(
                 path,
-                "/history/policy" | "/diagnostics/webhooks" | "/ws/webrtc"
+                "/history/policy" | "/diagnostics/webhooks" | "/ws/webrtc" | "/trust/users"
             ) || is_exec_result_path(path)
                 || is_call_media_path(path)
         }
+        Method::HEAD => path == "/trust/users",
         _ => false,
     }
+}
+
+fn is_trust_user_path(path: &str) -> bool {
+    path.strip_prefix("/trust/users/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 fn is_exec_result_path(path: &str) -> bool {
@@ -3677,5 +3685,29 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(file_mode, 0o600);
+    }
+
+    #[test]
+    fn trust_users_requires_durable_owner_for_get_and_head() {
+        assert!(requires_durable_owner(&Method::GET, "/trust/users"));
+        assert!(requires_durable_owner(&Method::HEAD, "/trust/users"));
+        let uid_path = format!("/trust/users/{}", "11".repeat(32));
+        assert!(requires_durable_owner(&Method::PUT, &uid_path));
+        assert!(requires_durable_owner(&Method::DELETE, &uid_path));
+
+        let clock = TestClock::new();
+        let store = clock.store(IDLE);
+        let session_tok = store.issue();
+        assert!(matches!(
+            authorize(
+                "/trust/users",
+                &Method::HEAD,
+                Some(&session_tok),
+                None,
+                "durable-secret",
+                &store,
+            ),
+            Ok(Grant::Session(_))
+        ));
     }
 }

@@ -49,6 +49,7 @@ pub mod setup;
 pub mod show;
 pub mod store;
 pub mod tasks;
+pub mod trust;
 pub mod upgrade;
 pub mod user_id;
 pub mod voice;
