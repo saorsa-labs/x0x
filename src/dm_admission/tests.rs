@@ -627,3 +627,76 @@ async fn user_trust_missing_or_unverified_owner_cert_does_not_bypass() {
         DmAdmission::not_accepted(TrustDecision::Unknown)
     );
 }
+
+#[tokio::test]
+async fn typed_route_does_not_see_an_allowed_human() {
+    let (_dir, agent, owner, devices, peer) = owned_daemon_with_sync_and_peer().await;
+    let human = UserKeypair::generate().unwrap();
+    announce(&agent, &peer, Some(&human)).await;
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Allowed {
+                user_id: human.user_id().0,
+                label: None,
+                allowed_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+
+    let id = peer.agent.agent_id();
+    let admitted = admission(&agent, &peer, &peer.machine_id(), true).await;
+    assert_eq!(admitted.reason, Some(DmAcceptReason::AllowedHuman));
+
+    let (tx, mut typed) = tokio::sync::mpsc::channel(2);
+    let routes = [dm_inbox::DmTypedPayloadRoute {
+        prefix: b"typed\0".to_vec(),
+        sender: tx,
+        durable_completion: false,
+        validator: None,
+    }];
+    let dm = crate::direct::DirectMessaging::new();
+    let mut generic = dm.subscribe();
+    let gate = crate::RawDirectPolicyGate {
+        local_agent_id: agent.agent_id(),
+        owner_trust: &agent.owner_trust,
+        discovery_cache: &agent.identity_discovery_cache,
+        revocation_set: &agent.revocation_set,
+        dm_requests: None,
+        plumbing_validator: None,
+        file_continuation: None,
+        evidence_busy: false,
+        typed_route_decision: matches!(
+            admitted.reason,
+            Some(DmAcceptReason::LocalDmAllow | DmAcceptReason::AllowedHuman)
+        )
+        .then(|| admitted.beyond_dm()),
+    };
+    for data in [b"typed\0frame".to_vec(), b"hello".to_vec()] {
+        crate::dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            None,
+            &routes,
+            crate::RawDirectDelivery {
+                sender: id,
+                machine_id: peer.machine_id(),
+                digest: crate::direct::dm_payload_digest_hex(&data),
+                data,
+                verified: true,
+                trust_decision: Some(admitted.decision),
+                observed_origin: None,
+            },
+            Some(&gate),
+        )
+        .await;
+    }
+    assert_eq!(
+        typed.try_recv().unwrap().trust_decision,
+        Some(TrustDecision::Unknown)
+    );
+    let message = generic.try_recv().unwrap();
+    assert_eq!(message.payload, b"hello");
+    assert_eq!(message.trust_decision, Some(TrustDecision::Accept));
+}

@@ -10397,8 +10397,9 @@ struct RawDirectPolicyGate<'a> {
     plumbing_validator: Option<&'a dm_inbox::InternalPlumbingValidator>,
     file_continuation: Option<&'a files::FileContinuationCorrelator>,
     evidence_busy: bool,
-    /// The decision a typed route gets when a local DM-allow record is all
-    /// that admitted the sender ([`DmAdmission::beyond_dm`]).
+    /// The decision a typed route gets when only a DM-only allow
+    /// (`LocalDmAllow` or `AllowedHuman`) admitted the sender
+    /// ([`DmAdmission::beyond_dm`]).
     typed_route_decision: Option<trust::TrustDecision>,
 }
 
@@ -10546,6 +10547,16 @@ async fn evaluate_raw_direct_post_phase_a_trust(
             trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
         ) {
             return DmAdmission::not_accepted(fresh);
+        }
+        {
+            let revoked = revocation_set.read().await;
+            if revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(sender)
+                || revoked.is_machine_revoked(machine_id)
+                || revoked.is_binding_revoked(sender, machine_id)
+            {
+                return DmAdmission::not_accepted(decision);
+            }
         }
         return DmAdmission::allowed_human(decision);
     }
@@ -10771,6 +10782,16 @@ impl Agent {
                 trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
             ) {
                 return DmAdmission::not_accepted(fresh);
+            }
+            {
+                let revoked = self.revocation_set.read().await;
+                if revoked.revocation_resync_required()
+                    || revoked.is_agent_revoked(agent)
+                    || revoked.is_machine_revoked(machine)
+                    || revoked.is_binding_revoked(agent, machine)
+                {
+                    return DmAdmission::not_accepted(decision);
+                }
             }
             return DmAdmission::allowed_human(decision);
         }

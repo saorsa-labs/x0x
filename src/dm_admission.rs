@@ -81,7 +81,8 @@ impl DmAdmission {
 
     /// The decision for anything other than reading a direct message.
     ///
-    /// A local DM-allow record says nothing about pubsub publishers, rider
+    /// Neither a local DM-allow record (`LocalDmAllow`) nor a synced per-human
+    /// allow (`AllowedHuman`) grants standing for pubsub publishers, rider
     /// targets or typed protocol frames. Exec in particular reads the
     /// decision that arrives with its frame.
     pub(crate) fn beyond_dm(&self) -> TrustDecision {

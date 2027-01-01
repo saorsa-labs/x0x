@@ -287,6 +287,11 @@ impl Agent {
             OwnerCertificate::Missing => None,
             OwnerCertificate::Invalid => return Ok(KnockOutcome::DroppedInvalidOwner),
         };
+        if let (Some(owner), Some(devices)) = (verified_owner, self.owner_trust().device_store()) {
+            if devices.user_trust_index().await.is_blocked(&owner.0) {
+                return Ok(KnockOutcome::Queue(QueueOutcome::DroppedBlocked));
+            }
+        }
         let recipient = self.agent_id();
         let local_owner = self.user_id();
         // Held until the knock is stored: a block then waits, and its purge finds
@@ -1330,5 +1335,101 @@ mod tests {
             vec![0],
             "transient revocation resync must defer the reply without purging or attempting it"
         );
+    }
+
+    #[tokio::test]
+    async fn blocked_human_knock_is_silently_dropped_without_queuing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = UserKeypair::generate().expect("local owner");
+        let (owner_pk, owner_sk) = owner.to_bytes();
+        let owner_copy = UserKeypair::from_bytes(&owner_pk, &owner_sk).expect("owner copy");
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key(keypair())
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key(owner_copy)
+            .with_peer_cache_disabled()
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("agent");
+        agent.set_connect_requests(Arc::new(ConnectRequests::new(ConnectRequestQueue::new(
+            true,
+        ))));
+        let devices = Arc::new(
+            crate::owner_sync::OwnerSyncStore::load(&dir.path().join("sync"))
+                .await
+                .expect("owner sync store"),
+        );
+        agent.install_owner_device_store(Arc::clone(&devices));
+        let node = Node { agent, _dir: dir };
+
+        let blocked_human = UserKeypair::generate().expect("blocked human");
+        devices
+            .mint_user_trust(
+                &crate::user_trust::UserTrustState::Blocked {
+                    user_id: blocked_human.user_id().0,
+                    label: Some("Spam".into()),
+                    blocked_at_ms: 0,
+                },
+                &owner,
+                node.agent.machine_id(),
+            )
+            .await
+            .expect("mint block");
+
+        let peer = keypair();
+        let cert = AgentCertificate::issue(&blocked_human, &peer).expect("cert");
+        node.show_certificate(&peer, cert).await;
+
+        let knock = make_req(
+            &peer,
+            node.agent.agent_id(),
+            None,
+            Some("please connect"),
+            1,
+            now_secs(),
+        );
+        let (tx, mut rx) = oneshot::channel();
+        let mut delivery = typed(peer.agent_id(), knock.to_dm_payload().expect("payload"));
+        delivery.completion = Some(tx);
+        let outcome = node
+            .agent
+            .handle_connect_request_delivery(delivery)
+            .await
+            .expect("handled");
+        assert_eq!(outcome, KnockOutcome::Queue(QueueOutcome::DroppedBlocked));
+        assert_eq!(node.pending_count().await, 0);
+        assert!(
+            matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
+            "blocked human knock must not send an ACK or completion"
+        );
+
+        // Removing the human block lets a subsequent knock queue normally.
+        devices
+            .mint_user_trust(
+                &crate::user_trust::UserTrustState::Removed {
+                    user_id: blocked_human.user_id().0,
+                    deleted_at_ms: 0,
+                },
+                &owner,
+                node.agent.machine_id(),
+            )
+            .await
+            .expect("mint removed");
+        let knock2 = make_req(
+            &peer,
+            node.agent.agent_id(),
+            None,
+            Some("after unblock"),
+            2,
+            now_secs(),
+        );
+        assert_eq!(
+            node.receive(peer.agent_id(), &knock2).await,
+            KnockOutcome::Queue(QueueOutcome::Queued)
+        );
+        assert_eq!(node.pending_count().await, 1);
     }
 }

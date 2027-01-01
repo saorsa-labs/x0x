@@ -4856,6 +4856,16 @@ impl InboxPipeline {
             ) {
                 return DmAdmission::not_accepted(fresh);
             }
+            {
+                let revoked = self.revocation_set.read().await;
+                if revoked.revocation_resync_required()
+                    || revoked.is_agent_revoked(sender_agent_id)
+                    || revoked.is_machine_revoked(sender_machine_id)
+                    || revoked.is_binding_revoked(sender_agent_id, sender_machine_id)
+                {
+                    return DmAdmission::not_accepted(decision);
+                }
+            }
             return DmAdmission::allowed_human(decision);
         }
         if let (Some(owner_trust), Some(discovery_cache)) =
