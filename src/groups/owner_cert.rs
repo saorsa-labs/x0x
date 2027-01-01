@@ -310,6 +310,9 @@ pub enum OwnerCertFailure {
     AgentMismatch,
     /// The certificate's `not_after` has passed (with clock-skew tolerance).
     Expired,
+    /// The issuing owner key is retired or revoked for this certificate's
+    /// issuance timestamp (#2750 grace rule).
+    OwnerRetiredOrRevoked,
 }
 
 impl std::fmt::Display for OwnerCertFailure {
@@ -322,6 +325,7 @@ impl std::fmt::Display for OwnerCertFailure {
             Self::NotChainedToOwner => "certificate does not chain to the group owner",
             Self::AgentMismatch => "certificate binds a different agent id",
             Self::Expired => "certificate expired",
+            Self::OwnerRetiredOrRevoked => "owner key is retired or revoked for this certificate",
         };
         f.write_str(text)
     }
@@ -336,6 +340,17 @@ pub fn verify_owner_certified_member(
     member_agent_hex: &str,
     evidence: &OwnerCertEvidence,
 ) -> Result<(), OwnerCertFailure> {
+    verify_owner_certified_member_with_succession(owner, member_agent_hex, evidence, None)
+}
+
+/// Like [`verify_owner_certified_member`], also enforcing the `#2750`
+/// owner-key succession grace rule when `succession` is provided.
+pub fn verify_owner_certified_member_with_succession(
+    owner: &UserId,
+    member_agent_hex: &str,
+    evidence: &OwnerCertEvidence,
+    succession: Option<&crate::succession::SuccessionStore>,
+) -> Result<(), OwnerCertFailure> {
     // Revocation first. A cache miss below is `NoCertificate`: deny and
     // retry, never fail-open.
     if evidence.is_revoked(member_agent_hex) {
@@ -344,12 +359,13 @@ pub fn verify_owner_certified_member(
     let cert = evidence
         .cert_for(member_agent_hex)
         .ok_or(OwnerCertFailure::NoCertificate)?;
-    verify_cert_against_owner(
+    verify_cert_against_owner_with_succession(
         owner,
         member_agent_hex,
         cert,
         evidence.is_revoked(member_agent_hex),
         evidence.now_unix(),
+        succession,
     )
 }
 
@@ -429,6 +445,32 @@ pub fn verify_cert_against_owner(
     }
     if cert.is_expired(now_unix) {
         return Err(OwnerCertFailure::Expired);
+    }
+    Ok(())
+}
+
+/// Like [`verify_cert_against_owner`], also enforcing the `#2750` owner-key
+/// succession grace rule when `succession` is provided.
+///
+/// Historical certificates issued strictly before the owner key's retirement
+/// or revocation cutoff stay valid for replay/audit; certificates issued at or
+/// after the cutoff (or with a missing cutoff / poisoned store) fail closed
+/// with [`OwnerCertFailure::OwnerRetiredOrRevoked`]. When `succession` is
+/// `None` or its user ledger is empty and healthy, this takes a
+/// zero-allocation fast path identical to [`verify_cert_against_owner`].
+pub fn verify_cert_against_owner_with_succession(
+    owner: &UserId,
+    member_agent_hex: &str,
+    cert: &AgentCertificate,
+    revoked: bool,
+    now_unix: u64,
+    succession: Option<&crate::succession::SuccessionStore>,
+) -> Result<(), OwnerCertFailure> {
+    verify_cert_against_owner(owner, member_agent_hex, cert, revoked, now_unix)?;
+    if let Some(store) = succession {
+        if !store.is_owner_cert_allowed(owner, cert) {
+            return Err(OwnerCertFailure::OwnerRetiredOrRevoked);
+        }
     }
     Ok(())
 }
@@ -564,6 +606,103 @@ mod tests {
         assert_eq!(
             failing,
             vec![(agent_hex(&bad), OwnerCertFailure::NoCertificate)]
+        );
+    }
+
+    #[test]
+    fn grace_rule_verify_cert_against_owner_with_succession() {
+        use crate::succession::{SuccessionStore, USER_SUCCESSION_FILE};
+        use x0x_identity::user_key_link::{
+            NextKeyCommitment, UserKeyLink, UserKeyRecovery, UserKeyRevocation,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (o1, agent, cert) = owner_and_certified_agent();
+        let o2 = UserKeypair::generate().expect("o2 keypair");
+        let hex = agent_hex(&agent);
+        let issued_ms = cert.issued_at().saturating_mul(1_000);
+        let mut evidence = OwnerCertEvidence::new(cert.issued_at() + 1);
+        evidence.insert_cert(hex.clone(), cert.clone());
+
+        // Empty store preserves exact existing behavior.
+        let empty = SuccessionStore::new();
+        assert_eq!(
+            verify_owner_certified_member_with_succession(
+                &o1.user_id(),
+                &hex,
+                &evidence,
+                Some(&empty),
+            ),
+            Ok(())
+        );
+
+        let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let link = UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
+
+        // Pre-cutoff O1 cert stays valid for replay/audit.
+        let mut pre = SuccessionStore::new();
+        let pre_path = dir.path().join(USER_SUCCESSION_FILE);
+        assert!(pre.record_commitment(&pre_path, c.clone()).unwrap());
+        assert!(pre
+            .record_link(&pre_path, link.clone(), issued_ms + 5_000)
+            .unwrap());
+        assert_eq!(
+            verify_owner_certified_member_with_succession(
+                &o1.user_id(),
+                &hex,
+                &evidence,
+                Some(&pre),
+            ),
+            Ok(())
+        );
+
+        // Post-cutoff O1 cert is rejected.
+        let mut post = SuccessionStore::new();
+        let post_path = dir.path().join("post.bin");
+        assert!(post.record_commitment(&post_path, c.clone()).unwrap());
+        assert!(post.record_link(&post_path, link, issued_ms).unwrap());
+        assert_eq!(
+            verify_owner_certified_member_with_succession(
+                &o1.user_id(),
+                &hex,
+                &evidence,
+                Some(&post),
+            ),
+            Err(OwnerCertFailure::OwnerRetiredOrRevoked)
+        );
+
+        // Revoked before issuance then recovered after issuance still fails closed.
+        let mut rev_rec = SuccessionStore::new();
+        let rev_path = dir.path().join("rev-rec.bin");
+        assert!(rev_rec.record_commitment(&rev_path, c.clone()).unwrap());
+        let rev = UserKeyRevocation::issue_self(&o1, 2, 200).unwrap();
+        rev_rec
+            .record_revocation(&rev_path, rev, issued_ms.saturating_sub(1_000))
+            .unwrap();
+        let rec = UserKeyRecovery::issue(o1.public_key().as_bytes(), &o2, &c, 3, 300).unwrap();
+        assert!(rev_rec
+            .record_recovery(&rev_path, rec, issued_ms + 10_000)
+            .unwrap());
+        assert_eq!(
+            verify_owner_certified_member_with_succession(
+                &o1.user_id(),
+                &hex,
+                &evidence,
+                Some(&rev_rec),
+            ),
+            Err(OwnerCertFailure::OwnerRetiredOrRevoked)
+        );
+
+        // Poisoned store fails closed.
+        let poisoned = SuccessionStore::poisoned("corrupt".into());
+        assert_eq!(
+            verify_owner_certified_member_with_succession(
+                &o1.user_id(),
+                &hex,
+                &evidence,
+                Some(&poisoned),
+            ),
+            Err(OwnerCertFailure::OwnerRetiredOrRevoked)
         );
     }
 }

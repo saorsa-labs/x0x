@@ -26105,12 +26105,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     bincode::deserialize::<x0x::identity::AgentCertificate>(&bytes).ok()
                 })
             });
-            let owner_certified_admission = match owner_certified_admission_check(
+            let owner_certified_admission = match Box::pin(owner_certified_admission_check(
                 state,
                 &info,
                 &member_agent_id,
                 inline_joiner_certificate.as_ref(),
-            )
+            ))
             .await
             {
                 Ok(cert) => cert,
@@ -43443,14 +43443,32 @@ async fn owner_certified_admission_check(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        return x0x::groups::owner_cert::verify_cert_against_owner(
-            &owner, member_hex, cert, revoked, now_unix,
+        let succession = state
+            .succession
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        return x0x::groups::owner_cert::verify_cert_against_owner_with_succession(
+            &owner,
+            member_hex,
+            cert,
+            revoked,
+            now_unix,
+            Some(&succession),
         )
         .map(|()| Some(cert.clone()));
     }
     let evidence = owner_cert_evidence_for(state, &[member_hex]).await;
-    x0x::groups::owner_cert::verify_owner_certified_member(&owner, member_hex, &evidence)
-        .map(|()| evidence.cert_for(member_hex).cloned())
+    let succession = state
+        .succession
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    x0x::groups::owner_cert::verify_owner_certified_member_with_succession(
+        &owner,
+        member_hex,
+        &evidence,
+        Some(&succession),
+    )
+    .map(|()| evidence.cert_for(member_hex).cloned())
 }
 
 /// #447: a `MemberJoined` rejected ONLY because the joiner's OwnerCertified
