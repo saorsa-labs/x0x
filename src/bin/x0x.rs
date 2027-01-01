@@ -3015,6 +3015,37 @@ enum TrustSub {
         /// Machine ID (hex).
         machine_id: String,
     },
+    /// Manage synced per-human allow/block decisions across the owner's machines.
+    Users {
+        #[command(subcommand)]
+        sub: TrustUsersSub,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustUsersSub {
+    /// List synced per-human allow/block decisions.
+    List {
+        /// Include removed (tombstoned) decisions.
+        #[arg(long)]
+        include_removed: bool,
+    },
+    /// Allow or block a human across the owner's machines.
+    Set {
+        /// Human user ID (64 lowercase hex chars).
+        user_id: String,
+        /// Decision state: allowed or blocked.
+        #[arg(long, value_parser = ["allowed", "blocked"])]
+        state: String,
+        /// Optional human-readable label.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Remove a per-human allow/block decision (tombstone).
+    Remove {
+        /// Human user ID (64 lowercase hex chars).
+        user_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3209,6 +3240,9 @@ enum DirectRequestsSub {
         /// Accept and replay all queued requests from the same sender.
         #[arg(long)]
         accept_all_from_sender: bool,
+        /// Scope of the accept: `agent` (default) or `human` (allow sender's user_id).
+        #[arg(long, value_parser = ["agent", "human"])]
+        scope: Option<String>,
     },
     /// Drop a pending direct-message request without delivering it.
     Drop {
@@ -5767,6 +5801,19 @@ async fn run(
                 agent_id,
                 machine_id,
             } => commands::contacts::trust_evaluate(&client, &agent_id, &machine_id).await,
+            TrustSub::Users { sub } => match sub {
+                TrustUsersSub::List { include_removed } => {
+                    commands::trust::users_list(&client, include_removed).await
+                }
+                TrustUsersSub::Set {
+                    user_id,
+                    state,
+                    label,
+                } => commands::trust::users_set(&client, &user_id, &state, label.as_deref()).await,
+                TrustUsersSub::Remove { user_id } => {
+                    commands::trust::users_remove(&client, &user_id).await
+                }
+            },
         },
         Commands::Publish { topic, payload } => {
             commands::messaging::publish(&client, &topic, &payload).await
@@ -5946,6 +5993,7 @@ async fn run(
                     trust_sender,
                     allow_dm,
                     accept_all_from_sender,
+                    scope,
                 } => {
                     commands::direct::requests_accept(
                         &client,
@@ -5953,6 +6001,7 @@ async fn run(
                         trust_sender,
                         allow_dm,
                         accept_all_from_sender,
+                        scope.as_deref(),
                     )
                     .await
                 }

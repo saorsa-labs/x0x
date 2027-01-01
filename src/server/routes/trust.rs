@@ -109,7 +109,6 @@ fn user_trust_state_name(state: &UserTrustState) -> &'static str {
         UserTrustState::Allowed { .. } => "allowed",
         UserTrustState::Blocked { .. } => "blocked",
         UserTrustState::Removed { .. } => "removed",
-        _ => "unknown",
     }
 }
 
@@ -134,12 +133,13 @@ fn require_durable_owner(actor: &crate::server::rider_auth::ActorContext) -> Opt
     None
 }
 
-fn require_owner_sync_and_key<'a>(
-    state: &'a AppState,
+#[allow(clippy::result_large_err)]
+fn require_owner_sync_and_key(
+    state: &AppState,
 ) -> Result<
     (
-        &'a x0x::owner_sync::OwnerSyncService,
-        &'a x0x::identity::UserKeypair,
+        &x0x::owner_sync::OwnerSyncService,
+        &x0x::identity::UserKeypair,
     ),
     Response,
 > {
@@ -158,6 +158,7 @@ fn require_owner_sync_and_key<'a>(
     Ok((sync.as_ref(), owner))
 }
 
+#[allow(clippy::result_large_err)]
 fn validate_label(label: Option<&str>) -> Result<(), Response> {
     if let Some(l) = label {
         if l.len() > USER_TRUST_MAX_LABEL_BYTES || l.chars().any(char::is_control) {

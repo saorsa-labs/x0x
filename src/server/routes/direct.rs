@@ -3349,7 +3349,14 @@ pub(in crate::server) async fn direct_requests_accept(
         None
     };
 
-    let human_user_id_hex = if human_scope {
+    let human_target = if human_scope {
+        if !peeked.origin_authenticated {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "cannot allow human trust from an unauthenticated request origin",
+            )
+            .into_response();
+        }
         let user_id = match x0x::user_trust::parse_user_trust_key(&peeked.sender_user_id) {
             Ok(id) => id,
             Err(_) => {
@@ -3378,25 +3385,23 @@ pub(in crate::server) async fn direct_requests_accept(
             )
             .into_response();
         }
-        let desired = x0x::user_trust::UserTrustState::Allowed {
-            user_id,
-            label: None,
-            allowed_at_ms: 0,
-        };
-        if let Err(err) = sync
-            .store()
-            .mint_user_trust(&desired, owner, state.agent.machine_id())
-            .await
-        {
-            return crate::server::routes::user_trust_sync_error(err);
+        if matches!(
+            sync.store().user_trust_index().await.get(&user_id),
+            Some(x0x::user_trust::UserTrustState::Blocked { .. })
+        ) {
+            return api_error(
+                StatusCode::CONFLICT,
+                "cannot allow a blocked human via direct request accept; unblock via PUT /trust/users/:user_id",
+            )
+            .into_response();
         }
-        Some(peeked.sender_user_id.clone())
+        Some((user_id, peeked.sender_user_id.clone()))
     } else {
         None
     };
 
-    // Atomically claim and remove the pending row(s) before replaying so
-    // concurrent accept calls cannot double-deliver to SSE/WS/webhooks.
+    // Atomically claim and remove the pending row(s) before mutating trust or
+    // replaying so concurrent accept calls cannot double-deliver to SSE/WS/webhooks.
     let (target, entries) = if req.accept_all_from_sender {
         let store = Arc::clone(&state.dm_requests);
         let claim_id = id.clone();
@@ -3433,6 +3438,80 @@ pub(in crate::server) async fn direct_requests_accept(
                     .into_response();
             }
         }
+    };
+
+    let human_user_id_hex = if let Some((user_id, uid_hex)) = human_target {
+        let Some(sync) = state.owner_sync.as_ref() else {
+            for entry in entries {
+                restore_claimed_request(
+                    Arc::clone(&state.dm_requests),
+                    entry,
+                    "owner_sync_unavailable",
+                )
+                .await;
+            }
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "owner_sync is unavailable")
+                .into_response();
+        };
+        let Some(owner) = state.agent.identity().user_keypair() else {
+            for entry in entries {
+                restore_claimed_request(
+                    Arc::clone(&state.dm_requests),
+                    entry,
+                    "owner_key_unavailable",
+                )
+                .await;
+            }
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "owner user.key is unavailable",
+            )
+            .into_response();
+        };
+        let existing = sync.store().user_trust_index().await.get(&user_id).cloned();
+        match existing {
+            Some(x0x::user_trust::UserTrustState::Blocked { .. }) => {
+                for entry in entries {
+                    restore_claimed_request(
+                        Arc::clone(&state.dm_requests),
+                        entry,
+                        "human_trust_blocked",
+                    )
+                    .await;
+                }
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "cannot allow a blocked human via direct request accept; unblock via PUT /trust/users/:user_id",
+                )
+                .into_response();
+            }
+            Some(x0x::user_trust::UserTrustState::Allowed { .. }) => Some(uid_hex),
+            Some(x0x::user_trust::UserTrustState::Removed { .. }) | None => {
+                let desired = x0x::user_trust::UserTrustState::Allowed {
+                    user_id,
+                    label: None,
+                    allowed_at_ms: 0,
+                };
+                if let Err(err) = sync
+                    .store()
+                    .mint_user_trust(&desired, owner, state.agent.machine_id())
+                    .await
+                {
+                    for entry in entries {
+                        restore_claimed_request(
+                            Arc::clone(&state.dm_requests),
+                            entry,
+                            "user_trust_mint_failed",
+                        )
+                        .await;
+                    }
+                    return crate::server::routes::user_trust_sync_error(err);
+                }
+                Some(uid_hex)
+            }
+        }
+    } else {
+        None
     };
 
     // Stored before the replay: the sender can answer the late ACK at once,
@@ -4852,34 +4931,45 @@ mod tests {
         );
         let now_ms = now_unix_ms();
 
-        let enqueue = |req_id: [u8; 16], sender_user_id: String| {
-            let outcome = state
-                .dm_requests
-                .enqueue(
-                    x0x::dm_requests::NewDmRequest {
-                        request_id: req_id,
-                        sender_agent_id: sender_hex.clone(),
-                        sender_machine_id: machine_hex.clone(),
-                        sender_user_id,
-                        origin_authenticated: true,
-                        sender_pubkey: sender_kp.public_key().0.to_vec(),
-                        payload: b"hello".to_vec(),
-                        content_type: "text/plain".to_string(),
-                        received_at_ms: now_ms,
-                        protocol_version: 2,
-                    },
-                    now_ms,
-                )
-                .expect("enqueue");
-            let x0x::dm_requests::EnqueueOutcome::Inserted(id) = outcome else {
-                panic!("expected Inserted");
+        let enqueue_with_auth =
+            |req_id: [u8; 16], sender_user_id: String, origin_authenticated: bool| {
+                let outcome = state
+                    .dm_requests
+                    .enqueue(
+                        x0x::dm_requests::NewDmRequest {
+                            request_id: req_id,
+                            sender_agent_id: sender_hex.clone(),
+                            sender_machine_id: machine_hex.clone(),
+                            sender_user_id,
+                            origin_authenticated,
+                            sender_pubkey: sender_kp.public_key().0.to_vec(),
+                            payload: b"hello".to_vec(),
+                            content_type: "text/plain".to_string(),
+                            received_at_ms: now_ms,
+                            protocol_version: 2,
+                        },
+                        now_ms,
+                    )
+                    .expect("enqueue");
+                let x0x::dm_requests::EnqueueOutcome::Inserted(id) = outcome else {
+                    panic!("expected Inserted");
+                };
+                id
             };
-            id
+        let enqueue = |req_id: [u8; 16], sender_user_id: String| {
+            enqueue_with_auth(req_id, sender_user_id, true)
         };
 
         let id_bad_self = enqueue([0x21; 16], self_owner_hex);
         let id_bad_uid = enqueue([0x22; 16], "not-hex".to_string());
+        let id_unauth = enqueue_with_auth([0x24; 16], human_hex.clone(), false);
         let id_ok = enqueue([0x23; 16], human_hex.clone());
+        let blocked_bytes = [0x45u8; 32];
+        let blocked_hex = hex::encode(blocked_bytes);
+        let id_blocked = enqueue([0x25; 16], blocked_hex);
+        let labeled_bytes = [0x46u8; 32];
+        let labeled_hex = hex::encode(labeled_bytes);
+        let id_labeled = enqueue([0x26; 16], labeled_hex);
 
         // Reject combining scope="human" with trust_sender or allow_dm.
         for body in [
@@ -4908,6 +4998,78 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         }
 
+        // Reject unauthenticated request origin with 403.
+        let resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable.clone()),
+            axum::extract::Path(id_unauth),
+            axum::body::Bytes::from_static(br#"{"scope":"human"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Reject blocked human with 409 Conflict (must not silently unblock).
+        let sync = state.owner_sync.as_ref().expect("owner_sync");
+        let owner = state.agent.identity().user_keypair().expect("owner key");
+        sync.store()
+            .mint_user_trust(
+                &x0x::user_trust::UserTrustState::Blocked {
+                    user_id: blocked_bytes,
+                    label: Some("Spam".to_string()),
+                    blocked_at_ms: 0,
+                },
+                owner,
+                state.agent.machine_id(),
+            )
+            .await
+            .expect("mint blocked");
+        let resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable.clone()),
+            axum::extract::Path(id_blocked.clone()),
+            axum::body::Bytes::from_static(br#"{"scope":"human"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(matches!(
+            sync.store().user_trust_index().await.get(&blocked_bytes),
+            Some(x0x::user_trust::UserTrustState::Blocked { .. })
+        ));
+        // Pending request remains queued after 409.
+        assert!(state
+            .dm_requests
+            .get_by_id(&id_blocked, now_ms)
+            .expect("get_by_id")
+            .is_some());
+
+        // Already-allowed human keeps existing label (must not overwrite with None).
+        sync.store()
+            .mint_user_trust(
+                &x0x::user_trust::UserTrustState::Allowed {
+                    user_id: labeled_bytes,
+                    label: Some("Alice".to_string()),
+                    allowed_at_ms: 0,
+                },
+                owner,
+                state.agent.machine_id(),
+            )
+            .await
+            .expect("mint labeled");
+        let resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable.clone()),
+            axum::extract::Path(id_labeled),
+            axum::body::Bytes::from_static(br#"{"scope":"human"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let idx = sync.store().user_trust_index().await;
+        assert_eq!(
+            idx.get(&labeled_bytes).and_then(|s| s.label()),
+            Some("Alice")
+        );
+        drop(idx);
+
         // Valid scope="human" mints UserTrustState::Allowed and returns user_trust_allowed + user_id.
         let resp = direct_requests_accept(
             State(Arc::clone(&state)),
@@ -4928,7 +5090,6 @@ mod tests {
         assert_eq!(json["user_trust_allowed"], true);
         assert_eq!(json["user_id"], human_hex);
 
-        let sync = state.owner_sync.as_ref().expect("owner_sync");
         assert!(sync
             .store()
             .user_trust_index()

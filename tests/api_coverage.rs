@@ -976,6 +976,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
         "src/server/routes/direct.rs",
         include_str!("../src/server/routes/direct.rs"),
     ),
+    (
+        "src/server/routes/trust.rs",
+        include_str!("../src/server/routes/trust.rs"),
+    ),
     // #1094 D1/D2: the granted-store read and write routes' coverage lives
     // in the data-read lib tests.
     (

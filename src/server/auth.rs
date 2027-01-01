@@ -754,6 +754,7 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
             ) || is_exec_result_path(path)
                 || is_call_media_path(path)
         }
+        Method::HEAD => path == "/trust/users",
         _ => false,
     }
 }
@@ -3626,5 +3627,29 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(file_mode, 0o600);
+    }
+
+    #[test]
+    fn trust_users_requires_durable_owner_for_get_and_head() {
+        assert!(requires_durable_owner(&Method::GET, "/trust/users"));
+        assert!(requires_durable_owner(&Method::HEAD, "/trust/users"));
+        let uid_path = format!("/trust/users/{}", "11".repeat(32));
+        assert!(requires_durable_owner(&Method::PUT, &uid_path));
+        assert!(requires_durable_owner(&Method::DELETE, &uid_path));
+
+        let clock = TestClock::new();
+        let store = SessionStore::new(&clock);
+        let session_tok = store.issue();
+        assert_eq!(
+            authorize(
+                "/trust/users",
+                &Method::HEAD,
+                Some(&session_tok),
+                None,
+                "durable-secret",
+                &store,
+            ),
+            Ok(Grant::Session)
+        );
     }
 }

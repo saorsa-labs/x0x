@@ -725,11 +725,12 @@ pub(crate) fn accept_untrusted_next_step(resp: &serde_json::Value) -> Option<&'s
     }
 }
 
-/// `allow_dm` is sent only when set: a 0.68 daemon refuses unknown fields.
+/// `allow_dm` and `scope` are sent only when set: older daemons refuse unknown fields.
 fn requests_accept_body(
     trust_sender: Option<bool>,
     allow_dm: bool,
     accept_all_from_sender: bool,
+    scope: Option<&str>,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
         "accept_all_from_sender": accept_all_from_sender,
@@ -739,6 +740,9 @@ fn requests_accept_body(
     }
     if allow_dm {
         body["allow_dm"] = serde_json::json!(true);
+    }
+    if let Some(scope) = scope {
+        body["scope"] = serde_json::json!(scope);
     }
     body
 }
@@ -750,9 +754,10 @@ pub async fn requests_accept(
     trust_sender: Option<bool>,
     allow_dm: bool,
     accept_all_from_sender: bool,
+    scope: Option<&str>,
 ) -> Result<()> {
     client.ensure_running().await?;
-    let body = requests_accept_body(trust_sender, allow_dm, accept_all_from_sender);
+    let body = requests_accept_body(trust_sender, allow_dm, accept_all_from_sender, scope);
     let resp = client
         .post(&format!("/direct/requests/{id}/accept"), &body)
         .await?;
@@ -1792,15 +1797,23 @@ mod tests {
     #[test]
     fn requests_accept_body_omits_allow_dm_when_false() {
         assert_eq!(
-            requests_accept_body(None, false, false),
+            requests_accept_body(None, false, false, None),
             serde_json::json!({ "accept_all_from_sender": false })
         );
         assert_eq!(
-            requests_accept_body(Some(false), true, true),
+            requests_accept_body(Some(false), true, true, Some("agent")),
             serde_json::json!({
                 "accept_all_from_sender": true,
                 "trust_sender": false,
                 "allow_dm": true,
+                "scope": "agent",
+            })
+        );
+        assert_eq!(
+            requests_accept_body(None, false, false, Some("human")),
+            serde_json::json!({
+                "accept_all_from_sender": false,
+                "scope": "human",
             })
         );
         let allowed = serde_json::json!({
@@ -1822,12 +1835,12 @@ mod tests {
         let (url, _shutdown) = start_mock_server(mock_untrusted).await;
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
         assert!(
-            requests_accept(&client, &"11".repeat(16), None, false, false)
+            requests_accept(&client, &"11".repeat(16), None, false, false, None)
                 .await
                 .is_ok()
         );
         assert!(
-            requests_accept(&client, &"11".repeat(16), Some(false), false, false)
+            requests_accept(&client, &"11".repeat(16), Some(false), false, false, None)
                 .await
                 .is_ok()
         );
@@ -1841,11 +1854,16 @@ mod tests {
         let (url_trusted, _shutdown_trusted) = start_mock_server(mock_trusted).await;
         let client_trusted =
             DaemonClient::new(None, Some(&url_trusted), OutputFormat::Text).unwrap();
-        assert!(
-            requests_accept(&client_trusted, &"11".repeat(16), Some(true), false, false)
-                .await
-                .is_ok()
-        );
+        assert!(requests_accept(
+            &client_trusted,
+            &"11".repeat(16),
+            Some(true),
+            false,
+            false,
+            None
+        )
+        .await
+        .is_ok());
     }
 
     #[tokio::test]
