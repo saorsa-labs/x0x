@@ -17,10 +17,12 @@ use crate::server::state::AppState;
 
 use super::{
     group_membership_lock_for_known_group, handle_welcome_fetch_request,
-    handle_welcome_fetch_request_via, join_artifact_serving_refusal, parse_agent_id_hex,
-    purge_member_join_artifacts, welcome_epoch_is_stale, JoinArtifactRefusal, LogHexId,
-    WelcomeBlobMessage, PENDING_WELCOME_TTL, WELCOME_FETCH_HANDLER_TIMEOUT,
+    join_artifact_serving_refusal, parse_agent_id_hex, purge_member_join_artifacts,
+    welcome_epoch_is_stale, JoinArtifactRefusal, LogHexId, PENDING_WELCOME_TTL,
+    WELCOME_FETCH_HANDLER_TIMEOUT,
 };
+#[cfg(test)]
+use super::{handle_welcome_fetch_request_via, WelcomeBlobMessage};
 
 pub(super) const AUTHORITY_KEY_RESEND_COOLDOWN: Duration = Duration::from_secs(60);
 pub(super) const AUTHORITY_KEY_RESEND_WINDOW: Duration = Duration::from_secs(3600);
@@ -304,12 +306,11 @@ async fn prepare_authority_key_resend_locked(
         (
             id.clone(),
             pending.group_id.clone(),
-            pending.created_at,
             pending.epoch,
             pending.bytes.len() as u64,
         )
     };
-    let (welcome_id, welcome_group, staged_at, epoch, byte_len) = selected;
+    let (welcome_id, welcome_group, epoch, byte_len) = selected;
 
     let streaming = state
         .pending_welcome_streams
@@ -332,6 +333,9 @@ async fn prepare_authority_key_resend_locked(
         ));
     };
 
+    // Final fallible check: keep `pending.complete_sent` unchanged so every
+    // subsequent `MemberJoined` replay stays routed through the rate-limited
+    // resend path even if a resent stream fails before emitting `Complete`.
     let rate_limit = state
         .authority_key_resend
         .lock()
@@ -345,27 +349,6 @@ async fn prepare_authority_key_resend_locked(
         drop(ticket);
         return Err(PrepareStop::Refused(
             AuthorityKeyResendRefusal::RateLimited(reason),
-        ));
-    }
-
-    let reset_ok = {
-        let mut welcomes = state.pending_welcomes.write().await;
-        match welcomes.get_mut(&welcome_id) {
-            Some(pending)
-                if pending.created_at == staged_at
-                    && pending.created_at.elapsed() < PENDING_WELCOME_TTL
-                    && pending.joiner_agent == member_hex =>
-            {
-                pending.complete_sent = false;
-                true
-            }
-            _ => false,
-        }
-    };
-    if !reset_ok {
-        drop(ticket);
-        return Err(PrepareStop::Refused(
-            AuthorityKeyResendRefusal::NoStagedWelcome,
         ));
     }
 
@@ -782,10 +765,14 @@ mod tests {
             "expected Complete frame, got {sent:?}"
         );
 
-        // Advance past cooldown and verify active MemberJoined replay also triggers resend.
-        if let Some(pending) = state.pending_welcomes.write().await.get_mut(&welcome_id) {
-            pending.complete_sent = true;
-        }
+        // Advance past cooldown and verify active MemberJoined replay also triggers resend
+        // while keeping `complete_sent = true`.
+        assert!(state
+            .pending_welcomes
+            .read()
+            .await
+            .get(&welcome_id)
+            .is_some_and(|pending| pending.complete_sent));
         tokio::time::advance(AUTHORITY_KEY_RESEND_COOLDOWN + Duration::from_secs(1)).await;
 
         let lock = group_membership_lock_for_known_group(&state, &key)
@@ -807,7 +794,84 @@ mod tests {
             .read()
             .await
             .get(&welcome_id)
-            .is_some_and(|pending| !pending.complete_sent));
+            .is_some_and(|pending| pending.complete_sent));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_active_replay_resend_stays_rate_limited_on_immediate_repeat() {
+        let (mut state, _dir) = secure_endpoint_test_state().await.expect("state");
+        enable_opt_in(&mut state);
+
+        let member = AgentId([0x29; 32]);
+        let member_hex = hex::encode(member.as_bytes());
+        let (key, info) = seed_authority_treekem_group(
+            &state,
+            x0x::groups::GroupRole::Owner,
+            true,
+            &[&member_hex],
+        )
+        .await;
+        let welcome_id = stage_completed_welcome(&state, &key, &member_hex, 0).await;
+
+        // Simulate a failed/incomplete resend stream (transport returns Err, so no
+        // `Complete` is ever sent) and verify `complete_sent` remains `true`.
+        let failing_calls = Arc::new(AtomicUsize::new(0));
+        let failing_calls_clone = Arc::clone(&failing_calls);
+        let first = resend_treekem_keys_for_seat_via(&state, &key, &member_hex, move |_| {
+            failing_calls_clone.fetch_add(1, Ordering::SeqCst);
+            futures::future::ready(Err("simulated transport failure".to_string()))
+        })
+        .await;
+        assert!(matches!(first, AuthorityKeyResendOutcome::Resent { .. }));
+        wait_welcome_stream_done(&state, &welcome_id).await;
+        assert!(failing_calls.load(Ordering::SeqCst) >= 1);
+        assert!(state
+            .pending_welcomes
+            .read()
+            .await
+            .get(&welcome_id)
+            .is_some_and(|pending| pending.complete_sent));
+
+        let asked_before_repeat = state.welcome_fetch_admission.asked_total();
+        let lock = group_membership_lock_for_known_group(&state, &key)
+            .await
+            .expect("group lock");
+        let _guard = lock.lock().await;
+
+        // Direct locked hook must refuse with `SeatCooldown` rather than bypassing
+        // the limiter through the uncompleted branch.
+        let repeat_direct = try_resend_on_active_replay_locked(&state, &key, &member_hex).await;
+        assert_eq!(
+            repeat_direct,
+            AuthorityKeyResendOutcome::Refused(AuthorityKeyResendRefusal::RateLimited(
+                RateLimitRefusal::SeatCooldown
+            ))
+        );
+
+        // And `answer_active_member_joined_replay` routes through the same
+        // rate-limited path without spawning a stream or clearing `complete_sent`.
+        answer_active_member_joined_replay(
+            &state,
+            &key,
+            &info,
+            &member_hex,
+            Some("attempt-repeat".to_string()),
+            None,
+        )
+        .await;
+        assert!(state
+            .pending_welcomes
+            .read()
+            .await
+            .get(&welcome_id)
+            .is_some_and(|pending| pending.complete_sent));
+        assert_eq!(state.welcome_fetch_admission.in_flight(), 0);
+        // Both checks above took and released an admission ticket before hitting
+        // the rate limiter, and spawned zero new Welcome streams.
+        assert_eq!(
+            state.welcome_fetch_admission.asked_total(),
+            asked_before_repeat + 2
+        );
     }
 
     #[tokio::test(start_paused = true)]
