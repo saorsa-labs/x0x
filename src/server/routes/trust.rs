@@ -449,7 +449,7 @@ mod tests {
             put_user_trust(
                 State(Arc::clone(&state)),
                 Extension(durable.clone()),
-                Path(h1.to_ascii_uppercase()),
+                Path(human_hex(0xab).to_ascii_uppercase()),
                 Bytes::from_static(br#"{"state":"allowed"}"#),
             )
             .await
