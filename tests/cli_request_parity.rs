@@ -1235,7 +1235,12 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     (
         "POST",
         "/direct/requests/:id/accept",
-        &["accept_all_from_sender", "allow_dm", "trust_sender"],
+        &[
+            "accept_all_from_sender",
+            "allow_dm",
+            "scope",
+            "trust_sender",
+        ],
     ),
     // #2470: raw Bytes, an empty body takes the defaults, any other body
     // must parse strictly as DropDirectRequestBody (direct_requests_drop)

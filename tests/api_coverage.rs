@@ -446,6 +446,21 @@ const COVERED: &[CoveredEndpoint] = &[
     ),
     // ── Trust ───────────────────────────────────────────────────────────
     covered!(Post, "/trust/evaluate", daemon_api_evaluate_trust),
+    covered!(
+        Get,
+        "/trust/users",
+        user_trust_crud_validation_auth_idempotency_and_tombstone
+    ),
+    covered!(
+        Put,
+        "/trust/users/:user_id",
+        user_trust_crud_validation_auth_idempotency_and_tombstone
+    ),
+    covered!(
+        Delete,
+        "/trust/users/:user_id",
+        user_trust_crud_validation_auth_idempotency_and_tombstone
+    ),
     // ── Direct messaging ────────────────────────────────────────────────
     covered!(Post, "/agents/connect", daemon_api_connect_unknown),
     covered!(Post, "/machines/connect", gui_api_paths_exist_in_registry),

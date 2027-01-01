@@ -370,6 +370,9 @@ const AUTH_TABLE: &[RouteContract] = &[
     std_route(ApiMethod::Post, "/contacts/:agent_id/machines/:machine_id/pin"),
     std_route(ApiMethod::Delete, "/contacts/:agent_id/machines/:machine_id/pin"),
     std_route(ApiMethod::Post, "/trust/evaluate"),
+    dur_mw(ApiMethod::Get, "/trust/users"),
+    dur_mw(ApiMethod::Put, "/trust/users/:user_id"),
+    dur_mw(ApiMethod::Delete, "/trust/users/:user_id"),
 
     // ── Direct messaging ────────────────────────────────────────────────
     std_route(ApiMethod::Post, "/agents/connect"),
@@ -1104,7 +1107,7 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         table_keys, expected_all,
         "AUTH_TABLE must match ENDPOINTS (276) + non-registry (6) = 282 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 282);
+    assert_eq!(AUTH_TABLE.len(), 285);
 
     let sessions = auth::SessionStore::new(
         auth::SESSION_TOKEN_TTL,

@@ -2405,6 +2405,18 @@ pub(in crate::server) struct ListDirectRequestsQuery {
     limit: Option<usize>,
 }
 
+/// Scope of a `POST /direct/requests/:id/accept` action.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(in crate::server) enum AcceptDirectRequestScope {
+    /// Default: accept the request (optionally with `trust_sender` / `allow_dm`).
+    #[default]
+    Agent,
+    /// Allow the sender's human (`user_id`) via synced `UserTrustState::Allowed`.
+    /// Cannot be combined with `trust_sender: true` or `allow_dm: true`.
+    Human,
+}
+
 /// Request body for `POST /direct/requests/:id/accept`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2421,6 +2433,9 @@ pub(in crate::server) struct AcceptDirectRequestBody {
     /// Accept and replay all queued requests from the same sender (oldest first).
     #[serde(default)]
     accept_all_from_sender: bool,
+    /// Scope of the accept: `"agent"` (default) or `"human"`.
+    #[serde(default)]
+    scope: AcceptDirectRequestScope,
 }
 
 /// Request body for `DELETE /direct/requests/:id`.
@@ -3255,6 +3270,14 @@ pub(in crate::server) async fn direct_requests_accept(
     };
     let id = id.to_ascii_lowercase();
     let trust_sender = req.trust_sender.unwrap_or(false);
+    let human_scope = req.scope == AcceptDirectRequestScope::Human;
+    if human_scope && (trust_sender || req.allow_dm) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "scope \"human\" cannot be combined with trust_sender or allow_dm",
+        )
+        .into_response();
+    }
     if trust_sender && req.allow_dm {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -3322,6 +3345,52 @@ pub(in crate::server) async fn direct_requests_accept(
             .into_response();
         }
         owner
+    } else {
+        None
+    };
+
+    let human_user_id_hex = if human_scope {
+        let user_id = match x0x::user_trust::parse_user_trust_key(&peeked.sender_user_id) {
+            Ok(id) => id,
+            Err(_) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "stored request does not carry a valid sender_user_id for scope \"human\"",
+                )
+                .into_response();
+            }
+        };
+        let Some(sync) = state.owner_sync.as_ref() else {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "owner_sync is unavailable")
+                .into_response();
+        };
+        let Some(owner) = state.agent.identity().user_keypair() else {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "owner user.key is unavailable",
+            )
+            .into_response();
+        };
+        if user_id == owner.user_id().0 {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "cannot allow local owner user_id with scope \"human\"",
+            )
+            .into_response();
+        }
+        let desired = x0x::user_trust::UserTrustState::Allowed {
+            user_id,
+            label: None,
+            allowed_at_ms: 0,
+        };
+        if let Err(err) = sync
+            .store()
+            .mint_user_trust(&desired, owner, state.agent.machine_id())
+            .await
+        {
+            return crate::server::routes::user_trust_sync_error(err);
+        }
+        Some(peeked.sender_user_id.clone())
     } else {
         None
     };
@@ -3398,16 +3467,21 @@ pub(in crate::server) async fn direct_requests_accept(
     }
 
     if !outcome.accepted_ids.is_empty() {
+        let mut event = serde_json::json!({
+            "id": id,
+            "accepted_ids": outcome.accepted_ids,
+            "accepted_count": outcome.accepted_ids.len(),
+            "sender_agent_id": target.sender_agent_id,
+            "trusted_sender": outcome.promoted_sender,
+            "dm_allowed": dm_allowed,
+        });
+        if let Some(ref uid_hex) = human_user_id_hex {
+            event["user_trust_allowed"] = serde_json::json!(true);
+            event["user_id"] = serde_json::json!(uid_hex);
+        }
         let _ = state.broadcast_tx.send(crate::server::sse::SseEvent {
             event_type: DIRECT_REQUEST_ACCEPTED_EVENT.to_string(),
-            data: serde_json::json!({
-                "id": id,
-                "accepted_ids": outcome.accepted_ids,
-                "accepted_count": outcome.accepted_ids.len(),
-                "sender_agent_id": target.sender_agent_id,
-                "trusted_sender": outcome.promoted_sender,
-                "dm_allowed": dm_allowed,
-            }),
+            data: event,
         });
     }
 
@@ -3430,34 +3504,36 @@ pub(in crate::server) async fn direct_requests_accept(
                 "one or more accepted requests failed",
             )
         };
-        return (
-            status,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": error_msg,
-                "accepted_ids": outcome.accepted_ids,
-                "accepted_count": outcome.accepted_ids.len(),
-                "failed": outcome.failed_entries,
-                "sender_agent_id": target.sender_agent_id,
-                "trusted_sender": outcome.promoted_sender,
-                "dm_allowed": dm_allowed,
-            })),
-        )
-            .into_response();
-    }
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
+        let mut body = serde_json::json!({
+            "ok": false,
+            "error": error_msg,
             "accepted_ids": outcome.accepted_ids,
             "accepted_count": outcome.accepted_ids.len(),
+            "failed": outcome.failed_entries,
             "sender_agent_id": target.sender_agent_id,
             "trusted_sender": outcome.promoted_sender,
             "dm_allowed": dm_allowed,
-        })),
-    )
-        .into_response()
+        });
+        if let Some(ref uid_hex) = human_user_id_hex {
+            body["user_trust_allowed"] = serde_json::json!(true);
+            body["user_id"] = serde_json::json!(uid_hex);
+        }
+        return (status, Json(body)).into_response();
+    }
+
+    let mut body = serde_json::json!({
+        "ok": true,
+        "accepted_ids": outcome.accepted_ids,
+        "accepted_count": outcome.accepted_ids.len(),
+        "sender_agent_id": target.sender_agent_id,
+        "trusted_sender": outcome.promoted_sender,
+        "dm_allowed": dm_allowed,
+    });
+    if let Some(uid_hex) = human_user_id_hex {
+        body["user_trust_allowed"] = serde_json::json!(true);
+        body["user_id"] = serde_json::json!(uid_hex);
+    }
+    (StatusCode::OK, Json(body)).into_response()
 }
 
 /// `DELETE /direct/requests/:id` — drop a pending DM request without
@@ -4752,6 +4828,112 @@ mod tests {
         assert_eq!(timeout_body["budget_stage"], "ack_wait_ms");
         assert_eq!(timeout_body["outcome"], "ack_unknown");
         assert_eq!(timeout_body["logical_id"], "order-2315");
+    }
+
+    #[tokio::test]
+    async fn direct_requests_accept_scope_human() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state =
+            super::super::identity::revocation_persistence_tests::state_at(tmp.path()).await;
+        let durable = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let sender_kp = x0x::identity::AgentKeypair::generate().expect("sender");
+        let sender_hex = hex::encode(sender_kp.agent_id().as_bytes());
+        let machine_hex = hex::encode([0x55u8; 32]);
+        let human_bytes = [0x44u8; 32];
+        let human_hex = hex::encode(human_bytes);
+        let self_owner_hex = hex::encode(
+            state
+                .agent
+                .identity()
+                .user_keypair()
+                .expect("owner key")
+                .user_id()
+                .0,
+        );
+        let now_ms = now_unix_ms();
+
+        let enqueue = |req_id: [u8; 16], sender_user_id: String| {
+            let outcome = state
+                .dm_requests
+                .enqueue(
+                    x0x::dm_requests::NewDmRequest {
+                        request_id: req_id,
+                        sender_agent_id: sender_hex.clone(),
+                        sender_machine_id: machine_hex.clone(),
+                        sender_user_id,
+                        origin_authenticated: true,
+                        sender_pubkey: sender_kp.public_key().0.to_vec(),
+                        payload: b"hello".to_vec(),
+                        content_type: "text/plain".to_string(),
+                        received_at_ms: now_ms,
+                        protocol_version: 2,
+                    },
+                    now_ms,
+                )
+                .expect("enqueue");
+            let x0x::dm_requests::EnqueueOutcome::Inserted(id) = outcome else {
+                panic!("expected Inserted");
+            };
+            id
+        };
+
+        let id_bad_self = enqueue([0x21; 16], self_owner_hex);
+        let id_bad_uid = enqueue([0x22; 16], "not-hex".to_string());
+        let id_ok = enqueue([0x23; 16], human_hex.clone());
+
+        // Reject combining scope="human" with trust_sender or allow_dm.
+        for body in [
+            r#"{"scope":"human","trust_sender":true}"#,
+            r#"{"scope":"human","allow_dm":true}"#,
+        ] {
+            let resp = direct_requests_accept(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(durable.clone()),
+                axum::extract::Path(id_ok.clone()),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+
+        // Reject self user_id and invalid sender_user_id with 400.
+        for bad_id in [&id_bad_self, &id_bad_uid] {
+            let resp = direct_requests_accept(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(durable.clone()),
+                axum::extract::Path(bad_id.clone()),
+                axum::body::Bytes::from_static(br#"{"scope":"human"}"#),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Valid scope="human" mints UserTrustState::Allowed and returns user_trust_allowed + user_id.
+        let resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable),
+            axum::extract::Path(id_ok),
+            axum::body::Bytes::from_static(br#"{"scope":"human"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(
+            &http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .expect("body")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["user_trust_allowed"], true);
+        assert_eq!(json["user_id"], human_hex);
+
+        let sync = state.owner_sync.as_ref().expect("owner_sync");
+        assert!(sync
+            .store()
+            .user_trust_index()
+            .await
+            .is_allowed(&human_bytes));
     }
 
     #[tokio::test]

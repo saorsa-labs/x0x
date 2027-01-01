@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 276,
+  "endpoint_count": 279,
   "endpoints": [
     {
       "category": "status",
@@ -2456,6 +2456,58 @@
       }
     },
     {
+      "category": "trust",
+      "cli_name": "trust users list",
+      "description": "List synced per-human allow/block decisions",
+      "method": "GET",
+      "path": "/trust/users",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "include_removed",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "trust",
+      "cli_name": "trust users set",
+      "description": "Allow or block a human across the owner's machines",
+      "method": "PUT",
+      "path": "/trust/users/:user_id",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "state",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "label",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "trust",
+      "cli_name": "trust users remove",
+      "description": "Remove a per-human allow/block decision (tombstone)",
+      "method": "DELETE",
+      "path": "/trust/users/:user_id",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
       "category": "direct",
       "cli_name": "direct connect",
       "description": "Connect to agent",
@@ -2747,6 +2799,12 @@
             "cli": "default",
             "in": "body",
             "name": "accept_all_from_sender",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "scope",
             "required": false
           }
         ],

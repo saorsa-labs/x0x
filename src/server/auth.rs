@@ -738,8 +738,10 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
                 || is_direct_request_path(path)
                 || is_contact_request_path(path)
                 || is_contact_dm_allow_path(path)
+                || is_trust_user_path(path)
                 || (path.starts_with("/owner/riders/") && path.ends_with("/vetoes"))
         }
+        Method::PUT => is_trust_user_path(path),
         // ADR 0116 §3: the local history policy, with its counters and the
         // fork-quarantine pins, is an owner-only read.
         // Outbound webhook diagnostics are also durable-owner only.
@@ -748,12 +750,17 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         Method::GET => {
             matches!(
                 path,
-                "/history/policy" | "/diagnostics/webhooks" | "/ws/webrtc"
+                "/history/policy" | "/diagnostics/webhooks" | "/ws/webrtc" | "/trust/users"
             ) || is_exec_result_path(path)
                 || is_call_media_path(path)
         }
         _ => false,
     }
+}
+
+fn is_trust_user_path(path: &str) -> bool {
+    path.strip_prefix("/trust/users/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 fn is_exec_result_path(path: &str) -> bool {
