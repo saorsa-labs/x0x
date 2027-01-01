@@ -6108,6 +6108,7 @@ const CRITICAL_EXACT_TOPICS: &[&str] = &[
     crate::REVOCATION_TOPIC,
     crate::REVOCATION_V2_TOPIC,
     crate::REVOCATION_V3_TOPIC,
+    crate::REVOCATION_V4_TOPIC,
 ];
 
 const BULK_TOPIC_PREFIXES: &[&str] = &[
@@ -6130,7 +6131,7 @@ const BULK_TOPIC_PREFIXES: &[&str] = &[
 
 /// Returns the X0X-0074 admission priority for an x0x topic name.
 ///
-/// The three revocation carriers match by exact name. Every other Critical
+/// The four revocation carriers match by exact name. Every other Critical
 /// or Bulk name matches a prefix. Critical prefixes are checked before Bulk
 /// so e.g. `x0x.test.discover.v1` lands on Critical even though `x0x.test.`
 /// is a substring of other bulk topics. Anything unmatched (presence,
@@ -6196,6 +6197,7 @@ fn register_x0x_topic_priorities(
         crate::REVOCATION_TOPIC,
         crate::REVOCATION_V2_TOPIC,
         crate::REVOCATION_V3_TOPIC,
+        crate::REVOCATION_V4_TOPIC,
     ] {
         registry.register(
             TopicId::from_entity(topic.as_bytes()),
@@ -7007,7 +7009,7 @@ mod tests {
         );
     }
 
-    /// D23 / #1111: the three carriers are Critical by exact name. A suffix
+    /// D23 / #1111: the four carriers are Critical by exact name. A suffix
     /// or a version neighbour stays Normal. Prefix matching would promote
     /// those neighbours (`v1` also matches `v10` and `v1.extra`).
     #[test]
@@ -7016,6 +7018,7 @@ mod tests {
             crate::REVOCATION_TOPIC,
             crate::REVOCATION_V2_TOPIC,
             crate::REVOCATION_V3_TOPIC,
+            crate::REVOCATION_V4_TOPIC,
         ] {
             assert_eq!(
                 classify_x0x_topic(topic),
@@ -7069,6 +7072,7 @@ mod tests {
             crate::REVOCATION_TOPIC,
             crate::REVOCATION_V2_TOPIC,
             crate::REVOCATION_V3_TOPIC,
+            crate::REVOCATION_V4_TOPIC,
         ] {
             assert_eq!(
                 registry.priority_for(&TopicId::from_entity(topic.as_bytes())),

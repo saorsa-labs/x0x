@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 285,
+  "endpoint_count": 292,
   "endpoints": [
     {
       "category": "status",
@@ -576,6 +576,173 @@
       },
       "reversible": true,
       "since": "0.50.0"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-key commit",
+      "description": "Commit this daemon's user key to a next-key digest for pre-rotation",
+      "effect": "write",
+      "method": "POST",
+      "path": "/identity/user-key/commitment",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "next_public_key_b64",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "seq",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "issued_at",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-key rotate",
+      "description": "Record a dual-signed planned user-key rotation link",
+      "effect": "write",
+      "method": "POST",
+      "path": "/identity/user-key/rotate",
+      "request": {
+        "fields": [
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "link",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-key recover",
+      "description": "Record a commitment-backed user-key recovery statement",
+      "effect": "write",
+      "method": "POST",
+      "path": "/identity/user-key/recover",
+      "request": {
+        "fields": [
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "recovery",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-key revoke",
+      "description": "Record a user-level key revocation",
+      "effect": "destructive",
+      "method": "POST",
+      "path": "/identity/user-key/revoke",
+      "request": {
+        "fields": [
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "authority",
+            "required": true
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "revocation",
+            "required": false
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "seq",
+            "required": false
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "issued_at",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-lineage",
+      "description": "Inspect a user key's verified succession lineage",
+      "effect": "read",
+      "method": "GET",
+      "path": "/users/:user_id/lineage",
+      "request": {
+        "kind": "none"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "owner agents succeed",
+      "description": "Record an owner-signed agent key succession",
+      "effect": "write",
+      "method": "POST",
+      "path": "/owner/agents/:id/succeed",
+      "request": {
+        "fields": [
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "succession",
+            "required": true
+          },
+          {
+            "cli": "json-doc",
+            "in": "body",
+            "name": "agent_cert",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity agent-lineage",
+      "description": "Inspect an agent key's verified succession lineage",
+      "effect": "read",
+      "method": "GET",
+      "path": "/agents/:agent_id/lineage",
+      "request": {
+        "kind": "none"
+      },
+      "reversible": true,
+      "since": "unreleased"
     },
     {
       "category": "identity",

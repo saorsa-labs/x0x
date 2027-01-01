@@ -104,6 +104,41 @@ const COVERED: &[CoveredEndpoint] = &[
         "/identity/revocations",
         revocation_list_contains_issued_record
     ),
+    covered!(
+        Post,
+        "/identity/user-key/commitment",
+        user_key_commitment_route_and_lineage
+    ),
+    covered!(
+        Post,
+        "/identity/user-key/rotate",
+        user_key_rotate_route_and_grace_rule
+    ),
+    covered!(
+        Post,
+        "/identity/user-key/recover",
+        user_key_recover_route_round_trip
+    ),
+    covered!(
+        Post,
+        "/identity/user-key/revoke",
+        user_key_revoke_route_round_trip
+    ),
+    covered!(
+        Get,
+        "/users/:user_id/lineage",
+        user_key_commitment_route_and_lineage
+    ),
+    covered!(
+        Post,
+        "/owner/agents/:id/succeed",
+        owner_agent_succeed_and_lineage_routes
+    ),
+    covered!(
+        Get,
+        "/agents/:agent_id/lineage",
+        owner_agent_succeed_and_lineage_routes
+    ),
     covered!(Get, "/profile", daemon_api_profile_round_trip),
     covered!(Put, "/profile", daemon_api_profile_round_trip),
     covered!(Get, "/home", home_routes_wired),
@@ -1027,6 +1062,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/upgrade.rs",
         include_str!("../src/server/routes/upgrade.rs"),
+    ),
+    (
+        "src/server/routes/succession.rs",
+        include_str!("../src/server/routes/succession.rs"),
     ),
     // #1383: the owner machine census route's coverage lives in the
     // owner route lib tests.

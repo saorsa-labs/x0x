@@ -2073,6 +2073,21 @@ async fn serve_with_options_inner(
         delegation_floors_persistence_lock: Mutex::new(
             state::DelegationFloorsPersistenceState::default(),
         ),
+        succession: RwLock::new({
+            let succession_path = config.data_dir.join(x0x::succession::USER_SUCCESSION_FILE);
+            match x0x::succession::SuccessionStore::load(&succession_path) {
+                Ok(store) => store,
+                Err(err) => {
+                    tracing::error!(
+                        %err,
+                        path = %succession_path.display(),
+                        "failed to load user-succession.bin; failing closed without modifying file"
+                    );
+                    x0x::succession::SuccessionStore::poisoned(err.to_string())
+                }
+            }
+        }),
+        succession_path: config.data_dir.join(x0x::succession::USER_SUCCESSION_FILE),
         directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
         directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
         directory_subscriptions_path: config.data_dir.join("directory-subscriptions.json"),
@@ -5229,6 +5244,19 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
             get(routes::owner_agent_placement),
         )
         .route("/identity/revocations", get(identity_revocations))
+        .route(
+            "/identity/user-key/commitment",
+            post(routes::user_key_commitment),
+        )
+        .route("/identity/user-key/rotate", post(routes::user_key_rotate))
+        .route("/identity/user-key/recover", post(routes::user_key_recover))
+        .route("/identity/user-key/revoke", post(routes::user_key_revoke))
+        .route("/users/:user_id/lineage", get(routes::user_lineage))
+        .route(
+            "/owner/agents/:id/succeed",
+            post(routes::owner_agent_succeed),
+        )
+        .route("/agents/:agent_id/lineage", get(routes::agent_lineage))
         .route("/announce", post(announce_identity))
         .route("/peers", get(peers))
         .route("/network/status", get(network_status))

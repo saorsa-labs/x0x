@@ -2315,6 +2315,15 @@ enum OwnerAgentsSub {
         #[arg(value_name = "AGENT_ID")]
         agent_id: String,
     },
+    /// Record an owner-signed agent key succession (#2478 / #2750).
+    Succeed {
+        /// Hex old agent id.
+        #[arg(value_name = "AGENT_ID")]
+        agent_id: String,
+        /// JSON request body containing the signed `succession` record and `agent_cert`.
+        #[arg(long, value_name = "JSON")]
+        body: String,
+    },
 }
 
 /// `x0x owner riders` subcommands (ADR-0039).
@@ -2684,6 +2693,40 @@ enum FileRequestsSub {
     },
 }
 
+#[derive(Subcommand)]
+enum IdentityUserKeySub {
+    /// Commit this daemon's user key to a next-key digest for pre-rotation.
+    Commit {
+        /// Base64-encoded ML-DSA-65 next public key.
+        #[arg(long, value_name = "BASE64")]
+        next_public_key_b64: String,
+        /// Monotonic sequence number.
+        #[arg(long, value_name = "SEQ")]
+        seq: u64,
+        /// Optional unix seconds timestamp (audit only).
+        #[arg(long, value_name = "UNIX_SECS")]
+        issued_at: Option<u64>,
+    },
+    /// Record a dual-signed planned user-key rotation link.
+    Rotate {
+        /// JSON request body containing the signed `link`.
+        #[arg(long, value_name = "JSON")]
+        body: String,
+    },
+    /// Record a commitment-backed user-key recovery statement.
+    Recover {
+        /// JSON request body containing the signed `recovery`.
+        #[arg(long, value_name = "JSON")]
+        body: String,
+    },
+    /// Record a user-level key revocation.
+    Revoke {
+        /// JSON request body containing required `authority` (`"self"` or `"committed_next"`) and `revocation` or `{seq, issued_at}`.
+        #[arg(long, value_name = "JSON")]
+        body: String,
+    },
+}
+
 /// Key lifecycle sub-actions (`x0x identity revoke`, `x0x identity revocations`).
 #[derive(Subcommand)]
 enum IdentitySub {
@@ -2717,6 +2760,23 @@ enum IdentitySub {
     },
     /// List all revocation records held by this daemon.
     Revocations,
+    /// Manage user-key pre-rotation, rotation, recovery, and revocation (#2478 / #2750).
+    UserKey {
+        #[command(subcommand)]
+        sub: IdentityUserKeySub,
+    },
+    /// Inspect a user key's verified succession lineage.
+    UserLineage {
+        /// User ID (hex, 64 chars).
+        #[arg(value_name = "USER_ID")]
+        user_id: String,
+    },
+    /// Inspect an agent key's verified succession lineage.
+    AgentLineage {
+        /// Agent ID (hex, 64 chars).
+        #[arg(value_name = "AGENT_ID")]
+        agent_id: String,
+    },
     /// Validate a revocation file and install it on the live path.
     ///
     /// Stop x0xd first. This does not talk to a running daemon. A remote
@@ -5476,6 +5536,9 @@ async fn run(
             Some(OwnerSub::Agents {
                 sub: Some(OwnerAgentsSub::Placement { agent_id }),
             }) => commands::identity::owner_agent_placement(&client, &agent_id).await,
+            Some(OwnerSub::Agents {
+                sub: Some(OwnerAgentsSub::Succeed { agent_id, body }),
+            }) => commands::succession::owner_agent_succeed(&client, &agent_id, &body).await,
             Some(OwnerSub::Riders { sub: None }) => {
                 commands::identity::owner_riders_list(&client).await
             }
@@ -6758,6 +6821,36 @@ async fn run(
                 .await
             }
             IdentitySub::Revocations => commands::identity::revocations(&client).await,
+            IdentitySub::UserKey { sub } => match sub {
+                IdentityUserKeySub::Commit {
+                    next_public_key_b64,
+                    seq,
+                    issued_at,
+                } => {
+                    commands::succession::user_key_commit(
+                        &client,
+                        &next_public_key_b64,
+                        seq,
+                        issued_at,
+                    )
+                    .await
+                }
+                IdentityUserKeySub::Rotate { body } => {
+                    commands::succession::user_key_rotate(&client, &body).await
+                }
+                IdentityUserKeySub::Recover { body } => {
+                    commands::succession::user_key_recover(&client, &body).await
+                }
+                IdentityUserKeySub::Revoke { body } => {
+                    commands::succession::user_key_revoke(&client, &body).await
+                }
+            },
+            IdentitySub::UserLineage { user_id } => {
+                commands::succession::user_lineage(&client, &user_id).await
+            }
+            IdentitySub::AgentLineage { agent_id } => {
+                commands::succession::agent_lineage(&client, &agent_id).await
+            }
             IdentitySub::RebuildRevocationStore { .. } => {
                 anyhow::bail!("command dispatched earlier — dispatch table out of sync")
             }
@@ -7258,6 +7351,15 @@ const TREE_SECTIONS: &[TreeSection] = &[
             TreeNode {
                 surface: CommandSurface::Launch,
                 lines: &["owner agents       List agents certified by this install's owner"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &[
+                    "identity user-key  User-key commitment, rotation, recovery & revocation",
+                    "identity user-lineage  Show user-key succession lineage",
+                    "identity agent-lineage Show agent-key succession lineage",
+                    "owner agents succeed   Record an owner-signed agent succession",
+                ],
             },
             TreeNode {
                 surface: CommandSurface::Launch,

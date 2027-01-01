@@ -1841,6 +1841,10 @@ pub(super) struct AppState {
     /// Serialises durable saves of `delegation_floors`, tracking the highest
     /// persisted `mutation_gen` and last successful save time for debouncing.
     pub(super) delegation_floors_persistence_lock: Mutex<DelegationFloorsPersistenceState>,
+    /// Persistent user-key and agent-key succession ledger (`user-succession.bin`, #2478 / #2750).
+    pub(super) succession: RwLock<x0x::succession::SuccessionStore>,
+    /// Disk location for `user-succession.bin`.
+    pub(super) succession_path: PathBuf,
     /// Phase C.2: per-shard cache of signed cards received via
     /// `x0x.directory.{tag|name|id}.{N}` gossip topics.
     pub(super) directory_cache: RwLock<x0x::groups::DirectoryShardCache>,

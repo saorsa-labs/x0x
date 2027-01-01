@@ -67360,6 +67360,8 @@ pub(in crate::server) mod tests {
             delegation_floors_persistence_lock: Mutex::new(
                 crate::server::state::DelegationFloorsPersistenceState::default(),
             ),
+            succession: RwLock::new(x0x::succession::SuccessionStore::new()),
+            succession_path: data_dir.join(x0x::succession::USER_SUCCESSION_FILE),
             directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
             directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
             directory_subscriptions_path: data_dir.join("directory-subscriptions.json"),
