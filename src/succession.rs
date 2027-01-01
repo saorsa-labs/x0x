@@ -1,7 +1,7 @@
 //! Persistent user-key and agent-key succession store (#2478 / #2750).
 //!
-//! Stores verified [`NextKeyCommitment`], [`UserKeyLink`], [`UserKeyRecovery`],
-//! [`UserKeyRevocation`], and [`AgentKeySuccession`] records in
+//! Stores verified `NextKeyCommitment`, `UserKeyLink`, `UserKeyRecovery`,
+//! `UserKeyRevocation`, and `AgentKeySuccession` records in
 //! `user-succession.bin` (magic `b"X0US"`, atomic `0600` via
 //! `write_secret_file`) without modifying `user.key` (`X0K2`).
 
