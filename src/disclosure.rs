@@ -235,7 +235,15 @@ pub enum DecidePromptError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnqueuePromptError {
     PendingCapReached,
+    PolicyAlreadyExists { decision: DisclosureDecision },
     InDenyCooldown { until_ms: u64 },
+    InvalidInput(String),
+    Io(String),
+}
+
+/// Errors returned by [`DisclosureStore::list_prompts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListPromptsError {
     InvalidInput(String),
     Io(String),
 }
@@ -298,8 +306,10 @@ impl DisclosureStore {
             .unwrap_or(0)
     }
 
-    /// Enqueue a pending prompt if the peer is not in deny cooldown and the
-    /// pending-prompt cap (`MAX_PENDING_PROMPTS`) has room.
+    /// Enqueue a pending prompt if the peer has no active policy, is not in
+    /// deny cooldown, and the pending-prompt cap (`MAX_PENDING_PROMPTS`) has
+    /// room. If a pending prompt already exists for `peer_agent_id`, it is
+    /// returned unchanged.
     pub fn enqueue_prompt(
         &self,
         peer_agent_id: &str,
@@ -317,21 +327,49 @@ impl DisclosureStore {
             .inner
             .lock()
             .map_err(|_| EnqueuePromptError::Io("disclosure store lock poisoned".to_string()))?;
-        sweep_expired_locked(&mut guard, now_ms);
+        let mut next = guard.clone();
+        let swept = sweep_expired_locked(&mut next, now_ms);
 
-        if let Some(&until_ms) = guard.deny_cooldowns.get(&peer_agent_id) {
-            if now_ms < until_ms {
-                return Err(EnqueuePromptError::InDenyCooldown { until_ms });
+        if let Some(decision) = decision_for_state(&next, &peer_agent_id, peer_user_id.as_deref()) {
+            if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+                *guard = next;
             }
-            guard.deny_cooldowns.remove(&peer_agent_id);
+            return Err(EnqueuePromptError::PolicyAlreadyExists { decision });
         }
 
-        let pending_count = guard
+        if let Some(&until_ms) = next.deny_cooldowns.get(&peer_agent_id) {
+            if now_ms < until_ms {
+                if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+                    *guard = next;
+                }
+                return Err(EnqueuePromptError::InDenyCooldown { until_ms });
+            }
+            next.deny_cooldowns.remove(&peer_agent_id);
+        }
+
+        if let Some(existing) = next
+            .prompts
+            .values()
+            .find(|p| {
+                p.status == DisclosurePromptStatus::Pending && p.peer_agent_id == peer_agent_id
+            })
+            .cloned()
+        {
+            if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+                *guard = next;
+            }
+            return Ok(existing);
+        }
+
+        let pending_count = next
             .prompts
             .values()
             .filter(|p| p.status == DisclosurePromptStatus::Pending)
             .count();
         if pending_count >= MAX_PENDING_PROMPTS {
+            if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+                *guard = next;
+            }
             return Err(EnqueuePromptError::PendingCapReached);
         }
 
@@ -347,8 +385,9 @@ impl DisclosureStore {
             decided_scope: None,
             decision: None,
         };
-        guard.prompts.insert(prompt_id, prompt.clone());
-        persist_locked(self.path.as_deref(), &guard).map_err(EnqueuePromptError::Io)?;
+        next.prompts.insert(prompt_id, prompt.clone());
+        persist_locked(self.path.as_deref(), &next).map_err(EnqueuePromptError::Io)?;
+        *guard = next;
         Ok(prompt)
     }
 
@@ -365,32 +404,38 @@ impl DisclosureStore {
             .inner
             .lock()
             .map_err(|_| DecidePromptError::Io("disclosure store lock poisoned".to_string()))?;
-        sweep_expired_locked(&mut guard, now_ms);
+        let mut next = guard.clone();
+        let swept = sweep_expired_locked(&mut next, now_ms);
 
-        let Some(prompt) = guard.prompts.get(prompt_id).cloned() else {
+        let Some(prompt) = next.prompts.get(prompt_id).cloned() else {
+            if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+                *guard = next;
+            }
             return Err(DecidePromptError::NotFound);
         };
         match prompt.status {
             DisclosurePromptStatus::Allowed | DisclosurePromptStatus::Denied => {
+                if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+                    *guard = next;
+                }
                 return Err(DecidePromptError::AlreadyDecided);
             }
             DisclosurePromptStatus::Expired => {
+                if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+                    *guard = next;
+                }
                 return Err(DecidePromptError::Expired);
             }
             DisclosurePromptStatus::Pending => {}
-        }
-        if now_ms >= prompt.expires_at_ms {
-            if let Some(entry) = guard.prompts.get_mut(prompt_id) {
-                entry.status = DisclosurePromptStatus::Expired;
-            }
-            let _ = persist_locked(self.path.as_deref(), &guard);
-            return Err(DecidePromptError::Expired);
         }
 
         let target = match scope {
             DisclosureScope::PeerAgent => DisclosureTarget::PeerAgent(prompt.peer_agent_id.clone()),
             DisclosureScope::PeerUser => {
                 let Some(uid) = prompt.peer_user_id.clone() else {
+                    if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+                        *guard = next;
+                    }
                     return Err(DecidePromptError::MissingVerifiedPeerCert);
                 };
                 DisclosureTarget::PeerUser(uid)
@@ -414,22 +459,22 @@ impl DisclosureStore {
             updated_at_ms: now_ms,
         };
 
-        guard
-            .prompts
+        next.prompts
             .insert(prompt_id.to_string(), updated_prompt.clone());
-        guard.policies.insert(target.key_string(), policy.clone());
+        next.policies.insert(target.key_string(), policy.clone());
         match decision {
             DisclosureDecision::Deny => {
-                guard.deny_cooldowns.insert(
+                next.deny_cooldowns.insert(
                     updated_prompt.peer_agent_id.clone(),
                     now_ms.saturating_add(DENY_COOLDOWN_MS),
                 );
             }
             DisclosureDecision::Allow => {
-                guard.deny_cooldowns.remove(&updated_prompt.peer_agent_id);
+                next.deny_cooldowns.remove(&updated_prompt.peer_agent_id);
             }
         }
-        persist_locked(self.path.as_deref(), &guard).map_err(DecidePromptError::Io)?;
+        persist_locked(self.path.as_deref(), &next).map_err(DecidePromptError::Io)?;
+        *guard = next;
         Ok((updated_prompt, policy))
     }
 
@@ -440,17 +485,21 @@ impl DisclosureStore {
         peer_agent_id: Option<&str>,
         limit: usize,
         now_ms: u64,
-    ) -> Result<Vec<DisclosurePrompt>, String> {
+    ) -> Result<Vec<DisclosurePrompt>, ListPromptsError> {
         let peer_filter = match peer_agent_id {
-            Some(id) => Some(validate_hex_id(id)?),
+            Some(id) => Some(validate_hex_id(id).map_err(ListPromptsError::InvalidInput)?),
             None => None,
         };
-        let cap = limit.clamp(1, MAX_PENDING_PROMPTS);
+        let cap = limit.min(MAX_PENDING_PROMPTS);
         let mut guard = self
             .inner
             .lock()
-            .map_err(|_| "disclosure store lock poisoned".to_string())?;
-        sweep_expired_locked(&mut guard, now_ms);
+            .map_err(|_| ListPromptsError::Io("disclosure store lock poisoned".to_string()))?;
+        let mut next = guard.clone();
+        let swept = sweep_expired_locked(&mut next, now_ms);
+        if swept && persist_locked(self.path.as_deref(), &next).is_ok() {
+            *guard = next;
+        }
 
         let mut items: Vec<DisclosurePrompt> = guard
             .prompts
@@ -508,26 +557,27 @@ impl DisclosureStore {
             .inner
             .lock()
             .map_err(|_| "disclosure store lock poisoned".to_string())?;
+        let mut next = guard.clone();
         let entry = DisclosurePolicyEntry {
             target_kind: target.kind(),
             target_id: target.id().to_string(),
             decision,
             updated_at_ms: now_ms,
         };
-        guard.policies.insert(target.key_string(), entry.clone());
+        next.policies.insert(target.key_string(), entry.clone());
         if let DisclosureTarget::PeerAgent(ref agent_id) = target {
             match decision {
                 DisclosureDecision::Deny => {
-                    guard
-                        .deny_cooldowns
+                    next.deny_cooldowns
                         .insert(agent_id.clone(), now_ms.saturating_add(DENY_COOLDOWN_MS));
                 }
                 DisclosureDecision::Allow => {
-                    guard.deny_cooldowns.remove(agent_id);
+                    next.deny_cooldowns.remove(agent_id);
                 }
             }
         }
-        persist_locked(self.path.as_deref(), &guard)?;
+        persist_locked(self.path.as_deref(), &next)?;
+        *guard = next;
         Ok(entry)
     }
 
@@ -537,11 +587,20 @@ impl DisclosureStore {
             .inner
             .lock()
             .map_err(|_| "disclosure store lock poisoned".to_string())?;
-        let removed = guard.policies.remove(&target.key_string()).is_some();
-        if removed {
-            persist_locked(self.path.as_deref(), &guard)?;
+        let mut next = guard.clone();
+        let removed_entry = next.policies.remove(&target.key_string());
+        if let Some(entry) = removed_entry {
+            if let DisclosureTarget::PeerAgent(agent_id) = target {
+                if entry.decision == DisclosureDecision::Deny {
+                    next.deny_cooldowns.remove(agent_id);
+                }
+            }
+            persist_locked(self.path.as_deref(), &next)?;
+            *guard = next;
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        Ok(removed)
     }
 
     /// Return whether `peer_agent_id` is currently within its 24 h deny cooldown.
@@ -567,20 +626,36 @@ impl DisclosureStore {
         peer_user_id: Option<&str>,
     ) -> Option<DisclosureDecision> {
         let guard = self.inner.lock().ok()?;
-        if let Ok(agent_id) = validate_hex_id(peer_agent_id) {
-            if let Some(entry) = guard.policies.get(&format!("agent:{agent_id}")) {
+        let agent_id = validate_hex_id(peer_agent_id).ok();
+        let user_id = peer_user_id.and_then(|uid| validate_hex_id(uid).ok());
+        if let Some(ref aid) = agent_id {
+            if let Some(entry) = guard.policies.get(&format!("agent:{aid}")) {
                 return Some(entry.decision);
             }
         }
-        if let Some(uid) = peer_user_id {
-            if let Ok(user_id) = validate_hex_id(uid) {
-                if let Some(entry) = guard.policies.get(&format!("user:{user_id}")) {
-                    return Some(entry.decision);
-                }
+        if let Some(ref uid) = user_id {
+            if let Some(entry) = guard.policies.get(&format!("user:{uid}")) {
+                return Some(entry.decision);
             }
         }
         None
     }
+}
+
+fn decision_for_state(
+    state: &PersistedDisclosureState,
+    peer_agent_id: &str,
+    peer_user_id: Option<&str>,
+) -> Option<DisclosureDecision> {
+    if let Some(entry) = state.policies.get(&format!("agent:{peer_agent_id}")) {
+        return Some(entry.decision);
+    }
+    if let Some(uid) = peer_user_id {
+        if let Some(entry) = state.policies.get(&format!("user:{uid}")) {
+            return Some(entry.decision);
+        }
+    }
+    None
 }
 
 fn validate_hex_id(raw: &str) -> Result<String, String> {
@@ -590,13 +665,20 @@ fn validate_hex_id(raw: &str) -> Result<String, String> {
     Ok(raw.to_ascii_lowercase())
 }
 
-fn sweep_expired_locked(state: &mut PersistedDisclosureState, now_ms: u64) {
+fn sweep_expired_locked(state: &mut PersistedDisclosureState, now_ms: u64) -> bool {
+    let mut changed = false;
     for prompt in state.prompts.values_mut() {
         if prompt.status == DisclosurePromptStatus::Pending && now_ms >= prompt.expires_at_ms {
             prompt.status = DisclosurePromptStatus::Expired;
+            changed = true;
         }
     }
+    let before = state.deny_cooldowns.len();
     state.deny_cooldowns.retain(|_, &mut until| now_ms < until);
+    if state.deny_cooldowns.len() != before {
+        changed = true;
+    }
+    changed
 }
 
 fn persist_locked(path: Option<&Path>, state: &PersistedDisclosureState) -> Result<(), String> {
@@ -802,5 +884,137 @@ mod tests {
                 .is_err()
         );
         assert!(DisclosureTarget::parse("not-hex", None).is_err());
+    }
+
+    #[test]
+    fn enqueue_dedupes_pending_and_skips_when_policy_exists() {
+        let store = DisclosureStore::in_memory();
+        let now = 1_700_000_000_000u64;
+        let peer = hex_id(0xc1);
+        let user = hex_id(0xc2);
+
+        let first = store
+            .enqueue_prompt(&peer, Some(&user), now)
+            .expect("first enqueue");
+        let second = store
+            .enqueue_prompt(&peer, Some(&user), now + 10)
+            .expect("deduped enqueue");
+        assert_eq!(first.prompt_id, second.prompt_id);
+        assert_eq!(
+            store
+                .list_prompts(false, None, 64, now)
+                .expect("list")
+                .len(),
+            1
+        );
+
+        // limit=0 returns empty vec
+        assert!(store
+            .list_prompts(false, None, 0, now)
+            .expect("limit 0")
+            .is_empty());
+
+        // Policy exists -> skip enqueue
+        store
+            .upsert_policy(
+                DisclosureTarget::PeerAgent(peer.clone()),
+                DisclosureDecision::Allow,
+                now,
+            )
+            .expect("upsert allow");
+        assert_eq!(
+            store.enqueue_prompt(&peer, None, now + 20),
+            Err(EnqueuePromptError::PolicyAlreadyExists {
+                decision: DisclosureDecision::Allow
+            })
+        );
+    }
+
+    #[test]
+    fn delete_peer_agent_deny_policy_clears_deny_cooldown() {
+        let store = DisclosureStore::in_memory();
+        let now = 1_700_000_000_000u64;
+        let peer = hex_id(0xd1);
+        let target = DisclosureTarget::PeerAgent(peer.clone());
+
+        store
+            .upsert_policy(target.clone(), DisclosureDecision::Deny, now)
+            .expect("upsert deny");
+        assert!(store.is_in_deny_cooldown(&peer, now + 1_000));
+
+        assert!(store.delete_policy(&target).expect("delete deny"));
+        assert!(!store.is_in_deny_cooldown(&peer, now + 1_000));
+    }
+
+    #[test]
+    fn failing_persist_leaves_live_memory_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        let bad_path = blocker.join(DISCLOSURE_POLICY_FILE);
+
+        let now = 1_700_000_000_000u64;
+        let peer_decide = hex_id(0xe1);
+        let peer_delete = hex_id(0xe2);
+        let target_upsert = DisclosureTarget::PeerAgent(hex_id(0xe3));
+        let target_delete = DisclosureTarget::PeerAgent(peer_delete.clone());
+
+        let mut initial = PersistedDisclosureState::default();
+        let prompt_id = "p-fail-decide".to_string();
+        initial.prompts.insert(
+            prompt_id.clone(),
+            DisclosurePrompt {
+                prompt_id: prompt_id.clone(),
+                peer_agent_id: peer_decide.clone(),
+                peer_user_id: None,
+                status: DisclosurePromptStatus::Pending,
+                created_at_ms: now,
+                expires_at_ms: now + PROMPT_TTL_MS,
+                decided_at_ms: None,
+                decided_scope: None,
+                decision: None,
+            },
+        );
+        initial.policies.insert(
+            target_delete.key_string(),
+            DisclosurePolicyEntry {
+                target_kind: DisclosureScope::PeerAgent,
+                target_id: peer_delete.clone(),
+                decision: DisclosureDecision::Deny,
+                updated_at_ms: now,
+            },
+        );
+        initial
+            .deny_cooldowns
+            .insert(peer_delete.clone(), now + DENY_COOLDOWN_MS);
+
+        let store = DisclosureStore {
+            path: Some(bad_path),
+            inner: Mutex::new(initial),
+        };
+
+        // decide_prompt failure leaves prompt pending and no policy added
+        assert!(matches!(
+            store.decide_prompt(&prompt_id, DisclosureDecision::Allow, None, now),
+            Err(DecidePromptError::Io(_))
+        ));
+        let prompts = store.list_prompts(true, None, 64, now).expect("list");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].status, DisclosurePromptStatus::Pending);
+        assert!(store.decision_for(&peer_decide, None).is_none());
+
+        // upsert_policy failure leaves policy absent
+        assert!(store
+            .upsert_policy(target_upsert.clone(), DisclosureDecision::Allow, now)
+            .is_err());
+        assert!(store.decision_for(&hex_id(0xe3), None).is_none());
+
+        // delete_policy failure keeps policy and cooldown intact
+        assert!(store.delete_policy(&target_delete).is_err());
+        assert_eq!(
+            store.decision_for(&peer_delete, None),
+            Some(DisclosureDecision::Deny)
+        );
+        assert!(store.is_in_deny_cooldown(&peer_delete, now + 1_000));
     }
 }

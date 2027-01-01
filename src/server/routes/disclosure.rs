@@ -12,7 +12,7 @@ use super::super::state::AppState;
 use crate as x0x;
 use x0x::disclosure::{
     DecidePromptError, DisclosureDecision, DisclosureScope, DisclosureStore, DisclosureTarget,
-    MAX_PENDING_PROMPTS,
+    ListPromptsError, MAX_PENDING_PROMPTS,
 };
 
 /// Query parameters for `GET /disclosure/prompts`.
@@ -102,7 +102,12 @@ pub(in crate::server) async fn disclosure_prompts_list(
             })),
         )
             .into_response(),
-        Err(detail) => json_err(StatusCode::BAD_REQUEST, "invalid_request", detail),
+        Err(ListPromptsError::InvalidInput(detail)) => {
+            json_err(StatusCode::BAD_REQUEST, "invalid_request", detail)
+        }
+        Err(ListPromptsError::Io(detail)) => {
+            json_err(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", detail)
+        }
     }
 }
 
@@ -290,9 +295,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let agent = Arc::new(
             x0x::Agent::builder()
-                .with_machine_key(x0x::identity::MachineKeypair::generate().unwrap())
-                .with_agent_key(x0x::identity::AgentKeypair::generate().unwrap())
-                .with_storage_dir(dir.path())
+                .with_identity_dir(dir.path())
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate().expect("agent"))
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(dir.path().join("contacts.json"))
                 .build()
                 .await
                 .expect("agent"),
@@ -308,6 +316,23 @@ mod tests {
             .disclosure_store
             .enqueue_prompt(&peer, None, now)
             .expect("enqueue");
+
+        // 200: list prompts (covers GET /disclosure/prompts)
+        let (status, body) = json_body(
+            disclosure_prompts_list(
+                State(Arc::clone(&state)),
+                Query(ListPromptsQuery {
+                    status: Some("pending".to_string()),
+                    peer_agent_id: Some(peer.clone()),
+                    limit: Some(10),
+                }),
+            )
+            .await
+            .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["prompts"].as_array().expect("prompts").len(), 1);
 
         // 400: peer_user without verified cert
         let (status, body) = json_body(

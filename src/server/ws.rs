@@ -3873,6 +3873,19 @@ async fn handle_ws_command_with_dedupe(
                 return;
             }
 
+            // #2477: raw certificate disclosure payloads cannot be sent over
+            // generic WS send_direct by any caller, matching REST `/direct/send`.
+            if bytes.starts_with(x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX) {
+                feed_droppable(
+                    tx,
+                    WsOutbound::Error {
+                        message: "cert_disclosure_generic_send_refused".to_string(),
+                    },
+                    stats,
+                );
+                return;
+            }
+
             // Issue #446 (review round 2): reserved exec frames must not
             // be craftable over a session-authenticated WS connection —
             // same egress fence as REST /direct/send. The connection's
@@ -4496,6 +4509,40 @@ mod tests {
                 );
             }
             other => panic!("expected send-failure frame, got {other:?}"),
+        }
+    }
+
+    /// #2477: raw certificate disclosure prefix is refused on `send_direct`
+    /// for both session and durable-owner WS connections.
+    #[tokio::test]
+    async fn ws_send_direct_refuses_cert_disclosure_prefix() {
+        use base64::Engine as _;
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        for (durable, label) in [(false, "session"), (true, "durable")] {
+            let mut payload = x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX.to_vec();
+            payload.extend_from_slice(b"raw-body");
+            let cmd = serde_json::json!({
+                "type": "send_direct",
+                "agent_id": hex::encode([0xab; 32]),
+                "payload": base64::engine::general_purpose::STANDARD.encode(payload),
+            })
+            .to_string();
+            let (tx, mut rx) = mpsc::channel::<WsOutbound>(8);
+            let stats = WsOutboundStats::default();
+            handle_ws_command(&state, label, &cmd, &tx, &stats, durable).await;
+            let refused = rx.recv().await.expect("error frame");
+            match refused {
+                WsOutbound::Error { message } => {
+                    assert_eq!(
+                        message, "cert_disclosure_generic_send_refused",
+                        "{label} must not emit a raw cert disclosure frame"
+                    );
+                }
+                other => panic!("expected error frame, got {other:?}"),
+            }
         }
     }
 

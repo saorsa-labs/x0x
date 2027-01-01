@@ -9,6 +9,7 @@ pub mod connect;
 pub mod constitution;
 pub mod contacts;
 pub mod direct;
+pub mod disclosure;
 pub mod discovery;
 pub mod exec;
 pub mod feedback;

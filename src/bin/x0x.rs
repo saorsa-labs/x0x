@@ -162,6 +162,11 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
                 "Local petnames (<label>.<owner>) for agents & machines",
                 CommandSurface::Parked,
             ),
+            (
+                "disclosure",
+                "Certificate disclosure prompts & policies (owner token)",
+                CommandSurface::Parked,
+            ),
         ],
     },
     HelpGroup {
@@ -1212,6 +1217,11 @@ enum Commands {
         #[command(subcommand)]
         sub: NamesSub,
     },
+    /// Certificate disclosure prompts and policies (#2477; durable API token only).
+    Disclosure {
+        #[command(subcommand)]
+        sub: DisclosureSub,
+    },
     /// Manage and communicate between local AI agent harnesses bundled in x0x.
     Harness {
         #[command(subcommand)]
@@ -1697,6 +1707,85 @@ enum NamesSub {
         /// The suggested owner label.
         #[arg(value_name = "LABEL")]
         label: String,
+    },
+}
+
+/// `x0x disclosure` sub-actions.
+#[derive(Subcommand)]
+enum DisclosureSub {
+    /// Manage pending or historical certificate disclosure prompts.
+    Prompts {
+        #[command(subcommand)]
+        sub: DisclosurePromptsSub,
+    },
+    /// Manage persisted certificate disclosure policies.
+    Policies {
+        #[command(subcommand)]
+        sub: DisclosurePoliciesSub,
+    },
+}
+
+/// `x0x disclosure prompts` sub-actions.
+#[derive(Subcommand)]
+enum DisclosurePromptsSub {
+    /// List pending or all private certificate disclosure prompts.
+    List {
+        /// Prompt status filter (`pending` or `all`).
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter by peer agent hex id.
+        #[arg(long)]
+        peer_agent_id: Option<String>,
+        /// Maximum number of prompts to return.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Answer a pending certificate disclosure prompt with CAS semantics.
+    Decide {
+        /// Prompt identifier.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Decision (`allow` or `deny`).
+        #[arg(long)]
+        decision: String,
+        /// Policy scope (`peer_agent` or `peer_user`).
+        #[arg(long)]
+        scope: Option<String>,
+    },
+}
+
+/// `x0x disclosure policies` sub-actions.
+#[derive(Subcommand)]
+enum DisclosurePoliciesSub {
+    /// List persisted certificate disclosure policies.
+    List {
+        /// Filter by target kind (`peer_agent` or `peer_user`).
+        #[arg(long)]
+        target_kind: Option<String>,
+        /// Filter by decision (`allow` or `deny`).
+        #[arg(long)]
+        decision: Option<String>,
+    },
+    /// Create or update a persisted certificate disclosure policy.
+    Set {
+        /// Target (`agent:<hex>`, `user:<hex>`, or bare 64-char hex id).
+        #[arg(value_name = "TARGET")]
+        target: String,
+        /// Optional explicit target kind (`peer_agent` or `peer_user`).
+        #[arg(long)]
+        target_kind: Option<String>,
+        /// Decision (`allow` or `deny`).
+        #[arg(long)]
+        decision: String,
+    },
+    /// Delete a persisted certificate disclosure policy.
+    Delete {
+        /// Target (`agent:<hex>`, `user:<hex>`, or bare 64-char hex id).
+        #[arg(value_name = "TARGET")]
+        target: String,
+        /// Optional explicit target kind (`peer_agent` or `peer_user`).
+        #[arg(long)]
+        target_kind: Option<String>,
     },
 }
 
@@ -6748,6 +6837,64 @@ async fn run(
             NamesSub::Unpin { name } => commands::names::unpin(&client, &name).await,
             NamesSub::Accept { label } => commands::names::accept(&client, &label).await,
             NamesSub::Dismiss { label } => commands::names::dismiss(&client, &label).await,
+        },
+        Commands::Disclosure { sub } => match sub {
+            DisclosureSub::Prompts { sub } => match sub {
+                DisclosurePromptsSub::List {
+                    status,
+                    peer_agent_id,
+                    limit,
+                } => {
+                    commands::disclosure::prompts_list(
+                        &client,
+                        status.as_deref(),
+                        peer_agent_id.as_deref(),
+                        limit,
+                    )
+                    .await
+                }
+                DisclosurePromptsSub::Decide {
+                    id,
+                    decision,
+                    scope,
+                } => {
+                    commands::disclosure::prompts_decide(&client, &id, &decision, scope.as_deref())
+                        .await
+                }
+            },
+            DisclosureSub::Policies { sub } => match sub {
+                DisclosurePoliciesSub::List {
+                    target_kind,
+                    decision,
+                } => {
+                    commands::disclosure::policies_list(
+                        &client,
+                        target_kind.as_deref(),
+                        decision.as_deref(),
+                    )
+                    .await
+                }
+                DisclosurePoliciesSub::Set {
+                    target,
+                    target_kind,
+                    decision,
+                } => {
+                    commands::disclosure::policies_set(
+                        &client,
+                        &target,
+                        &decision,
+                        target_kind.as_deref(),
+                    )
+                    .await
+                }
+                DisclosurePoliciesSub::Delete {
+                    target,
+                    target_kind,
+                } => {
+                    commands::disclosure::policies_delete(&client, &target, target_kind.as_deref())
+                        .await
+                }
+            },
         },
         Commands::Onboard {
             json,

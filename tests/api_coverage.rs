@@ -922,6 +922,31 @@ const COVERED: &[CoveredEndpoint] = &[
         "/names/suggestions/:label",
         grant_names_routes_wired
     ),
+    covered!(
+        Get,
+        "/disclosure/prompts",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
+    covered!(
+        Post,
+        "/disclosure/prompts/:id/decide",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
+    covered!(
+        Get,
+        "/disclosure/policies",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
+    covered!(
+        Put,
+        "/disclosure/policies/:target",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
+    covered!(
+        Delete,
+        "/disclosure/policies/:target",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
 ];
 
 const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
@@ -996,6 +1021,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/sidecar_quarantine.rs",
         include_str!("../src/server/routes/sidecar_quarantine.rs"),
+    ),
+    (
+        "src/server/routes/disclosure.rs",
+        include_str!("../src/server/routes/disclosure.rs"),
     ),
     (
         "src/server/webhook_tests.rs",
@@ -1570,6 +1599,7 @@ fn categories_are_valid() {
         "grants",
         "gui",
         "names",
+        "disclosure",
     ];
 
     for ep in ENDPOINTS {
