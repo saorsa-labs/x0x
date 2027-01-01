@@ -28,7 +28,7 @@ use super::state::AppState;
 /// Semantics (must stay byte-identical to the pre-extraction `auth_middleware`):
 ///
 /// 1. `OPTIONS` (CORS preflight) → `Ok`
-/// 2. [`is_auth_exempt_path`] (`/health`, `/constitution*`) → `Ok`
+/// 2. [`is_exempt_from_bearer`] (`/health`, `/constitution*`, loopback `POST /auth/pair`, `POST /auth/pair/claim`) → `Ok`
 /// 3. Bearer header: durable token via [`ct_eq`] **or** session token via
 ///    [`SessionStore::is_valid`] → `Ok`
 /// 4. [`accepts_query_token`] paths: **session** token in `?token=` only —
@@ -49,14 +49,9 @@ pub(super) fn authorize(
     if method == Method::OPTIONS {
         return Ok(Grant::Open);
     }
-    // (2) Exempt: health check + public constitution resources.
-    if is_auth_exempt_path(path) {
-        return Ok(Grant::Open);
-    }
-    // (2b) Browser pairing (#2438): a tab with no session starts a pairing
-    // and claims it once the owner approves the code. The handlers refuse
-    // clients that are not on this machine.
-    if method == Method::POST && matches!(path, "/auth/pair" | "/auth/pair/claim") {
+    // (2) Exempt: health check, public constitution resources, and loopback
+    // browser pairing start/claim (#2438 — handlers refuse non-local callers).
+    if is_exempt_from_bearer(method, path) {
         return Ok(Grant::Open);
     }
     // (3) Authorization: Bearer header (works everywhere).

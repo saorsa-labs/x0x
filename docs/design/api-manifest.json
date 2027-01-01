@@ -613,7 +613,7 @@
         ],
         "kind": "fields"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
@@ -626,7 +626,7 @@
       "request": {
         "kind": "passthrough"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
@@ -639,7 +639,7 @@
       "request": {
         "kind": "passthrough"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
@@ -4511,7 +4511,7 @@
       "category": "named-groups",
       "cli_name": "group secure-encrypt",
       "description": "Encrypt content with the group's shared secret (member-only)",
-      "effect": "read",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/secure/encrypt",
       "request": {
@@ -4525,7 +4525,7 @@
         ],
         "kind": "fields"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
@@ -4559,7 +4559,7 @@
       "category": "named-groups",
       "cli_name": "group secure-decrypt",
       "description": "Decrypt content with the group's shared secret (member-only, epoch must match)",
-      "effect": "read",
+      "effect": "write",
       "method": "POST",
       "path": "/groups/:id/secure/decrypt",
       "request": {
@@ -4585,7 +4585,7 @@
         ],
         "kind": "fields"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {

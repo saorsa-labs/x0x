@@ -31,19 +31,28 @@ from pathlib import Path
 
 MIN_VERSION = (0, 50, 0)
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-METHOD_NEEDLES = (
-    ("get(", "GET"),
-    ("post(", "POST"),
-    ("put(", "PUT"),
-    ("patch(", "PATCH"),
-    ("delete(", "DELETE"),
+METHOD_PATTERNS = tuple(
+    (re.compile(rf"(?<![A-Za-z0-9_]){name}\s*\("), method)
+    for name, method in (
+        ("get", "GET"),
+        ("post", "POST"),
+        ("put", "PUT"),
+        ("patch", "PATCH"),
+        ("delete", "DELETE"),
+    )
 )
+_LEX_RE = re.compile(r'//|/\*|"|\'|(?<![A-Za-z0-9_])(?:[bc])?r(#*)"')
+_CHAR_LIT_RE = re.compile(
+    r"'(?:\\(?:[nrt\\0'\"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\})|[^'\\\n\r])'"
+)
+_RAW_STR_AT_RE = re.compile(r'(?:[bc])?r(#*)"')
 
 
 def repo_root() -> Path:
     out = subprocess.check_output(
         ["git", "rev-parse", "--show-toplevel"],
         text=True,
+        encoding="utf-8",
     ).strip()
     return Path(out)
 
@@ -52,6 +61,7 @@ def release_tags(root: Path) -> list[tuple[tuple[int, int, int], str]]:
     out = subprocess.check_output(
         ["git", "-C", str(root), "tag", "-l", "v*.*.*"],
         text=True,
+        encoding="utf-8",
     )
     tags: list[tuple[tuple[int, int, int], str]] = []
     for raw in out.splitlines():
@@ -71,6 +81,7 @@ def git_show(root: Path, tag: str, relpath: str) -> str | None:
         ["git", "-C", str(root), "show", f"{tag}:{relpath}"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     return proc.stdout if proc.returncode == 0 else None
@@ -91,39 +102,138 @@ def workspace_version(root: Path) -> str:
     raise RuntimeError("could not find [workspace.package] version in Cargo.toml")
 
 
-def extract_struct_blocks(src: str, struct_name: str) -> list[str]:
-    blocks: list[str] = []
-    needle = f"{struct_name} {{"
-    i = 0
+def _scan_normal_string(src: str, quote_pos: int) -> int:
     n = len(src)
-    while True:
-        pos = src.find(needle, i)
-        if pos == -1:
+    j = quote_pos + 1
+    while j < n:
+        ch = src[j]
+        if ch == "\\":
+            j += 2
+        elif ch == '"':
+            return j + 1
+        else:
+            j += 1
+    return n
+
+
+def _strip_comments_and_mask_literals(src: str) -> tuple[str, str]:
+    """Strip Rust `//` and nested `/* */` comments, returning `(cleaned, masked)`.
+
+    `cleaned` preserves string/raw-string/char literals verbatim. `masked` has
+    the exact same length as `cleaned` with every string/raw-string/char literal
+    replaced by spaces so delimiter matching and token searches never trigger
+    inside literals or comments.
+    """
+    cleaned: list[str] = []
+    masked: list[str] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        m = _LEX_RE.search(src, i)
+        if m is None:
+            chunk = src[i:]
+            cleaned.append(chunk)
+            masked.append(chunk)
             break
-        brace = src.find("{", pos + len(struct_name))
-        if brace == -1:
+        pos = m.start()
+        if pos > i:
+            chunk = src[i:pos]
+            cleaned.append(chunk)
+            masked.append(chunk)
+        tok = m.group(0)
+        if tok == "//":
+            nl = src.find("\n", pos + 2)
+            if nl == -1:
+                break
+            i = nl
+        elif tok == "/*":
+            depth = 1
+            j = pos + 2
+            while j < n and depth > 0:
+                if src.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif src.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            cleaned.append(" ")
+            masked.append(" ")
+            i = j
+        elif tok == "'":
+            cm = _CHAR_LIT_RE.match(src, pos)
+            if cm is not None:
+                lit = src[pos : cm.end()]
+                cleaned.append(lit)
+                masked.append(" " * len(lit))
+                i = cm.end()
+            else:
+                cleaned.append("'")
+                masked.append("'")
+                i = pos + 1
+        elif tok == '"':
+            end = _scan_normal_string(src, pos)
+            lit = src[pos:end]
+            cleaned.append(lit)
+            masked.append(" " * len(lit))
+            i = end
+        else:
+            closing = '"' + m.group(1)
+            end_pos = src.find(closing, m.end())
+            end = n if end_pos == -1 else end_pos + len(closing)
+            lit = src[pos:end]
+            cleaned.append(lit)
+            masked.append(" " * len(lit))
+            i = end
+    return "".join(cleaned), "".join(masked)
+
+
+def _extract_leading_string_literal(src: str, start: int, end: int) -> tuple[str, int] | None:
+    i = start
+    while i < end and src[i].isspace():
+        i += 1
+    if i >= end:
+        return None
+    if src[i] == '"':
+        lit_end = _scan_normal_string(src, i)
+        if lit_end > end or lit_end < i + 2 or src[lit_end - 1] != '"':
+            return None
+        return src[i + 1 : lit_end - 1], lit_end
+    rm = _RAW_STR_AT_RE.match(src, i)
+    if rm is not None and rm.end() <= end:
+        closing = '"' + rm.group(1)
+        close_pos = src.find(closing, rm.end(), end)
+        if close_pos == -1:
+            return None
+        return src[rm.end() : close_pos], close_pos + len(closing)
+    return None
+
+
+def extract_struct_blocks(src: str, struct_name: str) -> list[str]:
+    cleaned, masked = _strip_comments_and_mask_literals(src)
+    blocks: list[str] = []
+    pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(struct_name)}\s*\{{")
+    i = 0
+    n = len(masked)
+    while i < n:
+        m = pat.search(masked, i)
+        if m is None:
             break
+        brace = m.end() - 1
         depth = 1
         j = brace + 1
         while j < n and depth > 0:
-            ch = src[j]
-            if ch == '"':
-                j += 1
-                while j < n:
-                    if src[j] == "\\":
-                        j += 2
-                    elif src[j] == '"':
-                        j += 1
-                        break
-                    else:
-                        j += 1
-                continue
+            ch = masked[j]
             if ch == "{":
                 depth += 1
             elif ch == "}":
                 depth -= 1
             j += 1
-        blocks.append(src[brace + 1 : j - 1])
+        if depth != 0 or j <= brace + 1:
+            i = max(j, brace + 1)
+            continue
+        blocks.append(cleaned[brace + 1 : j - 1])
         i = j
     return blocks
 
@@ -142,50 +252,37 @@ def parse_registry_routes(src: str) -> dict[tuple[str, str], str | None]:
 
 
 def parse_router_routes(src: str) -> set[tuple[str, str]]:
-    flat = " ".join(src.split())
+    cleaned, masked = _strip_comments_and_mask_literals(src)
     routes: set[tuple[str, str]] = set()
     marker = ".route("
     i = 0
-    n = len(flat)
-    while True:
-        pos = flat.find(marker, i)
+    n = len(masked)
+    while i < n:
+        pos = masked.find(marker, i)
         if pos == -1:
             break
         start = pos + len(marker)
         depth = 1
         j = start
         while j < n and depth > 0:
-            ch = flat[j]
-            if ch == '"':
-                j += 1
-                while j < n:
-                    if flat[j] == "\\":
-                        j += 2
-                    elif flat[j] == '"':
-                        j += 1
-                        break
-                    else:
-                        j += 1
-                continue
+            ch = masked[j]
             if ch == "(":
                 depth += 1
             elif ch == ")":
                 depth -= 1
             j += 1
-        if j <= start:
-            break
-        inner = flat[start : j - 1].strip()
+        if depth != 0 or j <= start:
+            i = max(j, start + 1)
+            continue
+        end = j - 1
         i = j
-        p1 = inner.find('"')
-        if p1 == -1:
+        extracted = _extract_leading_string_literal(cleaned, start, end)
+        if extracted is None:
             continue
-        p2 = inner.find('"', p1 + 1)
-        if p2 == -1:
-            continue
-        path = inner[p1 + 1 : p2]
-        methods_src = inner[p2 + 1 :]
-        for needle, method in METHOD_NEEDLES:
-            if needle in methods_src:
+        path, after_path = extracted
+        methods_masked = masked[after_path:end]
+        for pattern, method in METHOD_PATTERNS:
+            if pattern.search(methods_masked):
                 routes.add((method, path))
     return routes
 

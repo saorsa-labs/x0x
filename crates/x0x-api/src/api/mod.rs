@@ -768,7 +768,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("to_machine", true, "TO_MACHINE"), RequestField::body_as("placement", true, "PLACEMENT"), RequestField::body_derived("pin", false)]),
         retry_safe: false,
         effect: RouteEffect::Write,
-        reversible: true,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {
@@ -780,7 +780,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Passthrough,
         retry_safe: false,
         effect: RouteEffect::Write,
-        reversible: true,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {
@@ -792,7 +792,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Passthrough,
         retry_safe: false,
         effect: RouteEffect::Write,
-        reversible: true,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {
@@ -3011,8 +3011,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("payload_b64", true, "PAYLOAD")]),
         retry_safe: false,
-        effect: RouteEffect::Read,
-        reversible: true,
+        effect: RouteEffect::Write,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {
@@ -3036,8 +3036,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("ciphertext_b64", true, "CIPHERTEXT_B64"), RequestField::body_as("nonce_b64", false, "NONCE_B64"), RequestField::body_as("secret_epoch", false, "SECRET_EPOCH")]),
         retry_safe: false,
-        effect: RouteEffect::Read,
-        reversible: true,
+        effect: RouteEffect::Write,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {

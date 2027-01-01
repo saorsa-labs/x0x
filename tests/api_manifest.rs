@@ -21,9 +21,9 @@ use x0x::api::ENDPOINTS;
 
 /// Relative path (from crate root) of the committed manifest.
 const MANIFEST_PATH: &str = "docs/design/api-manifest.json";
-/// Pretty-printed JSON projection of `ENDPOINTS`. Stable field order
-/// (`method`, `path`, `cli_name`, `category`, `description`, `effect`,
-/// `reversible`, `since`, `request`) so diffs are review-friendly and
+/// Pretty-printed JSON projection of `ENDPOINTS`. Stable alphabetical field
+/// order (`category`, `cli_name`, `description`, `effect`, `method`, `path`,
+/// `request`, `reversible`, `since`) so diffs are review-friendly and
 /// consumers can rely on the shape.
 fn render_request(ep: &x0x::api::EndpointDef) -> serde_json::Value {
     use x0x::api::{CliExpose, RequestSpec};

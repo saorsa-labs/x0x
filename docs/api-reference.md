@@ -348,7 +348,7 @@ The Home Suite campaign (ADRs 0036–0043, plus the 0044–0058 backfills) added
   `GET /diagnostics/ws`.
 
 Open issues for this release are listed in the README's *Known limitations*
-table (#446–#451). This reference documents **221 endpoints — exactly the set
+table (#446–#451). This reference documents **277 endpoints — exactly the set
 `x0x routes` prints** (further served paths sit outside the registry:
 `/.well-known/agent-card.json`, the `/gui/` alias, and the four `/v1`
 inference gateway routes in
@@ -408,8 +408,8 @@ token); rider tokens are denied (`403`), and unauthenticated requests receive
 
 - `in_registry`: `true` for CLI-mapped routes in `crates/x0x-api/src/api/mod.rs::ENDPOINTS`; `false` (with `cli_name: null`) for the six served non-registry routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`).
 - `auth`: owner authentication requirement derived from `src/server/auth.rs`:
-  - `"none"` — unauthenticated (`/health`, `/constitution*`, `/auth/pair`, `/auth/pair/claim`, and the static `/gui` shell on bare `GET`).
-  - `"bearer"` — durable API token or browser session token.
+  - `"none"` — unauthenticated (`/health`, `/constitution*`, `/auth/pair`, `/auth/pair/claim`, and the static `/gui` and `/gui/` shell on bare `GET`).
+  - `"bearer"` — durable API token or browser session token (on `/rider/*` routes, handlers further restrict access to scoped rider tokens).
   - `"durable_owner"` — requires the durable API token (enforced at the middleware or handler layer; session tokens get `403`).
   - `"session_only"` — requires a browser session token (`/auth/session/refresh`, `/auth/session/revoke`; durable tokens get `403`).
 - `rider_auth`: rider admission derived from `src/server/rider_auth.rs` (`"exempt"`, `"denied"`, `"base"`, a scope name such as `"inbox:read"`, `"tasks:read|tasks:write"`, `"scratch:read_write"`, `"scratch_or_store:read"`, or `"scratch_or_store:write"`).
