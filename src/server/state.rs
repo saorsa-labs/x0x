@@ -289,6 +289,15 @@ pub struct KeyMoveConfig {
     pub ceremony_enabled: bool,
 }
 
+/// Per-identity settings under TOML `[identity]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityConfig {
+    /// Default action for private per-peer certificate disclosure (#2477):
+    /// `"ask"` (default) or `"never"`.
+    #[serde(default)]
+    pub disclosure_default: x0x::disclosure::DisclosureDefault,
+}
+
 /// Daemon configuration loaded from TOML.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -412,6 +421,10 @@ pub struct DaemonConfig {
     /// Named-group enforcement configuration (TOML: `[groups]`).
     #[serde(default)]
     pub groups: DaemonGroupsConfig,
+
+    /// Identity and certificate-disclosure configuration (TOML: `[identity]`).
+    #[serde(default)]
+    pub identity: IdentityConfig,
 
     /// Stored evidence lifetime configuration (ADR 0089).
     #[serde(default)]
@@ -1183,6 +1196,7 @@ impl Default for DaemonConfig {
             gossip: x0x::gossip::GossipConfig::default(),
             key_move: KeyMoveConfig::default(),
             groups: DaemonGroupsConfig::default(),
+            identity: IdentityConfig::default(),
             evidence: Default::default(),
             ws: DaemonWsConfig::default(),
             heartbeat_interval_secs: default_heartbeat_interval(),
@@ -2400,6 +2414,9 @@ pub(super) struct AppState {
     /// Local SQLite queue of pending inbound DM requests from verified
     /// non-trusted senders (`dm_requests.db`).
     pub(super) dm_requests: Arc<x0x::dm_requests::DmRequestsStore>,
+    /// Persisted certificate disclosure policies and pending prompts
+    /// (`disclosure_policy_v1.json`, #2477).
+    pub(super) disclosure_store: Arc<x0x::disclosure::DisclosureStore>,
     /// Active `/rider/events` SSE stream counts per `token_id`.
     pub(super) rider_sse_counts: Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>,
     /// Lightweight internal wakeup channel for `/rider/events` SSE subscribers.

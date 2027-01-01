@@ -1,7 +1,7 @@
 #![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
-//! Covers all 280 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
+//! Covers all 285 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
 //! routes (`/gui/`, `/.well-known/agent-card.json`, and `/v1/*`) through the
 //! real `build_api_router` via `tower::ServiceExt::oneshot`.
 
@@ -387,6 +387,13 @@ const AUTH_TABLE: &[RouteContract] = &[
     std_route(ApiMethod::Get, "/direct/requests"),
     dur_mw(ApiMethod::Post, "/direct/requests/:id/accept"),
     dur_mw(ApiMethod::Delete, "/direct/requests/:id"),
+
+    // ── Certificate disclosure (#2477) ──────────────────────────────────
+    dur_mw(ApiMethod::Get, "/disclosure/prompts"),
+    dur_mw(ApiMethod::Post, "/disclosure/prompts/:id/decide"),
+    dur_mw(ApiMethod::Get, "/disclosure/policies"),
+    dur_mw(ApiMethod::Put, "/disclosure/policies/:target"),
+    dur_mw(ApiMethod::Delete, "/disclosure/policies/:target"),
 
     // ── Exec & Calls ────────────────────────────────────────────────────
     r(ApiMethod::Post, "/exec/run", OwnerAuth::DurableMiddleware, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Denylisted),
@@ -1106,9 +1113,9 @@ fn auth_table_covers_registry_and_non_registry_routes_and_matches_middleware_pre
         registry_keys.union(&non_registry_keys).cloned().collect();
     assert_eq!(
         table_keys, expected_all,
-        "AUTH_TABLE must match ENDPOINTS (280) + non-registry (6) = 286 routes exactly"
+        "AUTH_TABLE must match ENDPOINTS (285) + non-registry (6) = 291 routes exactly"
     );
-    assert_eq!(AUTH_TABLE.len(), 286);
+    assert_eq!(AUTH_TABLE.len(), 291);
 
     let non_registry_from_api: HashSet<(String, String)> = NON_REGISTRY_ROUTES
         .iter()

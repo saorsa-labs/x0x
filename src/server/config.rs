@@ -809,4 +809,23 @@ enabled = false
             assert_eq!(fae.wake_word, "hey fae");
         }
     }
+
+    #[test]
+    fn identity_disclosure_default_is_ask_and_accepts_never() {
+        let (default_cfg, ignored) = parse_with_ignored_keys("").expect("empty config parses");
+        assert!(ignored.is_empty(), "got ignored keys: {ignored:?}");
+        assert_eq!(
+            default_cfg.identity.disclosure_default,
+            crate::disclosure::DisclosureDefault::Ask
+        );
+
+        let (never_cfg, ignored) =
+            parse_with_ignored_keys("[identity]\ndisclosure_default = \"never\"\n")
+                .expect("identity never config parses");
+        assert!(ignored.is_empty(), "got ignored keys: {ignored:?}");
+        assert_eq!(
+            never_cfg.identity.disclosure_default,
+            crate::disclosure::DisclosureDefault::Never
+        );
+    }
 }
