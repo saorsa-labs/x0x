@@ -6,6 +6,8 @@
 //! Extracted verbatim from `src/server/mod.rs` as part of the #125 / WS1.4
 //! server decomposition. The router registrations stay in the parent module.
 
+mod authority_key_resend;
+pub(in crate::server) use authority_key_resend::AuthorityKeyResendLimiter;
 mod base_roster_fetch;
 pub(in crate::server) use base_roster_fetch::{BaseRosterChunkAssembly, BaseRosterWaiter};
 mod control_blob;
@@ -3182,17 +3184,22 @@ async fn stage_no_eligible_admin_notice_for_withheld_join(
     .await;
 }
 
-/// A08 (amendment of 10 Dec 2026): the answer to a self-delivered
-/// `MemberJoined` from a member already Active on a TreeKEM group. The
-/// roster does not change. A joiner the serving guard refuses gets nothing
-/// (no oracle), and so does a joiner whose Welcome already completed. A
-/// live Welcome inside the retained epoch window is served again over the
-/// join-artifact rule ([`JoinArtifactDelivery::PinnedThenAdmittedInbox`])
-/// through the Welcome fetch admission; a staged join result is served on
-/// the joiner's own poll. With neither, a joiner that advertises
-/// `join_pending_notice_v1` gets a notice with cause
-/// [`JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED`], staged under the
-/// stable group id its fetch names; any other joiner gets nothing.
+/// A08 (amendment of 10 Dec 2026, amended 1 Jan 2027 for #3000): the answer
+/// to a self-delivered `MemberJoined` from a member already Active on a
+/// TreeKEM group. The roster does not change. A joiner the serving guard
+/// refuses gets nothing (no oracle). When the Welcome already completed, a
+/// default-configured daemon (`[groups] treekem_authority_key_resend = false`)
+/// also sends nothing; when opt-in `treekem_authority_key_resend = true`, an
+/// active authority holding the group's TreeKEM ratchet routes the replay
+/// through the bounded, rate-limited `authority_key_resend` path while keeping
+/// `complete_sent` set. A live uncompleted Welcome inside the retained epoch
+/// window is served again over the join-artifact rule
+/// ([`JoinArtifactDelivery::PinnedThenAdmittedInbox`]) through the Welcome
+/// fetch admission; a staged join result is served on the joiner's own poll.
+/// With neither, a joiner that advertises `join_pending_notice_v1` gets a
+/// notice with cause [`JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED`],
+/// staged under the stable group id its fetch names; any other joiner gets
+/// nothing.
 async fn answer_active_member_joined_replay(
     state: &Arc<AppState>,
     group_key: &str,
@@ -3215,6 +3222,11 @@ async fn answer_active_member_joined_replay(
         info.stable_group_id(),
         info.mls_group_id.as_str(),
     ];
+    enum StagedWelcomeLookup {
+        Completed,
+        Ready(String, String),
+        None,
+    }
     let staged_welcome = {
         let welcomes = state.pending_welcomes.read().await;
         let live: Vec<_> = welcomes
@@ -3226,39 +3238,64 @@ async fn answer_active_member_joined_replay(
             })
             .collect();
         if live.iter().any(|(_, pending)| pending.complete_sent) {
-            return;
-        }
-        live.into_iter()
+            StagedWelcomeLookup::Completed
+        } else if let Some((id, group)) = live
+            .into_iter()
             .filter(|(_, pending)| !welcome_epoch_is_stale(pending.epoch, info.secret_epoch))
             .max_by_key(|(_, pending)| pending.created_at)
             .map(|(id, pending)| (id.clone(), pending.group_id.clone()))
+        {
+            StagedWelcomeLookup::Ready(id, group)
+        } else {
+            StagedWelcomeLookup::None
+        }
     };
-    if let Some((welcome_id, welcome_group)) = staged_welcome {
-        let streaming = state
-            .pending_welcome_streams
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|streams| streams.contains_key(&welcome_id));
-        if streaming {
+    match staged_welcome {
+        StagedWelcomeLookup::Completed => {
+            if state.groups_config.treekem_authority_key_resend {
+                let _ = authority_key_resend::try_resend_on_active_replay_locked(
+                    state,
+                    group_key,
+                    member_agent_id,
+                )
+                .await;
+            }
             return;
         }
-        let Ok(ticket) = state
-            .welcome_fetch_admission
-            .try_admit(&welcome_id, &welcome_group)
-        else {
+        StagedWelcomeLookup::Ready(welcome_id, welcome_group) => {
+            let streaming = state
+                .pending_welcome_streams
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|streams| streams.contains_key(&welcome_id));
+            if streaming {
+                return;
+            }
+            let Ok(ticket) = state
+                .welcome_fetch_admission
+                .try_admit(&welcome_id, &welcome_group)
+            else {
+                return;
+            };
+            let task_state = Arc::clone(state);
+            state.spawn_detached(async move {
+                let _ticket = ticket;
+                let _ = tokio::time::timeout(
+                    WELCOME_FETCH_HANDLER_TIMEOUT,
+                    handle_welcome_fetch_request(
+                        &task_state,
+                        &member,
+                        welcome_group,
+                        welcome_id,
+                        None,
+                    ),
+                )
+                .await;
+            });
             return;
-        };
-        let task_state = Arc::clone(state);
-        state.spawn_detached(async move {
-            let _ticket = ticket;
-            let _ = tokio::time::timeout(
-                WELCOME_FETCH_HANDLER_TIMEOUT,
-                handle_welcome_fetch_request(&task_state, &member, welcome_group, welcome_id, None),
-            )
-            .await;
-        });
-        return;
+        }
+        StagedWelcomeLookup::None => {}
     }
     {
         let results = state.pending_join_results.read().await;
@@ -67430,6 +67467,7 @@ pub(in crate::server) mod tests {
             pending_head_attestations: StdMutex::new(HashMap::new()),
             pending_join_result_processing: StdMutex::new(HashMap::new()),
             pending_welcomes: RwLock::new(HashMap::new()),
+            authority_key_resend: StdMutex::new(AuthorityKeyResendLimiter::new()),
             pending_welcome_receives: RwLock::new(HashMap::new()),
             pending_welcome_waiters: RwLock::new(HashMap::new()),
             pending_welcome_acks: RwLock::new(HashMap::new()),
