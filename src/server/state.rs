@@ -289,6 +289,15 @@ pub struct KeyMoveConfig {
     pub ceremony_enabled: bool,
 }
 
+/// Per-identity settings under TOML `[identity]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityConfig {
+    /// Default action for private per-peer certificate disclosure (#2477):
+    /// `"ask"` (default) or `"never"`.
+    #[serde(default)]
+    pub disclosure_default: x0x::disclosure::DisclosureDefault,
+}
+
 /// Daemon configuration loaded from TOML.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
@@ -413,6 +422,10 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub groups: DaemonGroupsConfig,
 
+    /// Identity and certificate-disclosure configuration (TOML: `[identity]`).
+    #[serde(default)]
+    pub identity: IdentityConfig,
+
     /// Stored evidence lifetime configuration (ADR 0089).
     #[serde(default)]
     pub evidence: x0x::peer_evidence::EvidenceConfig,
@@ -529,6 +542,30 @@ pub struct DaemonConfig {
     ///   [`x0x::network::validate_plane_id`].
     #[serde(default)]
     pub network_id: Option<String>,
+
+    /// Opt-in inbound machine ID allowlist (issue #2528, TOML: `inbound_allowlist`).
+    ///
+    /// Entries are 64-character hex-encoded machine IDs. When non-empty,
+    /// inbound connections from peers outside this set are rejected and disconnected.
+    #[serde(default)]
+    pub inbound_allowlist: Vec<String>,
+
+    /// Opt-in pinned bootstrap machine IDs (issue #2528, TOML: `pinned_bootstrap_peers`).
+    ///
+    /// Entries are 64-character hex-encoded machine IDs. When non-empty,
+    /// bootstrap dials reject peers whose machine ID is not in this set.
+    #[serde(default)]
+    pub pinned_bootstrap_peers: Vec<String>,
+
+    /// Opt-in strict gossip-plane hello enforcement (issue #2528, TOML: `require_plane_hello`).
+    ///
+    /// Requires a non-empty `network_id`. When `true`, peers that do not send a
+    /// matching plane hello within the grace window are never promoted to
+    /// legacy-cleared, receive a plain disconnect (no permanent
+    /// `PolicyRejection` ban), and cannot exchange direct messages (`0x10`/`0x11`)
+    /// until cleared.
+    #[serde(default)]
+    pub require_plane_hello: bool,
 
     /// Zero-peer watchdog (issue #262, TOML: `zero_peer_restart_secs`).
     ///
@@ -1183,6 +1220,7 @@ impl Default for DaemonConfig {
             gossip: x0x::gossip::GossipConfig::default(),
             key_move: KeyMoveConfig::default(),
             groups: DaemonGroupsConfig::default(),
+            identity: IdentityConfig::default(),
             evidence: Default::default(),
             ws: DaemonWsConfig::default(),
             heartbeat_interval_secs: default_heartbeat_interval(),
@@ -1202,6 +1240,9 @@ impl Default for DaemonConfig {
             forward: x0x::forward::ForwardConfig::default(),
             socks: x0x::socks::SocksConfig::default(),
             network_id: None,
+            inbound_allowlist: Vec::new(),
+            pinned_bootstrap_peers: Vec::new(),
+            require_plane_hello: false,
             zero_peer_restart_secs: None,
             api_watchdog: super::ApiWatchdogConfig::default(),
             gui_show: x0x::gui::GuiShowConfig::default(),
@@ -2404,6 +2445,9 @@ pub(super) struct AppState {
     /// Local SQLite queue of pending inbound DM requests from verified
     /// non-trusted senders (`dm_requests.db`).
     pub(super) dm_requests: Arc<x0x::dm_requests::DmRequestsStore>,
+    /// Persisted certificate disclosure policies and pending prompts
+    /// (`disclosure_policy_v1.json`, #2477).
+    pub(super) disclosure_store: Arc<x0x::disclosure::DisclosureStore>,
     /// Active `/rider/events` SSE stream counts per `token_id`.
     pub(super) rider_sse_counts: Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>,
     /// Lightweight internal wakeup channel for `/rider/events` SSE subscribers.
@@ -3021,6 +3065,28 @@ mod tests {
         let cfg: DaemonConfig =
             toml::from_str("network_id = 'x0x.testnet'").expect("network_id TOML parses");
         assert_eq!(cfg.network_id.as_deref(), Some("x0x.testnet"));
+    }
+
+    #[test]
+    fn issue2528_plane_admission_toml_defaults_and_roundtrip() {
+        let cfg: DaemonConfig =
+            toml::from_str("bind_address = '[::]:5483'").expect("minimal TOML parses");
+        assert!(cfg.inbound_allowlist.is_empty());
+        assert!(cfg.pinned_bootstrap_peers.is_empty());
+        assert!(!cfg.require_plane_hello);
+
+        let a = "aa".repeat(32);
+        let b = "bb".repeat(32);
+        let toml_src = format!(
+            "network_id = 'x0x.private'\n\
+             inbound_allowlist = ['{a}']\n\
+             pinned_bootstrap_peers = ['{b}']\n\
+             require_plane_hello = true\n"
+        );
+        let cfg: DaemonConfig = toml::from_str(&toml_src).expect("plane admission TOML parses");
+        assert_eq!(cfg.inbound_allowlist, vec![a]);
+        assert_eq!(cfg.pinned_bootstrap_peers, vec![b]);
+        assert!(cfg.require_plane_hello);
     }
 
     // The two canonical messages enforced by `InstanceName::try_from`.

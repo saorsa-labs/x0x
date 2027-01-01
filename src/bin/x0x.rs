@@ -162,6 +162,11 @@ const COMMAND_HELP_GROUPS: &[HelpGroup] = &[
                 "Local petnames (<label>.<owner>) for agents & machines",
                 CommandSurface::Parked,
             ),
+            (
+                "disclosure",
+                "Certificate disclosure prompts & policies (owner token)",
+                CommandSurface::Parked,
+            ),
         ],
     },
     HelpGroup {
@@ -1212,6 +1217,11 @@ enum Commands {
         #[command(subcommand)]
         sub: NamesSub,
     },
+    /// Certificate disclosure prompts and policies (#2477; durable API token only).
+    Disclosure {
+        #[command(subcommand)]
+        sub: DisclosureSub,
+    },
     /// Manage and communicate between local AI agent harnesses bundled in x0x.
     Harness {
         #[command(subcommand)]
@@ -1697,6 +1707,85 @@ enum NamesSub {
         /// The suggested owner label.
         #[arg(value_name = "LABEL")]
         label: String,
+    },
+}
+
+/// `x0x disclosure` sub-actions.
+#[derive(Subcommand)]
+enum DisclosureSub {
+    /// Manage pending or historical certificate disclosure prompts.
+    Prompts {
+        #[command(subcommand)]
+        sub: DisclosurePromptsSub,
+    },
+    /// Manage persisted certificate disclosure policies.
+    Policies {
+        #[command(subcommand)]
+        sub: DisclosurePoliciesSub,
+    },
+}
+
+/// `x0x disclosure prompts` sub-actions.
+#[derive(Subcommand)]
+enum DisclosurePromptsSub {
+    /// List pending or all private certificate disclosure prompts.
+    List {
+        /// Prompt status filter (`pending` or `all`).
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter by peer agent hex id.
+        #[arg(long)]
+        peer_agent_id: Option<String>,
+        /// Maximum number of prompts to return.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Answer a pending certificate disclosure prompt with CAS semantics.
+    Decide {
+        /// Prompt identifier.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Decision (`allow` or `deny`).
+        #[arg(long)]
+        decision: String,
+        /// Policy scope (`peer_agent` or `peer_user`).
+        #[arg(long)]
+        scope: Option<String>,
+    },
+}
+
+/// `x0x disclosure policies` sub-actions.
+#[derive(Subcommand)]
+enum DisclosurePoliciesSub {
+    /// List persisted certificate disclosure policies.
+    List {
+        /// Filter by target kind (`peer_agent` or `peer_user`).
+        #[arg(long)]
+        target_kind: Option<String>,
+        /// Filter by decision (`allow` or `deny`).
+        #[arg(long)]
+        decision: Option<String>,
+    },
+    /// Create or update a persisted certificate disclosure policy.
+    Set {
+        /// Target (`agent:<hex>`, `user:<hex>`, or bare 64-char hex id).
+        #[arg(value_name = "TARGET")]
+        target: String,
+        /// Optional explicit target kind (`peer_agent` or `peer_user`).
+        #[arg(long)]
+        target_kind: Option<String>,
+        /// Decision (`allow` or `deny`).
+        #[arg(long)]
+        decision: String,
+    },
+    /// Delete a persisted certificate disclosure policy.
+    Delete {
+        /// Target (`agent:<hex>`, `user:<hex>`, or bare 64-char hex id).
+        #[arg(value_name = "TARGET")]
+        target: String,
+        /// Optional explicit target kind (`peer_agent` or `peer_user`).
+        #[arg(long)]
+        target_kind: Option<String>,
     },
 }
 
@@ -3077,6 +3166,37 @@ enum TrustSub {
         /// Machine ID (hex).
         machine_id: String,
     },
+    /// Manage synced per-human allow/block decisions across the owner's machines.
+    Users {
+        #[command(subcommand)]
+        sub: TrustUsersSub,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustUsersSub {
+    /// List synced per-human allow/block decisions.
+    List {
+        /// Include removed (tombstoned) decisions.
+        #[arg(long)]
+        include_removed: bool,
+    },
+    /// Allow or block a human across the owner's machines.
+    Set {
+        /// Human user ID (64 lowercase hex chars).
+        user_id: String,
+        /// Decision state: allowed or blocked.
+        #[arg(long, value_parser = ["allowed", "blocked"])]
+        state: String,
+        /// Optional human-readable label.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Remove a per-human allow/block decision (tombstone).
+    Remove {
+        /// Human user ID (64 lowercase hex chars).
+        user_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3271,6 +3391,9 @@ enum DirectRequestsSub {
         /// Accept and replay all queued requests from the same sender.
         #[arg(long)]
         accept_all_from_sender: bool,
+        /// Scope of the accept: `agent` (default) or `human` (allow sender's user_id).
+        #[arg(long, value_parser = ["agent", "human"])]
+        scope: Option<String>,
     },
     /// Drop a pending direct-message request without delivering it.
     Drop {
@@ -5833,6 +5956,19 @@ async fn run(
                 agent_id,
                 machine_id,
             } => commands::contacts::trust_evaluate(&client, &agent_id, &machine_id).await,
+            TrustSub::Users { sub } => match sub {
+                TrustUsersSub::List { include_removed } => {
+                    commands::trust::users_list(&client, include_removed).await
+                }
+                TrustUsersSub::Set {
+                    user_id,
+                    state,
+                    label,
+                } => commands::trust::users_set(&client, &user_id, &state, label.as_deref()).await,
+                TrustUsersSub::Remove { user_id } => {
+                    commands::trust::users_remove(&client, &user_id).await
+                }
+            },
         },
         Commands::Publish { topic, payload } => {
             commands::messaging::publish(&client, &topic, &payload).await
@@ -6012,6 +6148,7 @@ async fn run(
                     trust_sender,
                     allow_dm,
                     accept_all_from_sender,
+                    scope,
                 } => {
                     commands::direct::requests_accept(
                         &client,
@@ -6019,6 +6156,7 @@ async fn run(
                         trust_sender,
                         allow_dm,
                         accept_all_from_sender,
+                        scope.as_deref(),
                     )
                     .await
                 }
@@ -6845,6 +6983,64 @@ async fn run(
             NamesSub::Accept { label } => commands::names::accept(&client, &label).await,
             NamesSub::Dismiss { label } => commands::names::dismiss(&client, &label).await,
         },
+        Commands::Disclosure { sub } => match sub {
+            DisclosureSub::Prompts { sub } => match sub {
+                DisclosurePromptsSub::List {
+                    status,
+                    peer_agent_id,
+                    limit,
+                } => {
+                    commands::disclosure::prompts_list(
+                        &client,
+                        status.as_deref(),
+                        peer_agent_id.as_deref(),
+                        limit,
+                    )
+                    .await
+                }
+                DisclosurePromptsSub::Decide {
+                    id,
+                    decision,
+                    scope,
+                } => {
+                    commands::disclosure::prompts_decide(&client, &id, &decision, scope.as_deref())
+                        .await
+                }
+            },
+            DisclosureSub::Policies { sub } => match sub {
+                DisclosurePoliciesSub::List {
+                    target_kind,
+                    decision,
+                } => {
+                    commands::disclosure::policies_list(
+                        &client,
+                        target_kind.as_deref(),
+                        decision.as_deref(),
+                    )
+                    .await
+                }
+                DisclosurePoliciesSub::Set {
+                    target,
+                    target_kind,
+                    decision,
+                } => {
+                    commands::disclosure::policies_set(
+                        &client,
+                        &target,
+                        &decision,
+                        target_kind.as_deref(),
+                    )
+                    .await
+                }
+                DisclosurePoliciesSub::Delete {
+                    target,
+                    target_kind,
+                } => {
+                    commands::disclosure::policies_delete(&client, &target, target_kind.as_deref())
+                        .await
+                }
+            },
+        },
         Commands::Onboard {
             json,
             no_card,
@@ -7209,6 +7405,10 @@ const TREE_SECTIONS: &[TreeSection] = &[
             TreeNode {
                 surface: CommandSurface::Parked,
                 lines: &["names              Local petnames (<label>.<owner>)"],
+            },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["disclosure         Certificate disclosure prompts & policies"],
             },
         ],
     },

@@ -260,6 +260,11 @@ impl UserTrustIndex {
         self.states.get(user_id)
     }
 
+    /// Iterate over all winning states in ascending `user_id` order.
+    pub fn values(&self) -> impl Iterator<Item = &UserTrustState> {
+        self.states.values()
+    }
+
     /// Whether the human is allowed.
     #[must_use]
     pub fn is_allowed(&self, user_id: &[u8; 32]) -> bool {

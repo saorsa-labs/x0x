@@ -535,11 +535,10 @@ async fn an_invite_from_before_a_key_change_can_still_seat_the_member() {
     }
 }
 
-/// A large group's invite does not carry the roster, and an admin does not send
-/// the roster to a member that it has removed. So the invite works only until
-/// the leave has landed there.
+/// With #3011 Option A, a Removed member holding a valid live invite can
+/// fetch the sanitized base roster past 20 members even after the leave lands.
 #[tokio::test(start_paused = true)]
-async fn a_large_group_takes_an_invite_back_only_before_the_leave_lands() {
+async fn a_large_group_takes_an_invite_back_before_and_after_the_leave_lands() {
     for plane in PLANES {
         for landed in [false, true] {
             let label = format!("{plane:?} landed {landed}");
@@ -549,11 +548,11 @@ async fn a_large_group_takes_an_invite_back_only_before_the_leave_lands() {
             let leave = w.leave().await;
             if landed {
                 w.deliver(&leave, &w.b, &w.a).await;
-                for link in [link, w.invite().await] {
-                    let (status, body) = w.use_invite(link).await;
-                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}: {body}");
-                }
-                assert!(!w.lists_b(&w.a).await, "{label}");
+                let fresh = w.invite().await;
+                let (status, body) = w.use_invite(fresh).await;
+                assert!(status.is_success(), "{label}: {status} {body}");
+                wait(120).await;
+                w.assert_converged(&w.a, GroupRole::Member).await;
                 continue;
             }
             let (status, body) = w.use_invite(link).await;

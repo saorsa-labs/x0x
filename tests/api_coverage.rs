@@ -486,6 +486,21 @@ const COVERED: &[CoveredEndpoint] = &[
     ),
     // ── Trust ───────────────────────────────────────────────────────────
     covered!(Post, "/trust/evaluate", daemon_api_evaluate_trust),
+    covered!(
+        Get,
+        "/trust/users",
+        user_trust_crud_validation_auth_idempotency_and_tombstone
+    ),
+    covered!(
+        Put,
+        "/trust/users/:user_id",
+        user_trust_crud_validation_auth_idempotency_and_tombstone
+    ),
+    covered!(
+        Delete,
+        "/trust/users/:user_id",
+        user_trust_crud_validation_auth_idempotency_and_tombstone
+    ),
     // ── Direct messaging ────────────────────────────────────────────────
     covered!(Post, "/agents/connect", daemon_api_connect_unknown),
     covered!(Post, "/machines/connect", gui_api_paths_exist_in_registry),
@@ -962,6 +977,31 @@ const COVERED: &[CoveredEndpoint] = &[
         "/names/suggestions/:label",
         grant_names_routes_wired
     ),
+    covered!(
+        Get,
+        "/disclosure/prompts",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
+    covered!(
+        Post,
+        "/disclosure/prompts/:id/decide",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
+    covered!(
+        Get,
+        "/disclosure/policies",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
+    covered!(
+        Put,
+        "/disclosure/policies/:target",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
+    covered!(
+        Delete,
+        "/disclosure/policies/:target",
+        disclosure_handlers_cover_cas_409_404_400_and_policy_crud
+    ),
 ];
 
 const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
@@ -1000,6 +1040,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/direct.rs",
         include_str!("../src/server/routes/direct.rs"),
+    ),
+    (
+        "src/server/routes/trust.rs",
+        include_str!("../src/server/routes/trust.rs"),
     ),
     // #1094 D1/D2: the granted-store read and write routes' coverage lives
     // in the data-read lib tests.
@@ -1040,6 +1084,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/sidecar_quarantine.rs",
         include_str!("../src/server/routes/sidecar_quarantine.rs"),
+    ),
+    (
+        "src/server/routes/disclosure.rs",
+        include_str!("../src/server/routes/disclosure.rs"),
     ),
     (
         "src/server/routes/status.rs",
@@ -1618,6 +1666,7 @@ fn categories_are_valid() {
         "grants",
         "gui",
         "names",
+        "disclosure",
     ];
 
     for ep in ENDPOINTS {

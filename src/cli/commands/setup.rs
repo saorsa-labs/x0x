@@ -39,6 +39,7 @@ const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(45);
 // systemd units from `x0x autostart` restart after 5 seconds and launchd
 // throttles a respawn to 10; the rest is start-up time.
 const RESPAWN_WAIT: Duration = Duration::from_secs(30);
+const API_RIDER_TOKEN_REFUSAL: &str = "`--api` cannot be used with a local rider token; omit `--api` (or use `--name <instance>`) so the local rider token is never sent to another host or port";
 
 /// What `x0x setup` was asked to do.
 #[derive(Debug, Clone, Default)]
@@ -933,10 +934,13 @@ async fn rider_token_works(
     base_url: &str,
     label: &str,
 ) -> Result<TokenCheck> {
+    let Some(daemon_dir) = daemon_dir else {
+        bail!("{API_RIDER_TOKEN_REFUSAL}");
+    };
     if let Err(e) = load_rider_token(&host.data_dir, label) {
         return Ok(TokenCheck::Stale(e.to_string()));
     }
-    let status = RiderClient::probe_token(&host.data_dir, daemon_dir, base_url, label)
+    let status = RiderClient::probe_token(&host.data_dir, Some(daemon_dir), base_url, label)
         .await
         .context("the daemon did not answer; run setup again")?;
     if status.is_success() {
@@ -1527,6 +1531,9 @@ pub(crate) async fn run_with_runner<D: DaemonControl>(
             );
         }
         return integrations::run_remove(&int_env, remove_tools, options.dry_run, runner, out);
+    }
+    if host.api.is_some() {
+        bail!("{API_RIDER_TOKEN_REFUSAL}");
     }
     let effective_interactive =
         integrations::validate_flags(&int_env, options, prompter.is_interactive())?;
@@ -2238,14 +2245,16 @@ async fn send_test_message(
     from: &str,
     to: &str,
 ) -> Result<()> {
-    let open_rider = |label: &str| match daemon_dir {
-        Some(dir) => RiderClient::open_local(
+    let Some(daemon_dir) = daemon_dir else {
+        bail!("{API_RIDER_TOKEN_REFUSAL}");
+    };
+    let open_rider = |label: &str| {
+        RiderClient::open_local(
             host.data_dir.clone(),
-            dir.to_path_buf(),
+            daemon_dir.to_path_buf(),
             base_url.to_string(),
             label,
-        ),
-        None => RiderClient::open_in(host.data_dir.clone(), base_url.to_string(), label),
+        )
     };
     let mut receiver = open_rider(to)?;
     let mark = inbox_high_water(&mut receiver)
@@ -2680,7 +2689,14 @@ mod tests {
         }
     }
 
-    async fn serve(world: Arc<Mutex<World>>) -> (String, tokio::sync::oneshot::Sender<()>) {
+    async fn serve(
+        world: Arc<Mutex<World>>,
+        daemon_dir: &Path,
+    ) -> (String, tokio::sync::oneshot::Sender<()>) {
+        std::fs::create_dir_all(daemon_dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(daemon_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
             let world = Arc::clone(&world);
             async move {
@@ -2712,15 +2728,44 @@ mod tests {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
-            axum::serve(listener, app.into_make_service())
-                .with_graceful_shutdown(async {
-                    rx.await.ok();
-                })
-                .await
-                .ok();
-        });
+        std::fs::write(daemon_dir.join("api.port"), format!("{addr}\n")).unwrap();
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let tcp_app = app.clone();
+        #[cfg(unix)]
+        {
+            let sock = daemon_dir.join("api.sock");
+            let unix_listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut rx => break,
+                        accepted = listener.accept() => {
+                            if let Ok((stream, _)) = accepted {
+                                let svc = hyper_util::service::TowerToHyperService::new(tcp_app.clone());
+                                tokio::spawn(async move {
+                                    let _ = hyper::server::conn::http1::Builder::new()
+                                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                                        .await;
+                                });
+                            }
+                        }
+                        accepted = unix_listener.accept() => {
+                            if let Ok((stream, _)) = accepted {
+                                let svc = hyper_util::service::TowerToHyperService::new(app.clone());
+                                tokio::spawn(async move {
+                                    let _ = hyper::server::conn::http1::Builder::new()
+                                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        }
         (format!("http://{addr}"), tx)
     }
 
@@ -2728,6 +2773,7 @@ mod tests {
     /// file, as `x0xd` does.
     struct FakeDaemon {
         url: String,
+        daemon_dir: PathBuf,
         world: Arc<Mutex<World>>,
         key_path: PathBuf,
         up: bool,
@@ -2750,7 +2796,7 @@ mod tests {
 
     impl DaemonControl for FakeDaemon {
         fn client(&self) -> Result<DaemonClient> {
-            DaemonClient::new(None, Some(&self.url), OutputFormat::Text)
+            DaemonClient::new_with_data_dir(None, None, Some(&self.daemon_dir), OutputFormat::Text)
         }
 
         fn managed(&self) -> bool {
@@ -2924,7 +2970,8 @@ mod tests {
             executable(&bin.join(program));
         }
         let world = Arc::new(Mutex::new(World::default()));
-        let (url, shutdown) = serve(Arc::clone(&world)).await;
+        let daemon_dir = dir.path().join("d");
+        let (url, shutdown) = serve(Arc::clone(&world), &daemon_dir).await;
         let wake_fallback_dirs = harness::user_fallback_bin_dirs(&home);
         let host = Host {
             instance: None,
@@ -2944,6 +2991,7 @@ mod tests {
         };
         let daemon = FakeDaemon {
             url,
+            daemon_dir,
             world: Arc::clone(&world),
             key_path: host.user_key.clone(),
             up: true,
@@ -4832,5 +4880,87 @@ mod tests {
         assert!(start_err.contains("--data-dir"), "{start_err}");
         let restart_err = daemon.restart().await.unwrap_err().to_string();
         assert!(restart_err.contains("--data-dir"), "{restart_err}");
+    }
+
+    #[tokio::test]
+    async fn api_override_refuses_to_load_or_send_local_rider_token() {
+        let rig = rig(&["claude", "gemini"]).await;
+        for label in ["claude", "gemini"] {
+            let hdir = rig.host.data_dir.join("harnesses").join(label);
+            std::fs::create_dir_all(&hdir).unwrap();
+            let state = serde_json::json!({
+                "label": label,
+                "sub_agent_id": format!("{label}-sub-id"),
+                "daemon_agent_id": "daemon-id",
+                "group_id": "group-id",
+                "token_id": 1,
+                "family_id": 1,
+                "refresh_seq": 0,
+                "expires_at_unix": u64::MAX / 2,
+                "groups": ["group-id"],
+                "scopes": ["inbox:read", "dm:send"],
+                "bin": label
+            });
+            std::fs::write(hdir.join("state.json"), state.to_string()).unwrap();
+            std::fs::write(hdir.join("rider.token"), format!("tok-{label}\n")).unwrap();
+        }
+        rig.world.lock().unwrap().requests.clear();
+
+        let probe_err = rider_token_works(&rig.host, None, &rig.daemon.url, "claude")
+            .await
+            .err()
+            .expect("rider_token_works must refuse --api mode (daemon_dir = None)")
+            .to_string();
+        assert!(
+            probe_err.contains("--api") && probe_err.contains("local rider token"),
+            "unexpected probe error: {probe_err}"
+        );
+
+        let send_err = send_test_message(&rig.host, None, &rig.daemon.url, "claude", "gemini")
+            .await
+            .expect_err("send_test_message must refuse --api mode (daemon_dir = None)")
+            .to_string();
+        assert!(
+            send_err.contains("--api") && send_err.contains("local rider token"),
+            "unexpected send error: {send_err}"
+        );
+
+        assert!(
+            rig.world.lock().unwrap().requests.is_empty(),
+            "local rider.token must never be sent to an --api URL"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_override_is_refused_before_any_changes() {
+        let mut rig = rig(&["claude", "gemini"]).await;
+        rig.host.api = Some(rig.daemon.url.clone());
+        rig.world.lock().unwrap().requests.clear();
+
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&options, &mut Script::default()).await;
+        let err = result
+            .expect_err("setup must refuse --api before making any changes")
+            .to_string();
+        assert!(
+            err.contains("--api") && err.contains("local rider token"),
+            "unexpected error: {err}"
+        );
+        assert!(out.is_empty(), "expected no progress output, got: {out}");
+        assert!(
+            !rig.host.user_key.exists(),
+            "setup must not create user.key when refusing --api"
+        );
+        assert!(
+            !rig.host.data_dir.join("harnesses").exists(),
+            "setup must not enrol agents when refusing --api"
+        );
+        assert!(
+            rig.world.lock().unwrap().requests.is_empty(),
+            "setup must not send any daemon requests when refusing --api"
+        );
     }
 }

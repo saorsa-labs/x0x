@@ -108,8 +108,8 @@ fn snapshot(files: &[PathBuf]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A daemon that setup did not start is named with `--api`. Setup must not
-/// restart it, and must enrol and test on it once it has an owner.
+/// `x0x setup` refuses `--api` early so a local rider token is never sent to
+/// another host or port, without enrolling agents or sending a test message.
 #[tokio::test]
 #[ignore = "starts x0xd"]
 async fn setup_on_a_daemon_named_with_api_enrols_and_tests_but_never_restarts_it() {
@@ -132,15 +132,17 @@ async fn setup_on_a_daemon_named_with_api_enrols_and_tests_but_never_restarts_it
 
     let api = fixture.api_addr().to_string();
     let refused = run_x0x(&env, &args(&[&["--api", &api, "setup", "--yes"], &agents])).await;
-    assert!(
-        !refused.status.success(),
-        "an ownerless daemon must stop setup"
-    );
+    assert!(!refused.status.success(), "setup must refuse --api");
     assert!(refused.stderr.contains("--api"), "{}", refused.stderr);
     assert!(
-        refused.stderr.contains("x0x user-id create"),
+        refused.stderr.contains("local rider token"),
         "{}",
         refused.stderr
+    );
+    assert!(
+        !refused.all().contains("enrolled.") && !refused.all().contains("Test message delivered"),
+        "unexpected progress output:\n{}",
+        refused.all()
     );
     assert!(!identity.join("user.key").exists());
     assert!(!identity.join("harnesses").exists());
@@ -152,24 +154,29 @@ async fn setup_on_a_daemon_named_with_api_enrols_and_tests_but_never_restarts_it
     let api = fixture.api_addr().to_string();
     let setup = args(&[&["--api", &api, "setup"], &agents]);
 
-    let first = run_x0x(&env, &args(&[&setup, &["--yes"]]))
-        .await
-        .expect_success("first x0x setup");
-    for line in [
-        "claude enrolled.",
-        "gemini enrolled.",
-        "Test message delivered: claude → gemini.",
-        "Done. claude and gemini can message each other.",
-    ] {
-        assert!(
-            first.stdout.contains(line),
-            "missing {line:?} in:\n{}",
-            first.stdout
-        );
-    }
-    assert!(!first.stdout.contains("Owner key created"));
+    let refused_owned = run_x0x(&env, &args(&[&setup, &["--yes"]])).await;
+    assert!(
+        !refused_owned.status.success(),
+        "setup must refuse --api even when the daemon has an owner"
+    );
+    assert!(
+        refused_owned.stderr.contains("--api"),
+        "{}",
+        refused_owned.stderr
+    );
+    assert!(
+        refused_owned.stderr.contains("local rider token"),
+        "{}",
+        refused_owned.stderr
+    );
+    assert!(
+        !refused_owned.all().contains("enrolled.")
+            && !refused_owned.all().contains("Test message delivered"),
+        "unexpected progress output:\n{}",
+        refused_owned.all()
+    );
     assert!(!home.join(".claude").exists(), "setup writes no hook file");
-    assert!(!first.all().contains(&old_install_domain()));
+    assert!(!identity.join("harnesses").exists());
 
     let registry: serde_json::Value = fixture
         .authed_client(Duration::from_secs(10))
@@ -181,48 +188,10 @@ async fn setup_on_a_daemon_named_with_api_enrols_and_tests_but_never_restarts_it
         .await
         .expect("registry json");
     let entries = registry["harnesses"].as_array().expect("harnesses");
-    for (label, cli, allow_foreign, foreign_profile) in [
-        ("claude", bin.join("claude"), true, "text_only"),
-        ("gemini", bin.join("gemini"), false, "off"),
-    ] {
-        let entry = entries
-            .iter()
-            .find(|entry| entry["label"] == label)
-            .unwrap_or_else(|| panic!("{label} is not registered: {registry}"));
-        assert_eq!(entry["auto_wake"], true);
-        assert_eq!(entry["allow_foreign_wake"], allow_foreign);
-        assert_eq!(entry["foreign_wake_profile"], foreign_profile);
-        assert_eq!(entry["bin_path"].as_str(), cli.to_str());
-    }
-
-    let kept = [
-        identity.join("harnesses/claude/state.json"),
-        identity.join("harnesses/claude/rider.token"),
-        identity.join("harnesses/gemini/state.json"),
-        identity.join("user.key"),
-    ];
-    let before = snapshot(&kept);
-    let second = run_x0x(&env, &setup)
-        .await
-        .expect_success("second x0x setup");
-    assert!(second.stdout.contains(
-        "Everything is in place. Setup will send one test message from claude to gemini."
-    ));
-    assert!(second.stdout.contains("claude is already enrolled."));
-    assert!(second
-        .stdout
-        .contains("Test message delivered: claude → gemini."));
-    assert_eq!(snapshot(&kept), before, "a second run rewrote a file");
-
-    let json = run_x0x(&env, &args(&[&["--json"], &setup]))
-        .await
-        .expect_success("x0x --json setup");
-    let report: serde_json::Value = serde_json::from_str(&json.stdout)
-        .unwrap_or_else(|e| panic!("stdout is not one JSON value ({e}):\n{}", json.stdout));
-    assert_eq!(report["ready"], true);
-    assert_eq!(report["agents"].as_array().map(Vec::len), Some(2));
-    assert_eq!(report["test_message"]["delivered"], true);
-    assert!(json.stderr.contains("Everything is in place."));
+    assert!(
+        entries.is_empty(),
+        "setup must not enrol any harnesses when refusing --api: {registry}"
+    );
 }
 
 /// A computer whose home directory is a temp directory: the default daemon,

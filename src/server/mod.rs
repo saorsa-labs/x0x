@@ -113,9 +113,11 @@ use routes::{
     create_group_invite, create_group_kv_store, create_join_request, create_kv_store,
     create_mls_group, create_mls_welcome, create_named_group, create_task_list,
     daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_store,
-    delete_kv_value, delete_machine, delete_task_list, direct_cancel, direct_connections,
-    direct_message_send_config, direct_receipt, direct_requests_accept, direct_requests_drop,
-    direct_requests_list, direct_send, direct_typing, discover_groups, discover_groups_nearby,
+    delete_kv_value, delete_machine, delete_task_list, delete_user_trust, direct_cancel,
+    direct_connections, direct_message_send_config, direct_receipt, direct_requests_accept,
+    direct_requests_drop, direct_requests_list, direct_send, direct_typing,
+    disclosure_policies_list, disclosure_policy_delete, disclosure_policy_upsert,
+    disclosure_prompt_decide, disclosure_prompts_list, discover_groups, discover_groups_nearby,
     discovered_agent, discovered_agents, discovered_machine, discovered_machines,
     dispatch_welcome_blob_message, dm_diagnostics, enroll_device, evaluate_trust, exec_cancel,
     exec_diagnostics, exec_result, exec_run, exec_sessions, file_accept_handler,
@@ -132,28 +134,29 @@ use routes::{
     identity_revoke, import_agent_card, import_group_card, ingest_public_message, introduction,
     join_group_via_invite, join_kv_store, leave_group, list_contacts, list_discovery_subscriptions,
     list_join_requests, list_kv_keys, list_kv_stores, list_machines, list_mls_groups,
-    list_named_groups, list_revocations, list_task_lists, list_tasks, listener_restart_context,
-    load_causal_approval_queue, load_named_groups_merged, load_predecessor_relay_outbox,
-    load_requester_offer_outbox, load_treekem_member_key_packages, machine_for_agent_handler,
-    machines_by_user_handler, migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
+    list_named_groups, list_revocations, list_task_lists, list_tasks, list_user_trust,
+    listener_restart_context, load_causal_approval_queue, load_named_groups_merged,
+    load_predecessor_relay_outbox, load_requester_offer_outbox, load_treekem_member_key_packages,
+    machine_for_agent_handler, machines_by_user_handler,
+    migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
     named_group_metadata_event_group_id, network_status, now_millis_u64, open_join_named_group,
     owner_agents, owner_agents_issue, owner_agents_revoke, owner_device_lose,
     owner_group_recovery_mandate, owner_machines, owner_riders_clear_vetoes, owner_riders_issue,
     owner_riders_list, owner_riders_revoke, peer_health_handler, peers, pin_machine, presence,
     presence_find, presence_foaf, presence_online, presence_status, probe_peer_handler,
-    prune_contacts, publish, publish_group_card_to_discovery, put_kv_value, quick_trust,
-    rebind_member_certificate, recover_home_suite_sidecar_journals, recover_treekem_named_journals,
-    reject_join_request, reject_unverified_direct_public_message, relay_diagnostics,
-    remove_mls_member, remove_named_group_member, replay_pending_causal_approvals,
-    requester_offer_step, restore_treekem_groups, revoke_contact, revoke_contact_dm,
-    rider_directory, rider_dm_send, rider_events_sse, rider_groups, rider_inbox, rider_inbox_ack,
-    rider_node, rider_refresh, rider_status_update, rider_veto, run_direct_metadata_listener,
-    run_fallback_github_poll, run_gossip_update_listener, run_join_result_listener,
-    run_startup_update_check, save_named_groups_checked, save_named_groups_checked_unlocked,
-    save_predecessor_relay_outbox_unlocked, seal_group_state, secure_group_decrypt,
-    secure_group_encrypt, secure_group_reseal, secure_group_send, secure_open_envelope_adversarial,
-    send_group_public_message, set_group_display_name, shutdown_handler,
-    spawn_directory_resubscribe, spawn_global_discovery_listener,
+    prune_contacts, publish, publish_group_card_to_discovery, put_kv_value, put_user_trust,
+    quick_trust, rebind_member_certificate, recover_home_suite_sidecar_journals,
+    recover_treekem_named_journals, reject_join_request, reject_unverified_direct_public_message,
+    relay_diagnostics, remove_mls_member, remove_named_group_member,
+    replay_pending_causal_approvals, requester_offer_step, restore_treekem_groups, revoke_contact,
+    revoke_contact_dm, rider_directory, rider_dm_send, rider_events_sse, rider_groups, rider_inbox,
+    rider_inbox_ack, rider_node, rider_refresh, rider_status_update, rider_veto,
+    run_direct_metadata_listener, run_fallback_github_poll, run_gossip_update_listener,
+    run_join_result_listener, run_startup_update_check, save_named_groups_checked,
+    save_named_groups_checked_unlocked, save_predecessor_relay_outbox_unlocked, seal_group_state,
+    secure_group_decrypt, secure_group_encrypt, secure_group_reseal, secure_group_send,
+    secure_open_envelope_adversarial, send_group_public_message, set_group_display_name,
+    shutdown_handler, spawn_directory_resubscribe, spawn_global_discovery_listener,
     spawn_global_public_message_listener, spawn_listed_to_contacts_listener,
     spawn_secure_group_chat_listener, state_sync_diagnostics, status, store_named_group_info,
     streams_diagnostics, subscribe, transport_diagnostics, unban_group_member, unenroll_device,
@@ -1408,19 +1411,22 @@ async fn serve_with_options_inner(
     );
     let relay_forward_mode = config.network.resolved_relay_forward_mode();
     let keep_alive_policy = config.network.resolved_keep_alive_policy();
+    let (pinned_bootstrap_peers, inbound_allowlist) =
+        validate_plane_admission_config(&config, network_id.as_deref())?;
     let network_config = NetworkConfig {
         bind_addr: Some(bind_address),
         bootstrap_nodes: config.resolved_bootstrap_peers(),
         max_connections: 50,
         connection_timeout: std::time::Duration::from_secs(30),
         stats_interval: std::time::Duration::from_secs(60),
-        pinned_bootstrap_peers: std::collections::HashSet::new(),
-        inbound_allowlist: std::collections::HashSet::new(),
+        pinned_bootstrap_peers,
+        inbound_allowlist,
         max_peers_per_ip: 3,
         port_mapping_enabled: config.port_mapping_enabled && !cli_no_port_mapping,
         mdns_enabled: config.mdns_enabled,
         peer_relay: config.peer_relay.clone(),
         network_id,
+        require_plane_hello: config.require_plane_hello,
         observed_prefix_enabled: config.observed_prefix_enabled,
         relay_service_enabled,
         max_upload_mbps,
@@ -2288,6 +2294,14 @@ async fn serve_with_options_inner(
             ));
             store
         },
+        disclosure_store: Arc::new(
+            x0x::disclosure::DisclosureStore::open(
+                config
+                    .data_dir
+                    .join(x0x::disclosure::DISCLOSURE_POLICY_FILE),
+            )
+            .map_err(|e| anyhow::anyhow!("failed to open disclosure store: {e}"))?,
+        ),
         rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         rider_wake_tx: tokio::sync::broadcast::channel(256).0,
         harness_registry: Arc::new(tokio::sync::Mutex::new(harness_registry)),
@@ -5407,6 +5421,16 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/direct/requests", get(direct_requests_list))
         .route("/direct/requests/:id/accept", post(direct_requests_accept))
         .route("/direct/requests/:id", delete(direct_requests_drop))
+        .route("/disclosure/prompts", get(disclosure_prompts_list))
+        .route(
+            "/disclosure/prompts/:id/decide",
+            post(disclosure_prompt_decide),
+        )
+        .route("/disclosure/policies", get(disclosure_policies_list))
+        .route(
+            "/disclosure/policies/:target",
+            axum::routing::put(disclosure_policy_upsert).delete(disclosure_policy_delete),
+        )
         .route("/mls/groups", post(create_mls_group))
         .route("/mls/groups", get(list_mls_groups))
         .route("/mls/groups/:id", get(get_mls_group))
@@ -5443,6 +5467,11 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
             post(pin_machine).delete(unpin_machine),
         )
         .route("/trust/evaluate", post(evaluate_trust))
+        .route("/trust/users", get(list_user_trust))
+        .route(
+            "/trust/users/:user_id",
+            put(put_user_trust).delete(delete_user_trust),
+        )
         .route("/mls/groups/:id/welcome", post(create_mls_welcome))
         .route("/upgrade", get(check_upgrade))
         .route("/upgrade/apply", post(apply_upgrade))
@@ -6938,6 +6967,39 @@ fn parse_machine_id_hex(hex_str: &str) -> Result<MachineId, String> {
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&bytes);
     Ok(MachineId(arr))
+}
+
+fn parse_machine_id_set(
+    ids: &[String],
+    field: &str,
+) -> anyhow::Result<std::collections::HashSet<[u8; 32]>> {
+    let mut set = std::collections::HashSet::with_capacity(ids.len());
+    for raw in ids {
+        let machine_id = parse_machine_id_hex(raw)
+            .map_err(|e| anyhow::anyhow!("invalid {field} entry `{raw}`: {e}"))?;
+        set.insert(machine_id.0);
+    }
+    Ok(set)
+}
+
+pub type PlaneAdmissionSets = (
+    std::collections::HashSet<[u8; 32]>,
+    std::collections::HashSet<[u8; 32]>,
+);
+
+pub fn validate_plane_admission_config(
+    config: &DaemonConfig,
+    network_id: Option<&str>,
+) -> anyhow::Result<PlaneAdmissionSets> {
+    if config.require_plane_hello && network_id.is_none() {
+        return Err(anyhow::anyhow!(
+            "invalid configuration: `require_plane_hello = true` requires a non-empty `network_id`"
+        ));
+    }
+    let pinned_bootstrap_peers =
+        parse_machine_id_set(&config.pinned_bootstrap_peers, "pinned_bootstrap_peers")?;
+    let inbound_allowlist = parse_machine_id_set(&config.inbound_allowlist, "inbound_allowlist")?;
+    Ok((pinned_bootstrap_peers, inbound_allowlist))
 }
 
 /// #732 both-spellings resolution for a MUTABLE roster entry (the mut
@@ -11602,5 +11664,52 @@ mod issue2414_tests {
             .shutdown_and_wait()
             .await
             .expect("clean shutdown after fallback startup");
+    }
+
+    #[test]
+    fn issue2528_validate_plane_admission_config_cases() {
+        let valid_a = "11".repeat(32);
+        let valid_b = "22".repeat(32);
+
+        let ok_cfg = DaemonConfig {
+            network_id: Some("x0x.private".to_string()),
+            inbound_allowlist: vec![valid_a.clone()],
+            pinned_bootstrap_peers: vec![valid_b.clone()],
+            require_plane_hello: true,
+            ..DaemonConfig::default()
+        };
+        let (pinned, allowlist) =
+            validate_plane_admission_config(&ok_cfg, ok_cfg.resolved_network_id().as_deref())
+                .expect("valid plane admission config passes");
+        assert!(pinned.contains(&[0x22u8; 32]));
+        assert!(allowlist.contains(&[0x11u8; 32]));
+
+        let empty_plane = DaemonConfig {
+            network_id: Some(String::new()),
+            require_plane_hello: true,
+            ..DaemonConfig::default()
+        };
+        let err = validate_plane_admission_config(
+            &empty_plane,
+            empty_plane.resolved_network_id().as_deref(),
+        )
+        .expect_err("require_plane_hello with empty network_id must fail closed");
+        assert!(err.to_string().contains("require_plane_hello"));
+
+        let bad_hex = DaemonConfig {
+            inbound_allowlist: vec!["not-hex".to_string()],
+            ..DaemonConfig::default()
+        };
+        let err = validate_plane_admission_config(&bad_hex, Some("x0x.private"))
+            .expect_err("malformed hex in inbound_allowlist must fail closed");
+        assert!(err.to_string().contains("inbound_allowlist"));
+
+        let short_hex = DaemonConfig {
+            pinned_bootstrap_peers: vec!["aa".repeat(16)],
+            ..DaemonConfig::default()
+        };
+        let err = validate_plane_admission_config(&short_hex, Some("x0x.private"))
+            .expect_err("wrong-length hex in pinned_bootstrap_peers must fail closed");
+        assert!(err.to_string().contains("pinned_bootstrap_peers"));
     }
 }

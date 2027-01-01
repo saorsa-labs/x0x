@@ -873,6 +873,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/ws.rs",
     "src/server/routes/mod.rs",
     "src/server/routes/acl.rs",
+    "src/server/routes/disclosure.rs",
     "src/server/routes/grants.rs",
     "src/server/routes/names.rs",
     "src/server/routes/calls.rs",
@@ -1236,11 +1237,18 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     (
         "POST",
         "/direct/requests/:id/accept",
-        &["accept_all_from_sender", "allow_dm", "trust_sender"],
+        &[
+            "accept_all_from_sender",
+            "allow_dm",
+            "scope",
+            "trust_sender",
+        ],
     ),
     // #2470: raw Bytes, an empty body takes the defaults, any other body
     // must parse strictly as DropDirectRequestBody (direct_requests_drop)
     ("DELETE", "/direct/requests/:id", &["block_sender"]),
+    // #2472: raw Bytes parsed strictly as PutUserTrustBody (put_user_trust)
+    ("PUT", "/trust/users/:user_id", &["label", "state"]),
     // #1350: raw Bytes, an empty body takes the defaults, any other body
     // must parse strictly (grants_renew)
     (
