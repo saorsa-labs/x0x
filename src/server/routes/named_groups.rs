@@ -22418,7 +22418,8 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         .map(|agent| revoked.is_agent_revoked(&agent))
                         .unwrap_or(true)
                 };
-                if x0x::groups::owner_cert::verify_cert_against_owner(
+                if verify_owner_cert_with_state_succession(
+                    state,
                     owner,
                     &agent_id,
                     &cert,
@@ -26142,12 +26143,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     bincode::deserialize::<x0x::identity::AgentCertificate>(&bytes).ok()
                 })
             });
-            let owner_certified_admission = match owner_certified_admission_check(
+            let owner_certified_admission = match Box::pin(owner_certified_admission_check(
                 state,
                 &info,
                 &member_agent_id,
                 inline_joiner_certificate.as_ref(),
-            )
+            ))
             .await
             {
                 Ok(cert) => cert,
@@ -27268,8 +27269,13 @@ pub(in crate::server) async fn create_named_group(
         if let Some(owner) = explicit.admission.owner_certified_user_id() {
             let local_hex = hex::encode(state.agent.agent_id().as_bytes());
             let evidence = super::home::owner_chain_evidence(state.as_ref(), &[&local_hex]).await;
-            if x0x::groups::owner_cert::verify_owner_certified_member(owner, &local_hex, &evidence)
-                .is_err()
+            if verify_owner_certified_member_with_state_succession(
+                state.as_ref(),
+                owner,
+                &local_hex,
+                &evidence,
+            )
+            .is_err()
             {
                 return forbidden(
                     "cannot create an OwnerCertified group: this agent's certificate does \
@@ -33327,9 +33333,12 @@ pub(super) async fn join_group_via_invite_inner(
     if let Some(owner) = invite_owner_id {
         let joiner_hex = hex::encode(state.agent.agent_id().as_bytes());
         let evidence = owner_cert_evidence_for(&state, &[&joiner_hex]).await;
-        if let Err(failure) =
-            x0x::groups::owner_cert::verify_owner_certified_member(&owner, &joiner_hex, &evidence)
-        {
+        if let Err(failure) = verify_owner_certified_member_with_state_succession(
+            &state,
+            &owner,
+            &joiner_hex,
+            &evidence,
+        ) {
             return forbidden(format!(
                 "invite requires an agent certificate chaining to the group owner ({failure})"
             ));
@@ -43480,14 +43489,58 @@ async fn owner_certified_admission_check(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        return x0x::groups::owner_cert::verify_cert_against_owner(
-            &owner, member_hex, cert, revoked, now_unix,
+        return verify_owner_cert_with_state_succession(
+            state, &owner, member_hex, cert, revoked, now_unix,
         )
         .map(|()| Some(cert.clone()));
     }
     let evidence = owner_cert_evidence_for(state, &[member_hex]).await;
-    x0x::groups::owner_cert::verify_owner_certified_member(&owner, member_hex, &evidence)
+    verify_owner_certified_member_with_state_succession(state, &owner, member_hex, &evidence)
         .map(|()| evidence.cert_for(member_hex).cloned())
+}
+
+fn verify_owner_cert_with_state_succession(
+    state: &AppState,
+    owner: &x0x::identity::UserId,
+    member_hex: &str,
+    cert: &x0x::identity::AgentCertificate,
+    revoked: bool,
+    now_unix: u64,
+) -> Result<(), x0x::groups::owner_cert::OwnerCertFailure> {
+    let succession_allowed = {
+        let guard = state
+            .succession
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.is_owner_cert_allowed(owner, cert)
+    };
+    x0x::groups::owner_cert::verify_cert_against_owner(owner, member_hex, cert, revoked, now_unix)?;
+    if !succession_allowed {
+        return Err(x0x::groups::owner_cert::OwnerCertFailure::OwnerRetiredOrRevoked);
+    }
+    Ok(())
+}
+
+fn verify_owner_certified_member_with_state_succession(
+    state: &AppState,
+    owner: &x0x::identity::UserId,
+    member_hex: &str,
+    evidence: &x0x::groups::owner_cert::OwnerCertEvidence,
+) -> Result<(), x0x::groups::owner_cert::OwnerCertFailure> {
+    if evidence.is_revoked(member_hex) {
+        return Err(x0x::groups::owner_cert::OwnerCertFailure::Revoked);
+    }
+    let cert = evidence
+        .cert_for(member_hex)
+        .ok_or(x0x::groups::owner_cert::OwnerCertFailure::NoCertificate)?;
+    verify_owner_cert_with_state_succession(
+        state,
+        owner,
+        member_hex,
+        cert,
+        false,
+        evidence.now_unix(),
+    )
 }
 
 /// #447: a `MemberJoined` rejected ONLY because the joiner's OwnerCertified

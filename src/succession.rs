@@ -731,9 +731,13 @@ impl SuccessionStore {
     /// Whether `owner_id` has an accepted successor (retired) or is revoked.
     #[must_use]
     pub fn is_owner_retired_or_revoked(&self, owner_id: &UserId) -> bool {
-        self.poisoned_reason.is_some()
-            || self.ledger.is_retired(owner_id)
-            || self.ledger.is_revoked(owner_id)
+        if self.poisoned_reason.is_some() {
+            return true;
+        }
+        if self.ledger.is_empty() {
+            return false;
+        }
+        self.ledger.is_retired(owner_id) || self.ledger.is_revoked(owner_id)
     }
 
     /// David's #2750 grace rule (2027-01-01):
@@ -747,18 +751,21 @@ impl SuccessionStore {
         if self.poisoned_reason.is_some() {
             return false;
         }
+        if self.ledger.is_empty() {
+            return true;
+        }
         if self.ledger.is_retired(owner_id) {
+            let Some(retired) = self.persisted.retired_at_ms.get(&owner_id.0).copied() else {
+                return false;
+            };
             let lineage = self.ledger.lineage(owner_id);
-            let retired = self.persisted.retired_at_ms.get(&owner_id.0).copied();
             let revoked = self.persisted.revoked_at_ms.get(&owner_id.0).copied();
             if (lineage.revoked_by_self || lineage.revoked_by_next) && revoked.is_none() {
                 return false;
             }
-            let cutoff = match (retired, revoked) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => return false,
+            let cutoff = match revoked {
+                Some(rev) => retired.min(rev),
+                None => retired,
             };
             return signed_at_ms < cutoff;
         }
@@ -766,6 +773,25 @@ impl SuccessionStore {
             return false;
         }
         true
+    }
+
+    /// Whether `cert` (whose `issued_at` is Unix seconds) is allowed under the
+    /// `#2750` grace rule for `owner_id`.
+    ///
+    /// A certificate timestamped at second `t` could have been signed at any
+    /// millisecond in `[t * 1000, t * 1000 + 999]`, so checking the upper bound
+    /// fails closed whenever the cutoff falls in or before the issuance second
+    /// while keeping strictly pre-cutoff certificates valid for replay/audit.
+    #[must_use]
+    pub fn is_owner_cert_allowed(&self, owner_id: &UserId, cert: &AgentCertificate) -> bool {
+        if self.poisoned_reason.is_some() {
+            return false;
+        }
+        if self.ledger.is_empty() {
+            return true;
+        }
+        let upper_signed_at_ms = cert.issued_at().saturating_mul(1_000).saturating_add(999);
+        self.is_new_owner_sig_allowed(owner_id, upper_signed_at_ms)
     }
 
     #[must_use]
@@ -1463,5 +1489,160 @@ mod tests {
             reloaded.agent_lineage(&a1.agent_id()).successor,
             Some(hex::encode(a2.agent_id().as_bytes()))
         );
+    }
+
+    #[test]
+    fn grace_rule_owner_cert_pre_cutoff_post_cutoff_and_empty_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (o1, o2) = (user(), user());
+        let a1 = agent();
+        let cert = AgentCertificate::issue(&o1, &a1).expect("cert");
+        let issued_ms = cert.issued_at().saturating_mul(1_000);
+
+        let empty = SuccessionStore::new();
+        assert!(empty.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        let poisoned = SuccessionStore::poisoned("corrupt".into());
+        assert!(!poisoned.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let link = UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
+
+        // Pre-cutoff: retirement accepted strictly after the issuance second.
+        let mut pre = SuccessionStore::new();
+        let pre_path = dir.path().join("pre.bin");
+        assert!(pre.record_commitment(&pre_path, c.clone()).unwrap());
+        assert!(pre
+            .record_link(&pre_path, link.clone(), issued_ms + 1_000)
+            .unwrap());
+        assert!(pre.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        // Exact upper-millisecond boundary of the issuance second fails closed.
+        let mut upper_ms = SuccessionStore::new();
+        let upper_path = dir.path().join("upper-ms.bin");
+        assert!(upper_ms.record_commitment(&upper_path, c.clone()).unwrap());
+        assert!(upper_ms
+            .record_link(&upper_path, link.clone(), issued_ms + 999)
+            .unwrap());
+        assert!(!upper_ms.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        // Same-second cutoff fails closed (1s cert granularity cannot prove order).
+        let mut same_sec = SuccessionStore::new();
+        let same_path = dir.path().join("same-sec.bin");
+        assert!(same_sec.record_commitment(&same_path, c.clone()).unwrap());
+        assert!(same_sec
+            .record_link(&same_path, link.clone(), issued_ms + 500)
+            .unwrap());
+        assert!(!same_sec.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        // At/post-cutoff rejected.
+        let mut at_cut = SuccessionStore::new();
+        let at_path = dir.path().join("at-cut.bin");
+        assert!(at_cut.record_commitment(&at_path, c.clone()).unwrap());
+        assert!(at_cut.record_link(&at_path, link, issued_ms).unwrap());
+        assert!(!at_cut.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        // Revoked-then-recovered uses min(retired_at_ms, revoked_at_ms).
+        let rev = UserKeyRevocation::issue_self(&o1, 2, 200).unwrap();
+        let rec = UserKeyRecovery::issue(o1.public_key().as_bytes(), &o2, &c, 3, 300).unwrap();
+
+        let mut rev_before_cert = SuccessionStore::new();
+        let r1_path = dir.path().join("rev-before.bin");
+        assert!(rev_before_cert
+            .record_commitment(&r1_path, c.clone())
+            .unwrap());
+        rev_before_cert
+            .record_revocation(&r1_path, rev.clone(), issued_ms.saturating_sub(1_000))
+            .unwrap();
+        assert!(rev_before_cert
+            .record_recovery(&r1_path, rec.clone(), issued_ms + 10_000)
+            .unwrap());
+        assert!(!rev_before_cert.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        let mut rev_after_cert = SuccessionStore::new();
+        let r2_path = dir.path().join("rev-after.bin");
+        assert!(rev_after_cert.record_commitment(&r2_path, c).unwrap());
+        rev_after_cert
+            .record_revocation(&r2_path, rev, issued_ms + 5_000)
+            .unwrap();
+        assert!(rev_after_cert
+            .record_recovery(&r2_path, rec, issued_ms + 10_000)
+            .unwrap());
+        assert!(rev_after_cert.is_owner_cert_allowed(&o1.user_id(), &cert));
+    }
+
+    #[test]
+    fn grace_rule_missing_cutoff_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (o1, o2) = (user(), user());
+        let a1 = agent();
+        let cert = AgentCertificate::issue(&o1, &a1).expect("cert");
+        let agent_hex = hex::encode(a1.agent_id().as_bytes());
+        let now_unix = cert.issued_at() + 1;
+        let future_ms = cert.issued_at().saturating_mul(1_000) + 60_000;
+
+        let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let link = UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
+
+        // Missing retired_at_ms on a retired key must fail closed.
+        let mut store = SuccessionStore::new();
+        let path = dir.path().join("missing-retired.bin");
+        assert!(store.record_commitment(&path, c.clone()).unwrap());
+        assert!(store.record_link(&path, link, future_ms).unwrap());
+        assert!(store.is_owner_cert_allowed(&o1.user_id(), &cert));
+        store.persisted.retired_at_ms.remove(&o1.user_id().0);
+        let reloaded = SuccessionStore::decode(&store.encode().unwrap()).unwrap();
+        assert!(!reloaded.is_new_owner_sig_allowed(&o1.user_id(), 0));
+        assert!(!reloaded.is_owner_cert_allowed(&o1.user_id(), &cert));
+        assert!(
+            !crate::owner_trust::certificate_chains_to_owner_with_succession(
+                &o1.user_id(),
+                &a1.agent_id(),
+                &cert,
+                false,
+                now_unix,
+                Some(&reloaded),
+            )
+        );
+        assert_eq!(
+            crate::groups::owner_cert::verify_cert_against_owner_with_succession(
+                &o1.user_id(),
+                &agent_hex,
+                &cert,
+                false,
+                now_unix,
+                Some(&reloaded),
+            ),
+            Err(crate::groups::owner_cert::OwnerCertFailure::OwnerRetiredOrRevoked)
+        );
+
+        // Missing retired_at_ms must also fail closed even when revoked_at_ms exists.
+        let rev = UserKeyRevocation::issue_self(&o1, 2, 200).unwrap();
+        let rec = UserKeyRecovery::issue(o1.public_key().as_bytes(), &o2, &c, 3, 300).unwrap();
+        let mut rev_rec = SuccessionStore::new();
+        let path2 = dir.path().join("missing-retired-with-revoked.bin");
+        assert!(rev_rec.record_commitment(&path2, c).unwrap());
+        rev_rec
+            .record_revocation(&path2, rev, future_ms - 10_000)
+            .unwrap();
+        assert!(rev_rec.record_recovery(&path2, rec, future_ms).unwrap());
+        assert!(rev_rec.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        let mut missing_retired = rev_rec.clone();
+        missing_retired
+            .persisted
+            .retired_at_ms
+            .remove(&o1.user_id().0);
+        assert!(!missing_retired.is_new_owner_sig_allowed(&o1.user_id(), 0));
+        assert!(!missing_retired.is_owner_cert_allowed(&o1.user_id(), &cert));
+
+        // Missing revoked_at_ms on a revoked-then-recovered key must also fail closed.
+        let mut missing_revoked = rev_rec;
+        missing_revoked
+            .persisted
+            .revoked_at_ms
+            .remove(&o1.user_id().0);
+        assert!(!missing_revoked.is_new_owner_sig_allowed(&o1.user_id(), 0));
+        assert!(!missing_revoked.is_owner_cert_allowed(&o1.user_id(), &cert));
     }
 }

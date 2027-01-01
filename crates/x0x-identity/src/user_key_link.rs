@@ -1,14 +1,10 @@
-//! Candidate signed user-key succession records and a pure trust
-//! carry-over resolver (issues #2478 and #2750).
+//! Signed user-key succession records and a pure trust carry-over resolver
+//! (issues #2478 and #2750).
 //!
-//! Status: local-only candidate encoding, not a wire format. #2478 is a
-//! planning issue whose wire design returns to David for sign-off before any
-//! protocol code, and the user-id-keyed stores it carries over (#2472
-//! per-human allow/block, #2477 PeerUser disclosure policy) are not on main
-//! yet. Nothing in the daemon, routes, gossip, owner sync or storage calls
-//! this module. It exists so the verification and carry-over rules can be
-//! reviewed and tested ahead of that sign-off; the byte layouts below are a
-//! proposal, not an agreed format.
+//! Used by the `x0x` daemon's persistent `SuccessionStore`
+//! (`user-succession.bin`), succession HTTP routes and CLI, read-time lineage
+//! stance carry-over for `#2472` per-human trust and `#2477` `PeerUser`
+//! disclosure policies, and `#2750` owner-certificate grace-rule admission.
 //!
 //! # Records
 //!
