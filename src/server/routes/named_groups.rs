@@ -9817,7 +9817,7 @@ fn restricts_store_delivery(policy: &x0x::groups::GroupPolicy) -> bool {
 /// direct-connection and gossip awaits.
 pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState) {
     let mut published = state.group_roster_gossip_lock.lock().await;
-    let rosters = {
+    let (rosters, any_held_back_without_hint) = {
         // The map write can precede an awaited disk save and be rolled back.
         // Serialize this snapshot with that transaction so SG never sees an
         // uncommitted admission or removal. Drop both guards before the
@@ -9870,15 +9870,26 @@ pub(in crate::server) async fn refresh_group_rosters_for_gossip(state: &AppState
         // ahead of its durable form, so any caller's refresh publishes the
         // hint last published for it, not its live roster. The first
         // refresh after the group commits publishes the new roster.
+        let mut any_held_back_without_hint = false;
         for (stable, roster) in &mut by_group {
             if group_recovery::is_held_back(state, stable) {
-                *roster = published.get(stable).cloned().flatten();
+                let hint = published.get(stable).cloned().flatten();
+                if roster.is_some() && hint.is_none() {
+                    any_held_back_without_hint = true;
+                }
+                *roster = hint;
             }
         }
         published.clone_from(&by_group);
-        by_group.into_values().flatten().collect()
+        (
+            by_group.into_values().flatten().collect::<Vec<_>>(),
+            any_held_back_without_hint,
+        )
     };
-    state.agent.replace_group_rosters_with_policy(rosters).await;
+    state
+        .agent
+        .replace_group_rosters_with_policy_and_held_back(rosters, any_held_back_without_hint)
+        .await;
 }
 
 /// Apply one shared-roster mutation as a persistence transaction.
@@ -36964,6 +36975,252 @@ async fn retain_withdrawn_group_tombstone(
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanupItem {
+    RosterDurability,
+    TreekemSnapshot,
+    RecoverySidecar,
+}
+
+impl CleanupItem {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::RosterDurability => "roster_durability",
+            Self::TreekemSnapshot => "treekem_snapshot",
+            Self::RecoverySidecar => "recovery_sidecar",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AbsenceCommit {
+    PreCommitFailed,
+    Committed,
+    CommittedPartialCleanup(Vec<CleanupItem>),
+}
+
+/// Atomically commits local absence for every alias of `stable_id` in one
+/// roster transaction, keeping the journal -> absence -> snapshot ordering.
+/// Caller holds the group's membership locks and no `named_groups` guard.
+async fn commit_local_group_absence_for_aliases(
+    state: &AppState,
+    stable_id: &str,
+    aliases: &HashSet<String>,
+    reason: &str,
+) -> AbsenceCommit {
+    let ordered_aliases: BTreeSet<&str> = aliases
+        .iter()
+        .map(String::as_str)
+        .filter(|alias| !alias.is_empty())
+        .collect();
+    let mut incomplete = Vec::new();
+    {
+        let _persistence_guard = state.named_groups_persistence_lock.lock().await;
+        if let Err(err) = group_recovery::refuse_roster_write_during_failed_swap(state, None).await
+        {
+            tracing::error!(
+                group_id = %LogHexId::group(stable_id),
+                reason = %reason,
+                error = %err,
+                "local forget refused before journal removal while a failed re-seat swap is pending"
+            );
+            return AbsenceCommit::PreCommitFailed;
+        }
+        if delete_fault_active(DeleteFault::PreAbsenceFsync)
+            || sync_treekem_dir_if_present(&state.treekem_dir).is_err()
+        {
+            tracing::error!(
+                dir = %state.treekem_dir.display(),
+                "treekem dir fsync failed before journal removal; aborting local forget"
+            );
+            return AbsenceCommit::PreCommitFailed;
+        }
+        for alias in &ordered_aliases {
+            if treekem_journal_path_for_drop_in_dir(&state.treekem_dir, alias).is_none() {
+                continue;
+            }
+            if let Err(err) = remove_group_journals_failing(&state.treekem_dir, alias, reason).await
+            {
+                tracing::error!(
+                    group_id = %LogHexId::group(alias),
+                    reason = %reason,
+                    error = %err,
+                    "journal removal failed; aborting local forget before persisting absence"
+                );
+                return AbsenceCommit::PreCommitFailed;
+            }
+        }
+        if sync_treekem_dir_if_present(&state.treekem_dir).is_err() {
+            tracing::error!(
+                dir = %state.treekem_dir.display(),
+                "treekem dir fsync failed after journal removal; aborting local forget"
+            );
+            return AbsenceCommit::PreCommitFailed;
+        }
+        if delete_fault_active(DeleteFault::CrashBeforeAbsence) {
+            return AbsenceCommit::PreCommitFailed;
+        }
+        let outcome = persist_named_groups_mutation_unlocked(state, |groups| {
+            let keys: Vec<String> = groups
+                .iter()
+                .filter(|(_, info)| info.stable_group_id() == stable_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            if keys.is_empty() {
+                return false;
+            }
+            for key in keys {
+                groups.remove(&key);
+            }
+            true
+        })
+        .await;
+        match outcome {
+            Ok(AtomicWriteOutcome::Durable) => {}
+            Ok(AtomicWriteOutcome::ReplacedNotDurable) => {
+                // Must call the `_unlocked` variant because `_persistence_guard`
+                // is already held here; the locking wrapper would self-deadlock.
+                if !confirm_named_groups_durability_unlocked(state).await {
+                    incomplete.push(CleanupItem::RosterDurability);
+                }
+            }
+            Ok(
+                AtomicWriteOutcome::NotReplaced | AtomicWriteOutcome::PreflightRefusedAfterRename,
+            )
+            | Err(_) => {
+                return AbsenceCommit::PreCommitFailed;
+            }
+        }
+    }
+
+    if delete_fault_active(DeleteFault::CrashAfterAbsence) {
+        return if incomplete.is_empty() {
+            AbsenceCommit::Committed
+        } else {
+            AbsenceCommit::CommittedPartialCleanup(incomplete)
+        };
+    }
+
+    let mut snapshot_failed = false;
+    let mut inject_snapshot_fail = delete_fault_active(DeleteFault::SnapshotCleanup);
+    for alias in &ordered_aliases {
+        if treekem_snapshot_path_for_drop_in_dir(&state.treekem_dir, alias).is_none() {
+            continue;
+        }
+        let inject = std::mem::take(&mut inject_snapshot_fail);
+        if let Err(err) =
+            remove_group_snapshot_failing(&state.treekem_dir, alias, reason, inject).await
+        {
+            tracing::error!(
+                group_id = %LogHexId::group(alias),
+                reason = %reason,
+                error = %err,
+                "snapshot cleanup failed after local forget commit; continuing cleanup"
+            );
+            snapshot_failed = true;
+        }
+    }
+    if sync_treekem_dir_if_present(&state.treekem_dir).is_err() {
+        tracing::error!(
+            dir = %state.treekem_dir.display(),
+            "treekem dir fsync failed after snapshot removal"
+        );
+        snapshot_failed = true;
+    }
+    if snapshot_failed {
+        incomplete.push(CleanupItem::TreekemSnapshot);
+    }
+
+    if incomplete.is_empty() {
+        AbsenceCommit::Committed
+    } else {
+        AbsenceCommit::CommittedPartialCleanup(incomplete)
+    }
+}
+
+fn collect_lock_aliases_for_stable(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    route_id: &str,
+    stable_id: &str,
+) -> BTreeSet<String> {
+    let mut aliases = BTreeSet::new();
+    if !route_id.is_empty() {
+        aliases.insert(route_id.to_string());
+    }
+    if !stable_id.is_empty() {
+        aliases.insert(stable_id.to_string());
+    }
+    for (key, info) in groups {
+        if info.stable_group_id() == stable_id {
+            if !key.is_empty() {
+                aliases.insert(key.clone());
+            }
+            if !info.mls_group_id.is_empty() {
+                aliases.insert(info.mls_group_id.clone());
+            }
+        }
+    }
+    aliases
+}
+
+fn aliases_claimed_by_other_stables(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    stable_id: &str,
+) -> HashSet<String> {
+    let mut other = HashSet::new();
+    for (key, info) in groups {
+        if info.stable_group_id() != stable_id {
+            other.insert(key.clone());
+            other.insert(info.stable_group_id().to_string());
+            other.insert(info.mls_group_id.clone());
+        }
+    }
+    other
+}
+
+#[cfg(test)]
+type ForgetAliasLockHookFn = Arc<dyn Fn(&AppState, &str, usize) + Send + Sync>;
+
+#[cfg(test)]
+static FORGET_ALIAS_LOCK_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<std::path::PathBuf, ForgetAliasLockHookFn>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(in crate::server) struct ForgetAliasLockHookGuard(std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for ForgetAliasLockHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut hooks) = FORGET_ALIAS_LOCK_HOOKS.lock() {
+            hooks.remove(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::server) fn set_forget_alias_lock_hook(
+    state: &AppState,
+    hook: ForgetAliasLockHookFn,
+) -> ForgetAliasLockHookGuard {
+    let key = state.named_groups_path.clone();
+    if let Ok(mut hooks) = FORGET_ALIAS_LOCK_HOOKS.lock() {
+        hooks.insert(key.clone(), hook);
+    }
+    ForgetAliasLockHookGuard(key)
+}
+
+#[cfg(test)]
+fn run_forget_alias_lock_hook(state: &AppState, route_id: &str, attempt: usize) {
+    let hook = FORGET_ALIAS_LOCK_HOOKS
+        .lock()
+        .ok()
+        .and_then(|hooks| hooks.get(&state.named_groups_path).cloned());
+    if let Some(hook) = hook {
+        hook(state, route_id, attempt);
+    }
+}
+
 async fn drop_local_named_group_state(
     state: &AppState,
     id: &str,
@@ -41562,7 +41819,8 @@ async fn withdraw_named_group_terminal(
     Ok(commit)
 }
 
-/// DELETE /groups/:id — leave a group.
+/// DELETE /groups/:id — leave a group, or forget it locally when not a member
+/// (durable API token only).
 pub(in crate::server) async fn leave_group(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<
@@ -41617,6 +41875,525 @@ pub(in crate::server) async fn leave_group(
     // TreeKEM helper below, which must NOT re-acquire it (single-level lock).
     let membership_lock = group_membership_lock(&state, &id).await;
     let _membership_guard = membership_lock.lock().await;
+    let initial_action = {
+        let groups = state.named_groups.read().await;
+        match group_access::classify_delete_group(&groups, &id, &local_agent_hex, &actor) {
+            group_access::DeleteGroupAction::Leave => None,
+            group_access::DeleteGroupAction::Refuse(resp) => Some(Err(resp)),
+            group_access::DeleteGroupAction::Forget => Some(Ok(())),
+        }
+    };
+    match initial_action {
+        Some(Err(resp)) => return resp,
+        Some(Ok(())) => {
+            drop(_membership_guard);
+            drop(membership_lock);
+            return forget_local_group(
+                &state,
+                &id,
+                &local_agent_hex,
+                &actor,
+                signing_kp,
+                now_ms,
+                excluded_stable,
+            )
+            .await;
+        }
+        None => {}
+    }
+
+    leave_group_active_locked(
+        &state,
+        id,
+        local_agent_hex,
+        signing_kp,
+        now_ms,
+        excluded_stable,
+        _membership_guard,
+    )
+    .await
+}
+
+fn forget_success_response(
+    route_name: &str,
+    pending_request_open: bool,
+    cleanup_incomplete: &[CleanupItem],
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut body = serde_json::json!({
+        "ok": true,
+        "left": route_name,
+        "local_only": true,
+        "forgotten": true,
+    });
+    if pending_request_open {
+        body["pending_request_open"] = serde_json::json!(true);
+    }
+    if !cleanup_incomplete.is_empty() {
+        let items: Vec<&'static str> = cleanup_incomplete.iter().map(|i| i.as_str()).collect();
+        body["cleanup_incomplete"] = serde_json::json!(items);
+    }
+    (StatusCode::OK, Json(body))
+}
+
+async fn forget_local_group(
+    state: &Arc<AppState>,
+    route_id: &str,
+    local_agent_hex: &str,
+    actor: &crate::server::rider_auth::ActorContext,
+    signing_kp: &x0x::identity::AgentKeypair,
+    now_ms: u64,
+    excluded_stable: Option<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    enum ForgetLockVerify {
+        Retry,
+        Leave,
+        Forget,
+        Return((StatusCode, Json<serde_json::Value>)),
+    }
+
+    let mut created_lock_keys: HashSet<String> = HashSet::new();
+
+    #[cfg(test)]
+    let mut attempt = 0usize;
+    for _ in 0..3usize {
+        let Some(stable_id) = ({
+            let groups = state.named_groups.read().await;
+            groups
+                .get(route_id)
+                .map(|info| info.stable_group_id().to_string())
+        }) else {
+            if !created_lock_keys.is_empty() {
+                prune_idle_group_membership_locks(state, &created_lock_keys).await;
+            }
+            return crate::server::not_found("group not found");
+        };
+
+        // Take raw entries from `group_membership_locks` directly so we lock
+        // `stable_id` and every other alias key without `group_membership_lock`
+        // remapping aliases back onto `stable_id` (which would self-contend on
+        // `try_lock_owned`).
+        let stable_lock = {
+            let mut locks = state.group_membership_locks.write().await;
+            if !locks.contains_key(&stable_id) {
+                created_lock_keys.insert(stable_id.clone());
+            }
+            Arc::clone(
+                locks
+                    .entry(stable_id.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let stable_guard = stable_lock.lock().await;
+
+        let target_aliases: BTreeSet<String> = {
+            let groups = state.named_groups.read().await;
+            let other_claimed = aliases_claimed_by_other_stables(&groups, &stable_id);
+            collect_lock_aliases_for_stable(&groups, route_id, &stable_id)
+                .into_iter()
+                .filter(|alias| !other_claimed.contains(alias))
+                .collect()
+        };
+
+        let other_alias_locks: Vec<(String, Arc<Mutex<()>>)> = {
+            let mut locks = state.group_membership_locks.write().await;
+            let mut entries = Vec::new();
+            for alias in &target_aliases {
+                if alias == &stable_id {
+                    continue;
+                }
+                if !locks.contains_key(alias) {
+                    created_lock_keys.insert(alias.clone());
+                }
+                let lock = Arc::clone(
+                    locks
+                        .entry(alias.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new(()))),
+                );
+                entries.push((alias.clone(), lock));
+            }
+            entries
+        };
+
+        let mut held_keys: HashSet<String> = HashSet::with_capacity(other_alias_locks.len() + 1);
+        held_keys.insert(stable_id.clone());
+        let mut extra_guards: Vec<tokio::sync::OwnedMutexGuard<()>> =
+            Vec::with_capacity(other_alias_locks.len());
+        let mut busy = false;
+        for (alias, lock) in other_alias_locks {
+            match lock.try_lock_owned() {
+                Ok(guard) => {
+                    held_keys.insert(alias);
+                    extra_guards.push(guard);
+                }
+                Err(_) => {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+        if busy {
+            drop(extra_guards);
+            drop(stable_guard);
+            drop(stable_lock);
+            if !created_lock_keys.is_empty() {
+                prune_idle_group_membership_locks(state, &created_lock_keys).await;
+            }
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group is busy with another operation; retry shortly",
+            );
+        }
+
+        #[cfg(test)]
+        {
+            run_forget_alias_lock_hook(state, route_id, attempt);
+            attempt += 1;
+        }
+
+        let verify = {
+            let groups = state.named_groups.read().await;
+            match groups.get(route_id) {
+                None => ForgetLockVerify::Return(crate::server::not_found("group not found")),
+                Some(route_info) => {
+                    let current_stable = route_info.stable_group_id();
+                    let other_claimed = aliases_claimed_by_other_stables(&groups, current_stable);
+                    let current_aliases =
+                        collect_lock_aliases_for_stable(&groups, route_id, current_stable);
+                    let covers_all = current_stable == stable_id
+                        && current_aliases
+                            .iter()
+                            .filter(|alias| !other_claimed.contains(*alias))
+                            .all(|alias| held_keys.contains(alias));
+                    if !covers_all {
+                        ForgetLockVerify::Retry
+                    } else {
+                        match group_access::classify_delete_group(
+                            &groups,
+                            route_id,
+                            local_agent_hex,
+                            actor,
+                        ) {
+                            group_access::DeleteGroupAction::Leave => ForgetLockVerify::Leave,
+                            group_access::DeleteGroupAction::Forget => ForgetLockVerify::Forget,
+                            group_access::DeleteGroupAction::Refuse(resp) => {
+                                ForgetLockVerify::Return(resp)
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match verify {
+            ForgetLockVerify::Retry => {
+                drop(extra_guards);
+                drop(stable_guard);
+                drop(stable_lock);
+                if !created_lock_keys.is_empty() {
+                    prune_idle_group_membership_locks(state, &created_lock_keys).await;
+                }
+                continue;
+            }
+            ForgetLockVerify::Leave => {
+                // Local seat became Active while locking; keep `stable_guard`
+                // and run the active-seat leave arm without dropping it.
+                drop(extra_guards);
+                let extra_created: Vec<String> = created_lock_keys
+                    .iter()
+                    .filter(|key| key.as_str() != stable_id.as_str())
+                    .cloned()
+                    .collect();
+                if !extra_created.is_empty() {
+                    prune_idle_group_membership_locks(state, &extra_created).await;
+                }
+                return leave_group_active_locked(
+                    state,
+                    route_id.to_string(),
+                    local_agent_hex.to_string(),
+                    signing_kp,
+                    now_ms,
+                    excluded_stable,
+                    stable_guard,
+                )
+                .await;
+            }
+            ForgetLockVerify::Return(resp) => {
+                drop(extra_guards);
+                drop(stable_guard);
+                drop(stable_lock);
+                if !created_lock_keys.is_empty() {
+                    prune_idle_group_membership_locks(state, &created_lock_keys).await;
+                }
+                return resp;
+            }
+            ForgetLockVerify::Forget => {}
+        }
+
+        let recovery_err = match group_recovery::forget_recovery_preflight(state, &stable_id).await
+        {
+            group_recovery::ForgetRecoveryPreflight::Ok => None,
+            group_recovery::ForgetRecoveryPreflight::NotRestored => Some(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group recovery state is still restoring; retry shortly",
+            )),
+            group_recovery::ForgetRecoveryPreflight::ReseatInProgress => {
+                Some(crate::server::api_error_with_reason(
+                    StatusCode::CONFLICT,
+                    "a re-seat of this group is in progress; retry when it ends",
+                    "reseat_in_progress",
+                ))
+            }
+            group_recovery::ForgetRecoveryPreflight::RecoveryStateUnreadable => {
+                Some(crate::server::api_error_with_reason(
+                    StatusCode::CONFLICT,
+                    "group recovery state is unreadable; cannot safely forget this Space",
+                    "recovery_state_unreadable",
+                ))
+            }
+            group_recovery::ForgetRecoveryPreflight::FailedSwap => Some(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "a failed re-seat swap is still resolving; retry shortly",
+            )),
+            group_recovery::ForgetRecoveryPreflight::HeldBack => Some(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "group state is held back pending persistence; retry shortly",
+            )),
+        };
+        if let Some(resp) = recovery_err {
+            drop(extra_guards);
+            drop(stable_guard);
+            drop(stable_lock);
+            if !created_lock_keys.is_empty() {
+                prune_idle_group_membership_locks(state, &created_lock_keys).await;
+            }
+            return resp;
+        }
+
+        let (
+            route_name,
+            last_state_revision,
+            stored_records,
+            captured_aliases,
+            pending_request_open,
+        ) = {
+            let groups = state.named_groups.read().await;
+            let Some(route_info) = groups.get(route_id) else {
+                drop(groups);
+                drop(extra_guards);
+                drop(stable_guard);
+                drop(stable_lock);
+                if !created_lock_keys.is_empty() {
+                    prune_idle_group_membership_locks(state, &created_lock_keys).await;
+                }
+                return crate::server::not_found("group not found");
+            };
+            let route_name = route_info.name.clone();
+            let stored_records: Vec<(String, x0x::groups::GroupInfo)> = groups
+                .iter()
+                .filter(|(_, info)| info.stable_group_id() == stable_id)
+                .map(|(key, info)| (key.clone(), info.clone()))
+                .collect();
+            let last_state_revision = stored_records
+                .iter()
+                .map(|(_, info)| info.state_revision)
+                .max()
+                .unwrap_or(route_info.state_revision);
+            let other_claimed = aliases_claimed_by_other_stables(&groups, &stable_id);
+            let captured_aliases: HashSet<String> =
+                collect_lock_aliases_for_stable(&groups, route_id, &stable_id)
+                    .into_iter()
+                    .filter(|alias| !other_claimed.contains(alias))
+                    .collect();
+
+            let has_pending_join_request = stored_records.iter().any(|(_, info)| {
+                info.join_requests.values().any(|req| {
+                    req.status == x0x::groups::JoinRequestStatus::Pending
+                        && req.requester_agent_id.eq_ignore_ascii_case(local_agent_hex)
+                })
+            });
+            let has_pending_seat = stored_records.iter().any(|(_, info)| {
+                info.members_v2
+                    .get(local_agent_hex)
+                    .is_some_and(|m| m.state == x0x::groups::GroupMemberState::Pending)
+            });
+            let has_join_attempt = {
+                let attempts = state
+                    .pending_join_attempts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                attempts.iter().any(|(key, entry)| {
+                    *key == join_result_key(&entry.invite_group_id, local_agent_hex)
+                        && captured_aliases.iter().any(|alias| {
+                            entry.local_group_key.eq_ignore_ascii_case(alias)
+                                || entry.invite_group_id.eq_ignore_ascii_case(alias)
+                        })
+                })
+            };
+            let has_pending_open_join = captured_aliases
+                .iter()
+                .any(|alias| lifecycle_events::has_pending_open_join_for_group(state, alias));
+            let pending_request_open = has_pending_join_request
+                || has_pending_seat
+                || has_join_attempt
+                || has_pending_open_join;
+
+            (
+                route_name,
+                last_state_revision,
+                stored_records,
+                captured_aliases,
+                pending_request_open,
+            )
+        };
+
+        let commit = commit_local_group_absence_for_aliases(
+            state,
+            &stable_id,
+            &captured_aliases,
+            "forget_local_group",
+        )
+        .await;
+        let mut cleanup_incomplete = match commit {
+            AbsenceCommit::PreCommitFailed => {
+                drop(extra_guards);
+                drop(stable_guard);
+                drop(stable_lock);
+                if !created_lock_keys.is_empty() {
+                    prune_idle_group_membership_locks(state, &created_lock_keys).await;
+                }
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "named-group state is not directory-durable",
+                );
+            }
+            AbsenceCommit::Committed => Vec::new(),
+            AbsenceCommit::CommittedPartialCleanup(items) => items,
+        };
+        let absence_confirmed_durable =
+            !cleanup_incomplete.contains(&CleanupItem::RosterDurability);
+
+        if delete_fault_active(DeleteFault::CrashAfterAbsence) {
+            drop(extra_guards);
+            drop(stable_guard);
+            drop(stable_lock);
+            prune_idle_group_membership_locks(state, captured_aliases.union(&created_lock_keys))
+                .await;
+            return forget_success_response(&route_name, pending_request_open, &cleanup_incomplete);
+        }
+
+        left_group_sweep::begin_group_leave_aliases(state, &captured_aliases);
+        for (key, info) in &stored_records {
+            retire_join_attempts_after_self_removal(
+                state,
+                key,
+                info.stable_group_id(),
+                &info.mls_group_id,
+                local_agent_hex,
+            )
+            .await;
+        }
+        {
+            let mut stubs = state
+                .pending_join_stubs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            stubs.retain(|key| !captured_aliases.contains(key));
+        }
+        {
+            let mut open_joins = state
+                .pending_open_joins
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            open_joins.retain(|(gid, _), _| !captured_aliases.contains(gid));
+        }
+        for alias in &captured_aliases {
+            lifecycle_events::cancel_join_tracking(state, alias);
+        }
+        retire_local_group_join_artifacts(state, &captured_aliases).await;
+        // Store topics are prefixed with the stable group id, not the route alias.
+        super::retire_group_kv_stores(state, &stable_id).await;
+        let _ = prune_treekem_cache_groups(state, &captured_aliases, "forget_local_group").await;
+        for (_, info) in &stored_records {
+            remove_directory_cache_entries_for_group_info(state, info).await;
+        }
+        {
+            let mut dir_cache = state.directory_cache.write().await;
+            for alias in &captured_aliases {
+                dir_cache.unpin_group_id(alias);
+            }
+        }
+        remove_cached_group_cards(state, captured_aliases.iter().map(String::as_str)).await;
+        {
+            let mut mls_groups = state.mls_groups.write().await;
+            for alias in &captured_aliases {
+                mls_groups.remove(alias);
+            }
+        }
+        save_mls_groups(state).await;
+        {
+            let mut treekem_groups = state.treekem_groups.write().await;
+            for alias in &captured_aliases {
+                treekem_groups.remove(alias);
+            }
+        }
+        {
+            let mut parked = state
+                .parked_role_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for alias in &captured_aliases {
+                parked.remove(alias);
+            }
+        }
+        for alias in &captured_aliases {
+            stop_named_group_metadata_listener(state, alias).await;
+        }
+        for alias in &captured_aliases {
+            listener_lifecycle::retire_unwanted_public_message_listener(state, alias).await;
+        }
+        if !group_recovery::forget_group_recovery(
+            state,
+            &stable_id,
+            &captured_aliases,
+            absence_confirmed_durable,
+        )
+        .await
+        {
+            cleanup_incomplete.push(CleanupItem::RecoverySidecar);
+        }
+        revocation_eviction::owner_recovery::clear_local_seat_excluded(state, &stable_id).await;
+        left_group_sweep::clear_left_group_caches(state, &captured_aliases).await;
+
+        drop(extra_guards);
+        drop(stable_guard);
+        drop(stable_lock);
+
+        refresh_group_rosters_for_gossip(state).await;
+        prune_idle_group_membership_locks(state, captured_aliases.union(&created_lock_keys)).await;
+        lifecycle_events::emit_group_forgotten(state, &stable_id, last_state_revision);
+
+        return forget_success_response(&route_name, pending_request_open, &cleanup_incomplete);
+    }
+
+    if !created_lock_keys.is_empty() {
+        prune_idle_group_membership_locks(state, &created_lock_keys).await;
+    }
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "group aliases changed concurrently; retry shortly",
+    )
+}
+
+async fn leave_group_active_locked(
+    state: &Arc<AppState>,
+    id: String,
+    local_agent_hex: String,
+    signing_kp: &x0x::identity::AgentKeypair,
+    now_ms: u64,
+    excluded_stable: Option<String>,
+    _membership_guard: MutexGuard<'_, ()>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let state = Arc::clone(state);
     // The exclusion's parent head, read under the membership lock but
     // before the `named_groups` read (no inner lock is taken while that read
     // guard is held).
@@ -41630,17 +42407,6 @@ pub(in crate::server) async fn leave_group(
     // #1166 S3: lookup 404 → withdrawn 409 → the ACTIVE-seat gate run
     // in the group-access core (`admit_self_leave`), under this lock
     // take.
-    //
-    // Issue #446 (review round 5): self-leave requires the caller to be
-    // an ACTIVE MEMBER. `leave_disposition` returns Proceed for a
-    // non-member (`remove_member` is a no-op on them), which previously
-    // let any session durably delete this daemon's view of a group it
-    // does not belong to (state authored, local group/cache/keys torn
-    // down). Membership — any active role — not admin: plain member
-    // self-leave is this surface's purpose (LastAdminBlocked /
-    // PendingJoinBlocked exist for exactly that flow), while the admin
-    // gate continues to guard the shared terminal-withdrawal flow
-    // (POST /groups/:id/state/withdraw).
     let info = match group_access::admit_self_leave(&groups, &id, &local_agent_hex) {
         Ok(info) => info,
         Err(resp) => return resp,
@@ -65690,6 +66456,7 @@ pub(in crate::server) mod tests {
     mod issue2508_invite_public_meta;
     mod issue2580_state_only_gap_catchup;
     mod issue2872_store_delivery;
+    mod issue2935_local_forget;
     mod issue2986_displaced_self_leave;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
@@ -72406,9 +73173,8 @@ pub(in crate::server) mod tests {
             "withdraw_group_state must reject a non-admin caller, body: {withdraw_body}"
         );
 
-        // The leave membership gate (review round 5): a caller who is
-        // NOT a member of the group cannot leave (= delete the local
-        // view of) it. Foreign-admin group with no local seat.
+        // Non-member DELETE /groups/:id: session token stays 403 (#446),
+        // durable API token forgets the Space locally (#2935).
         let foreign_admin_2 = crate::identity::AgentKeypair::generate()?;
         let foreign_only_id = "8e".repeat(32);
         let mut foreign_only = x0x::groups::GroupInfo::with_policy(
@@ -72425,6 +73191,31 @@ pub(in crate::server) mod tests {
             .write()
             .await
             .insert(foreign_only_id.clone(), foreign_only);
+        let session_leave = leave_group(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: false,
+            }),
+            Path(foreign_only_id.clone()),
+        )
+        .await
+        .into_response();
+        let (session_status, session_body) = response_json(session_leave).await?;
+        assert_eq!(
+            session_status,
+            StatusCode::FORBIDDEN,
+            "session token must still be refused on non-member DELETE, body: {session_body}"
+        );
+        assert_eq!(session_body["reason"], "durable_token_required");
+        assert!(
+            state
+                .named_groups
+                .read()
+                .await
+                .contains_key(&foreign_only_id),
+            "refused session leave must not have deleted the local group view"
+        );
+
         let leave = leave_group(
             State(Arc::clone(&state)),
             axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
@@ -72437,16 +73228,19 @@ pub(in crate::server) mod tests {
         let (leave_status, leave_body) = response_json(leave).await?;
         assert_eq!(
             leave_status,
-            StatusCode::FORBIDDEN,
-            "leave_group must reject a non-member caller (review round 5), body: {leave_body}"
+            StatusCode::OK,
+            "durable-token leave_group forgets a non-member Space locally (#2935), body: {leave_body}"
         );
+        assert_eq!(leave_body["forgotten"], true);
+        assert_eq!(leave_body["local_only"], true);
+        assert_eq!(leave_body["left"], "foreign only");
         assert!(
-            state
+            !state
                 .named_groups
                 .read()
                 .await
                 .contains_key(&foreign_only_id),
-            "the refused leave must not have deleted the local group view"
+            "local forget must remove the local group view"
         );
         // The rejected calls must not have mutated the roster.
         let groups = state.named_groups.read().await;

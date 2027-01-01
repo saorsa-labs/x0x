@@ -2078,6 +2078,155 @@ pub(super) fn held_back_outcome(
     }
 }
 
+pub(super) enum ForgetRecoveryPreflight {
+    Ok,
+    NotRestored,
+    ReseatInProgress,
+    RecoveryStateUnreadable,
+    FailedSwap,
+    HeldBack,
+}
+
+/// Recovery-state gate for local forget. Checks `is_restored()` before reading
+/// any in-memory sidecar maps so an unrestored empty map cannot mask an open
+/// on-disk journal.
+pub(super) async fn forget_recovery_preflight(
+    state: &AppState,
+    stable_id: &str,
+) -> ForgetRecoveryPreflight {
+    if !state.group_recovery.is_restored() {
+        return ForgetRecoveryPreflight::NotRestored;
+    }
+    {
+        let inner = state.group_recovery.inner.lock().await;
+        if inner
+            .sidecars
+            .get(stable_id)
+            .is_some_and(|body| body.reseat_journal.is_some())
+        {
+            return ForgetRecoveryPreflight::ReseatInProgress;
+        }
+        if inner.sidecar_status.contains_key(stable_id) {
+            return ForgetRecoveryPreflight::RecoveryStateUnreadable;
+        }
+        if !inner.failed_swaps.is_empty() {
+            return ForgetRecoveryPreflight::FailedSwap;
+        }
+    }
+    if is_held_back(state, stable_id) {
+        return ForgetRecoveryPreflight::HeldBack;
+    }
+    ForgetRecoveryPreflight::Ok
+}
+
+/// Clears recovery state for a locally forgotten group. Caller holds the
+/// group's membership locks and holds neither `named_groups` nor
+/// `named_groups_persistence_lock`. Returns `false` when on-disk recovery
+/// cleanup was skipped, failed, or refused due to an open re-seat journal.
+pub(super) async fn forget_group_recovery(
+    state: &AppState,
+    stable_id: &str,
+    aliases: &HashSet<String>,
+    absence_confirmed_durable: bool,
+) -> bool {
+    let runtime = &state.group_recovery;
+    let _writer = runtime.writer.lock().await;
+    {
+        let inner = runtime.inner.lock().await;
+        if inner
+            .sidecars
+            .get(stable_id)
+            .is_some_and(|body| body.reseat_journal.is_some())
+        {
+            tracing::error!(
+                group_id = %LogHexId::group(stable_id),
+                "forget_group_recovery: open re-seat journal observed under writer lock"
+            );
+            return false;
+        }
+    }
+
+    let dir = sidecar_dir(state);
+    let stem = sidecar_stem(stable_id);
+    let grecov = sidecar_path(state, stable_id);
+    let grevoke = revoke_marker_path(&dir, &stem);
+    let host_commit_open = super::revocation_eviction::host_commit_gate_open(state);
+    let allow_unlink = host_commit_open && absence_confirmed_durable;
+
+    let mut cleanup_ok = true;
+    if allow_unlink {
+        for path in [&grecov, &grevoke] {
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(
+                        group_id = %LogHexId::group(stable_id),
+                        path = %path.display(),
+                        %error,
+                        "forget_group_recovery: failed to remove recovery file"
+                    );
+                    cleanup_ok = false;
+                }
+            }
+        }
+        if let Err(error) = super::sync_treekem_dir_if_present(&dir) {
+            tracing::warn!(
+                group_id = %LogHexId::group(stable_id),
+                dir = %dir.display(),
+                %error,
+                "forget_group_recovery: failed to fsync recovery directory"
+            );
+            cleanup_ok = false;
+        }
+    } else {
+        let grecov_absent = matches!(tokio::fs::try_exists(&grecov).await, Ok(false));
+        let grevoke_absent = matches!(tokio::fs::try_exists(&grevoke).await, Ok(false));
+        if !grecov_absent || !grevoke_absent {
+            tracing::warn!(
+                group_id = %LogHexId::group(stable_id),
+                host_commit_open,
+                absence_confirmed_durable,
+                "forget_group_recovery: skipped sidecar unlink"
+            );
+            cleanup_ok = false;
+        }
+    }
+
+    {
+        let mut inner = runtime.inner.lock().await;
+        inner.sidecars.remove(stable_id);
+        inner.sidecar_status.remove(stable_id);
+        inner.subjects.remove(stable_id);
+        inner.recovery_lists.remove(stable_id);
+        inner
+            .reseat_bases
+            .retain(|(group, _), _| group != stable_id);
+        inner.join_carry.retain(|key, _| key.group != stable_id);
+        inner
+            .ata_cache
+            .retain(|(group, _, _), _| group != stable_id);
+        inner.revoke_pending.remove(stable_id);
+        inner.staging_live.remove(stable_id);
+        inner.recovery_cache.remove(stable_id);
+        for alias in aliases {
+            inner.recovery_cache.remove(alias);
+        }
+    }
+    runtime
+        .placeheld
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(stable_id);
+    runtime
+        .staging
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(stable_id);
+
+    cleanup_ok
+}
+
 /// #1570: `stable`'s group is placeheld and its authoritative record was
 /// not durable in the last legacy encode ([`legacy_store_view`]). Its
 /// legacy entry kept its last durable form, so a change to it made in that
@@ -5796,6 +5945,18 @@ async fn record_conflict_locked(
     conflict: AdminTerminalAttestation,
 ) {
     let stable = info.stable_group_id().to_string();
+    // Confirm the group is still stored before taking `writer` (lock order:
+    // `named_groups` -> `writer` -> `inner`; never read `named_groups` inside
+    // `update_sidecar_if`).
+    let still_stored = {
+        let groups = state.named_groups.read().await;
+        groups
+            .values()
+            .any(|stored| stored.stable_group_id() == stable)
+    };
+    if !still_stored {
+        return;
+    }
     let still_diverges = |body: &GroupRecoveryV1, candidate: &AdminTerminalAttestation| {
         body.active_ata.as_ref().is_some_and(|active| {
             active.conflicts_with(candidate) && active.signer_verified_on(info)
@@ -8983,6 +9144,16 @@ pub(in crate::server) async fn open_staging_journal_for_test(
     key: &str,
     original: &GroupInfo,
 ) -> anyhow::Result<bool> {
+    open_reseat_journal_in_phase_for_test(state, key, original, ReseatPhase::Staging).await
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn open_reseat_journal_in_phase_for_test(
+    state: &AppState,
+    key: &str,
+    original: &GroupInfo,
+    phase: ReseatPhase,
+) -> anyhow::Result<bool> {
     let keypair = state.agent.identity().agent_keypair();
     let local = local_hex(state);
     let authorisation = ReseatAuthorisation::sign(
@@ -9007,7 +9178,7 @@ pub(in crate::server) async fn open_staging_journal_for_test(
         authorisation,
         invite: String::new(),
         record_digest: ReseatJournalV1::digest_record(original).expect("digest"),
-        phase: ReseatPhase::Staging,
+        phase,
         live_key: key.to_string(),
         live_record,
         live_tree: None,
@@ -9019,6 +9190,238 @@ pub(in crate::server) async fn open_staging_journal_for_test(
         })
         .await,
     )
+}
+
+#[cfg(test)]
+pub(in crate::server) fn set_restored_for_test(state: &AppState, restored: bool) {
+    state.group_recovery.restored.send_replace(restored);
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn write_revoke_marker_for_test(
+    state: &AppState,
+    stable: &str,
+) -> bool {
+    let written = mark_revoke_pending(&sidecar_dir(state), &sidecar_stem(stable)).await;
+    if written {
+        state
+            .group_recovery
+            .inner
+            .lock()
+            .await
+            .revoke_pending
+            .insert(stable.to_string());
+    }
+    written
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn set_sidecar_unreadable_for_test(state: &AppState, stable: &str) {
+    let mut inner = state.group_recovery.inner.lock().await;
+    inner.sidecar_status.insert(
+        stable.to_string(),
+        SidecarFault::Unavailable {
+            file: s3::sidecar_file_name(stable),
+            cause: "simulated_io_error".to_string(),
+        },
+    );
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn set_failed_swap_for_test(state: &AppState, key: &str, failed: bool) {
+    if failed {
+        set_failed_swap(state, key, Some(FailedSwap::Forward)).await;
+    } else {
+        set_failed_swap(state, key, None).await;
+    }
+}
+
+#[cfg(test)]
+pub(in crate::server) fn set_held_back_for_test(state: &AppState, key: &str, info: &GroupInfo) {
+    let stable = info.stable_group_id().to_string();
+    let mut placeheld = state
+        .group_recovery
+        .placeheld
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    placeheld.insert(
+        stable,
+        Placeheld {
+            key: key.to_string(),
+            committed: LegacyForm::real(info),
+            encoded: None,
+            durable_digest: None,
+            authoritative_failed: true,
+            card_owed: false,
+            unplacehold_pending: false,
+            lost: false,
+            legacy_pending: false,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn insert_recovery_cache_for_test(
+    state: &AppState,
+    key: &str,
+    value: serde_json::Value,
+) {
+    state
+        .group_recovery
+        .inner
+        .lock()
+        .await
+        .recovery_cache
+        .insert(key.to_string(), value);
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn has_recovery_cache_for_test(state: &AppState, key: &str) -> bool {
+    state
+        .group_recovery
+        .inner
+        .lock()
+        .await
+        .recovery_cache
+        .contains_key(key)
+}
+
+#[cfg(test)]
+pub(in crate::server) fn sidecar_path_for_test(state: &AppState, stable: &str) -> PathBuf {
+    sidecar_path(state, stable)
+}
+
+#[cfg(test)]
+pub(in crate::server) fn revoke_marker_path_for_test(state: &AppState, stable: &str) -> PathBuf {
+    revoke_marker_path(&sidecar_dir(state), &sidecar_stem(stable))
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn has_sidecar_in_memory_for_test(
+    state: &AppState,
+    stable: &str,
+) -> bool {
+    let inner = state.group_recovery.inner.lock().await;
+    inner.sidecars.contains_key(stable)
+        || inner.sidecar_status.contains_key(stable)
+        || inner.subjects.contains_key(stable)
+        || inner.revoke_pending.contains(stable)
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn has_active_ata_in_memory_for_test(
+    state: &AppState,
+    stable: &str,
+) -> bool {
+    state
+        .group_recovery
+        .inner
+        .lock()
+        .await
+        .sidecars
+        .get(stable)
+        .is_some_and(|body| body.active_ata.is_some())
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn has_sidecar_conflict_in_memory_for_test(
+    state: &AppState,
+    stable: &str,
+) -> bool {
+    state
+        .group_recovery
+        .inner
+        .lock()
+        .await
+        .sidecars
+        .get(stable)
+        .is_some_and(|body| body.attestation_conflict.is_some())
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn reseat_journal_phase_in_memory_for_test(
+    state: &AppState,
+    stable: &str,
+) -> Option<ReseatPhase> {
+    state
+        .group_recovery
+        .inner
+        .lock()
+        .await
+        .sidecars
+        .get(stable)
+        .and_then(|body| body.reseat_journal.as_ref().map(|j| j.phase))
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn reseat_journal_phase_on_disk_for_test(
+    state: &AppState,
+    stable: &str,
+) -> anyhow::Result<Option<ReseatPhase>> {
+    let path = sidecar_path(state, stable);
+    let bytes = tokio::fs::read(&path).await?;
+    let body = s3::decode_sidecar(&bytes).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    Ok(body.reseat_journal.map(|j| j.phase))
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn seed_conflict_ata_pair_for_test(
+    state: &AppState,
+    info: &GroupInfo,
+    signer: &x0x::identity::AgentKeypair,
+) -> anyhow::Result<(AdminTerminalAttestation, AdminTerminalAttestation)> {
+    let ata = |next: &str| {
+        AdminTerminalAttestation::sign(
+            AtaFields {
+                group: info.stable_group_id().to_string(),
+                subject: local_hex(state),
+                attested_by: hex::encode(signer.agent_id().as_bytes()),
+                signer_public_key: hex::encode(signer.public_key().as_bytes()),
+                from_revision: info.state_revision,
+                from_state_hash: info.state_hash.clone(),
+                sequence: vec![next.to_string()],
+                segment_terminal_revision: info.state_revision + 1,
+                segment_terminal_epoch: None,
+                issued_at_ms: now_ms(),
+            },
+            signer,
+        )
+    };
+    let active = ata("a1")?;
+    let conflict = ata("b1")?;
+    let kept = active.clone();
+    assert!(
+        update_sidecar(state, info.stable_group_id(), move |body| {
+            body.active_ata = Some(kept);
+        })
+        .await
+    );
+    Ok((active, conflict))
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn call_record_conflict_for_test(
+    state: &AppState,
+    group_key: &str,
+    info: &GroupInfo,
+    conflict: AdminTerminalAttestation,
+) {
+    record_conflict(state, group_key, info, conflict).await;
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn call_arm_in_place_for_test(
+    state: &Arc<AppState>,
+    group_key: &str,
+    captured: &GroupInfo,
+    ata: AdminTerminalAttestation,
+) -> bool {
+    arm_in_place(state, group_key, captured, ata).await
+}
+
+#[cfg(test)]
+pub(in crate::server) async fn reload_sidecars_for_test(state: &AppState) {
+    load_sidecars(state).await;
 }
 
 /// Test only: record a §2 attestation conflict on `current`'s head, as

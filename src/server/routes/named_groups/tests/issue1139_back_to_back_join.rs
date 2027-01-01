@@ -2155,29 +2155,98 @@ async fn d39_a_not_member_restart_then_fresh_invite_recovers_keys() -> Result<()
     Ok(())
 }
 
-/// `x0x group leave <id>` (`DELETE /groups/:id`) stays refused for the
-/// non-member row: the #446 guard is unchanged.
 #[tokio::test]
-async fn d39_a_leave_stays_refused_for_a_not_member_row() -> Result<()> {
+async fn d39_a_leave_forgets_a_not_member_row_locally() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let s = build_back_to_back(dir.path()).await?;
     wa_stuck_not_member(&s).await?;
-    let response = leave_group(
-        State(Arc::clone(&s.j2)),
-        axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
-        Path(s.group_key.clone()),
+    s.j2.named_group_test_recorders
+        .publish_attempts
+        .lock()
+        .expect("publish attempt recorder")
+        .clear();
+    s.j2.named_group_test_recorders
+        .publish_bytes
+        .lock()
+        .expect("publish recorder")
+        .clear();
+    s.j2.named_group_test_recorders
+        .direct_deliveries
+        .lock()
+        .expect("direct delivery recorder")
+        .clear();
+
+    let (session_status, _session_body) = response_json(
+        leave_group(
+            State(Arc::clone(&s.j2)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: false,
+            }),
+            Path(s.group_key.clone()),
+        )
+        .await
+        .into_response(),
     )
-    .await
-    .into_response();
+    .await?;
     assert_eq!(
-        response.status(),
+        session_status,
         StatusCode::FORBIDDEN,
-        "#446: leave stays refused"
+        "session token stays refused on a not_member row"
     );
     assert_eq!(
         wa_state(&s.j2, &s.group_key).await,
         "not_member",
-        "the row is kept"
+        "refused session leave keeps the row"
+    );
+
+    let (status, body) = response_json(
+        leave_group(
+            State(Arc::clone(&s.j2)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Path(s.group_key.clone()),
+        )
+        .await
+        .into_response(),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "durable leave forgets locally: {body}"
+    );
+    assert_eq!(body["ok"], true, "body: {body}");
+    assert_eq!(body["local_only"], true, "body: {body}");
+    assert_eq!(body["forgotten"], true, "body: {body}");
+    assert_eq!(
+        wa_state(&s.j2, &s.group_key).await,
+        "no_row",
+        "local row removed"
+    );
+    assert!(
+        s.j2.named_group_test_recorders
+            .publish_attempts
+            .lock()
+            .expect("publish attempt recorder")
+            .is_empty(),
+        "local forget publishes nothing"
+    );
+    assert!(
+        s.j2.named_group_test_recorders
+            .publish_bytes
+            .lock()
+            .expect("publish recorder")
+            .is_empty(),
+        "local forget emits no publish bytes"
+    );
+    assert!(
+        s.j2.named_group_test_recorders
+            .direct_deliveries
+            .lock()
+            .expect("direct delivery recorder")
+            .is_empty(),
+        "local forget sends no direct deliveries"
     );
     Ok(())
 }

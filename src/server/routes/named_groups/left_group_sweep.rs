@@ -47,6 +47,18 @@ fn stored_group_ids(groups: &HashMap<String, x0x::groups::GroupInfo>) -> HashSet
         .collect()
 }
 
+/// Starts the sweep grace window for a pre-captured alias set without reading
+/// `named_groups`, for callers that run after the record is already gone.
+pub(super) fn begin_group_leave_aliases(state: &AppState, aliases: &HashSet<String>) {
+    let now = tokio::time::Instant::now();
+    let mut absent_since = state.left_group_clock.lock();
+    for alias in aliases {
+        if !alias.is_empty() {
+            absent_since.insert(alias.clone(), now);
+        }
+    }
+}
+
 /// Call before a leave removes the record of `id`: afterwards the record
 /// cannot name its aliases. The grace of each alias starts again here, so an
 /// earlier absence does not shorten it.
@@ -57,11 +69,7 @@ pub(super) async fn begin_group_leave(
 ) -> HashSet<String> {
     let groups = state.named_groups.live_read().await;
     let aliases = collect_same_stable_group_aliases(&groups, id, stable_group_id);
-    let now = tokio::time::Instant::now();
-    let mut absent_since = state.left_group_clock.lock();
-    for alias in &aliases {
-        absent_since.insert(alias.clone(), now);
-    }
+    begin_group_leave_aliases(state, &aliases);
     aliases
 }
 

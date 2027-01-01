@@ -1176,6 +1176,84 @@ pub(in crate::server) fn admit_self_leave<'a>(
     Ok(info)
 }
 
+pub(in crate::server) enum DeleteGroupAction {
+    Leave,
+    Forget,
+    Refuse((StatusCode, Json<serde_json::Value>)),
+}
+
+fn has_unknown_local_seat(info: &x0x::groups::GroupInfo, local_agent_hex: &str) -> bool {
+    info.members_v2.get(local_agent_hex).is_some_and(|m| {
+        m.state == x0x::groups::GroupMemberState::Unknown
+            || m.role == x0x::groups::GroupRole::Unknown
+    }) || (!info.withdrawn
+        && (x0x::groups::recovery::is_s3_placeholder(info) || info.downgrade_quarantined))
+}
+
+/// Classifies `DELETE /groups/:id` into active-seat leave, durable-token local
+/// forget, or refusal without mutating state.
+///
+/// Order is load-bearing: session tokens are rejected before inspecting sibling
+/// aliases or recovery state, and only the token refusal includes the word
+/// `"durable"` because the GUI matches on it.
+pub(in crate::server) fn classify_delete_group(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    route_id: &str,
+    local_agent_hex: &str,
+    actor: &ActorContext,
+) -> DeleteGroupAction {
+    let Some(info) = groups.get(route_id) else {
+        return DeleteGroupAction::Refuse(not_found("group not found"));
+    };
+    if let Some(resp) = reject_withdrawn_group(info) {
+        return DeleteGroupAction::Refuse(resp);
+    }
+    if info.caller_role(local_agent_hex).is_some() {
+        return DeleteGroupAction::Leave;
+    }
+    if !matches!(actor, ActorContext::Owner { durable: true }) {
+        return DeleteGroupAction::Refuse(api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            "forgetting a Space you are not a member of requires the durable API token",
+            "durable_token_required",
+        ));
+    }
+
+    let stable_id = info.stable_group_id();
+    let matching: Vec<&x0x::groups::GroupInfo> = groups
+        .values()
+        .filter(|rec| rec.stable_group_id() == stable_id)
+        .collect();
+
+    if matching
+        .iter()
+        .any(|rec| has_unknown_local_seat(rec, local_agent_hex))
+    {
+        return DeleteGroupAction::Refuse(api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            "local membership state cannot be determined safely",
+            "seat_state_unknown",
+        ));
+    }
+    if let Some(withdrawn) = matching.iter().find(|rec| rec.withdrawn) {
+        if let Some(resp) = reject_withdrawn_group(withdrawn) {
+            return DeleteGroupAction::Refuse(resp);
+        }
+    }
+    if matching
+        .iter()
+        .any(|rec| rec.caller_role(local_agent_hex).is_some())
+    {
+        return DeleteGroupAction::Refuse(api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            "local agent still holds an active seat under another group alias",
+            "active_seat_under_alias",
+        ));
+    }
+
+    DeleteGroupAction::Forget
+}
+
 /// Shared entry for display-name, request create and request cancel:
 /// raw-id lookup 404 → withdrawn 409. #1228's active seat (display-name)
 /// and owner-requester (cancel) gates run in the handlers after this.
@@ -3378,5 +3456,197 @@ mod tests {
         // gates (SignedPublic 400, ban 403, write policy, to_agent).
         let info = delegate_admission(&groups, "del", |_| None).expect("live group admitted");
         assert_eq!(info.stable_group_id(), "del");
+    }
+
+    #[test]
+    fn classify_delete_group_covers_state_matrix_and_alias_priority() {
+        use x0x::groups::{GroupMember, GroupMemberState, GroupRole};
+
+        let durable = ActorContext::Owner { durable: true };
+        let session = ActorContext::Owner { durable: false };
+        let local = "aa".repeat(32);
+        let foreign = x0x::identity::AgentId([0xbb; 32]);
+
+        let make_group = |key: &str, stable: &str| {
+            let mut g = x0x::groups::GroupInfo::new(
+                "space".to_string(),
+                String::new(),
+                foreign,
+                key.to_string(),
+            );
+            g.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
+                stable.to_string(),
+                hex::encode(foreign.as_bytes()),
+                g.created_at,
+                String::new(),
+            ));
+            g
+        };
+
+        // Missing -> 404
+        let empty = HashMap::new();
+        match classify_delete_group(&empty, "missing", &local, &durable) {
+            DeleteGroupAction::Refuse((status, _)) => assert_eq!(status, StatusCode::NOT_FOUND),
+            _ => panic!("missing group must 404"),
+        }
+
+        // Withdrawn route record -> 409
+        let mut groups = HashMap::new();
+        let mut w = make_group("g1", "stable-1");
+        w.withdrawn = true;
+        groups.insert("g1".to_string(), w);
+        match classify_delete_group(&groups, "g1", &local, &durable) {
+            DeleteGroupAction::Refuse((status, body)) => {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert!(body.0["error"].as_str().unwrap().contains("withdrawn"));
+            }
+            _ => panic!("withdrawn group must 409"),
+        }
+
+        // Active seat -> Leave regardless of token class
+        let mut groups = HashMap::new();
+        let mut active = make_group("g2", "stable-2");
+        active.members_v2.insert(
+            local.clone(),
+            GroupMember::new_member(local.clone(), None, None, 1),
+        );
+        groups.insert("g2".to_string(), active);
+        assert!(matches!(
+            classify_delete_group(&groups, "g2", &local, &session),
+            DeleteGroupAction::Leave
+        ));
+        assert!(matches!(
+            classify_delete_group(&groups, "g2", &local, &durable),
+            DeleteGroupAction::Leave
+        ));
+
+        // Absent, Removed, Banned, Pending with known role: durable -> Forget, session -> 403 durable_token_required
+        for state_opt in [
+            None,
+            Some(GroupMemberState::Removed),
+            Some(GroupMemberState::Banned),
+            Some(GroupMemberState::Pending),
+        ] {
+            let mut groups = HashMap::new();
+            let mut g = make_group("g3", "stable-3");
+            if let Some(st) = state_opt {
+                let mut m = GroupMember::new_member(local.clone(), None, None, 1);
+                m.state = st;
+                g.members_v2.insert(local.clone(), m);
+            }
+            groups.insert("g3".to_string(), g);
+            assert!(matches!(
+                classify_delete_group(&groups, "g3", &local, &durable),
+                DeleteGroupAction::Forget
+            ));
+            match classify_delete_group(&groups, "g3", &local, &session) {
+                DeleteGroupAction::Refuse((status, body)) => {
+                    assert_eq!(status, StatusCode::FORBIDDEN);
+                    assert_eq!(body.0["reason"], "durable_token_required");
+                    assert!(body.0["error"].as_str().unwrap().contains("durable"));
+                }
+                _ => panic!("session token must be refused for non-member state {state_opt:?}"),
+            }
+        }
+
+        // Unknown state, Active+Unknown role, Removed+Unknown role, lost S3 placeholder, non-withdrawn downgrade_quarantined -> 403 seat_state_unknown (without "durable")
+        for (label, mutator) in [
+            (
+                "state_unknown",
+                Box::new(|g: &mut x0x::groups::GroupInfo| {
+                    let mut m = GroupMember::new_member(local.clone(), None, None, 1);
+                    m.state = GroupMemberState::Unknown;
+                    g.members_v2.insert(local.clone(), m);
+                }) as Box<dyn Fn(&mut x0x::groups::GroupInfo)>,
+            ),
+            (
+                "active_unknown_role",
+                Box::new(|g: &mut x0x::groups::GroupInfo| {
+                    let mut m = GroupMember::new_member(local.clone(), None, None, 1);
+                    m.state = GroupMemberState::Active;
+                    m.role = GroupRole::Unknown;
+                    g.members_v2.insert(local.clone(), m);
+                }),
+            ),
+            (
+                "removed_unknown_role",
+                Box::new(|g: &mut x0x::groups::GroupInfo| {
+                    let mut m = GroupMember::new_member(local.clone(), None, None, 1);
+                    m.state = GroupMemberState::Removed;
+                    m.role = GroupRole::Unknown;
+                    g.members_v2.insert(local.clone(), m);
+                }),
+            ),
+            (
+                "s3_placeholder",
+                Box::new(|g: &mut x0x::groups::GroupInfo| {
+                    g.members_v2 = x0x::groups::recovery::placeholder_roster(g);
+                    g.commit_log.clear();
+                    g.join_requests.clear();
+                    g.shared_secret = None;
+                }),
+            ),
+            (
+                "downgrade_quarantined",
+                Box::new(|g: &mut x0x::groups::GroupInfo| {
+                    g.downgrade_quarantined = true;
+                }),
+            ),
+        ] {
+            let mut groups = HashMap::new();
+            let mut g = make_group("g4", "stable-4");
+            mutator(&mut g);
+            groups.insert("g4".to_string(), g);
+            match classify_delete_group(&groups, "g4", &local, &durable) {
+                DeleteGroupAction::Refuse((status, body)) => {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{label}");
+                    assert_eq!(body.0["reason"], "seat_state_unknown", "{label}");
+                    assert!(
+                        !body.0["error"].as_str().unwrap().contains("durable"),
+                        "{label}: non-token refusal must not contain 'durable'"
+                    );
+                }
+                _ => panic!("{label} must fail closed as seat_state_unknown"),
+            }
+        }
+
+        // Sibling priority: unknown > withdrawn > active
+        let mut groups = HashMap::new();
+        groups.insert("route".to_string(), make_group("route", "stable-5"));
+        let mut sib_active = make_group("sib-active", "stable-5");
+        sib_active.members_v2.insert(
+            local.clone(),
+            GroupMember::new_member(local.clone(), None, None, 1),
+        );
+        groups.insert("sib-active".to_string(), sib_active);
+        match classify_delete_group(&groups, "route", &local, &durable) {
+            DeleteGroupAction::Refuse((status, body)) => {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(body.0["reason"], "active_seat_under_alias");
+                assert!(!body.0["error"].as_str().unwrap().contains("durable"));
+            }
+            _ => panic!("active sibling must refuse"),
+        }
+
+        let mut sib_withdrawn = make_group("sib-withdrawn", "stable-5");
+        sib_withdrawn.withdrawn = true;
+        groups.insert("sib-withdrawn".to_string(), sib_withdrawn);
+        match classify_delete_group(&groups, "route", &local, &durable) {
+            DeleteGroupAction::Refuse((status, _)) => assert_eq!(status, StatusCode::CONFLICT),
+            _ => panic!("withdrawn sibling must beat active sibling"),
+        }
+
+        let mut sib_unknown = make_group("sib-unknown", "stable-5");
+        let mut m = GroupMember::new_member(local.clone(), None, None, 1);
+        m.role = GroupRole::Unknown;
+        sib_unknown.members_v2.insert(local.clone(), m);
+        groups.insert("sib-unknown".to_string(), sib_unknown);
+        match classify_delete_group(&groups, "route", &local, &durable) {
+            DeleteGroupAction::Refuse((status, body)) => {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(body.0["reason"], "seat_state_unknown");
+            }
+            _ => panic!("unknown sibling must beat withdrawn and active siblings"),
+        }
     }
 }
