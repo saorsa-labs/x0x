@@ -32040,6 +32040,7 @@ enum ReconnectOutcome {
     Exhausted,
     Superseded,
     Aborted,
+    Skipped,
 }
 
 impl ReconnectOutcome {
@@ -32049,6 +32050,7 @@ impl ReconnectOutcome {
             Self::Exhausted => "exhausted",
             Self::Superseded => "superseded",
             Self::Aborted => "aborted",
+            Self::Skipped => "skipped",
         }
     }
 }
@@ -32692,6 +32694,44 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
                 outcome_guard.would_skip = would_skip;
                 outcome_guard.same_owner = same_owner;
                 classified = true;
+                if would_skip {
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        peer_id_prefix = %prefix,
+                        class = gate.class.as_str(),
+                        "proactive reconnect skipped for non-partner peer",
+                    );
+                    early_outcome = Some(ReconnectOutcome::Skipped);
+                    break;
+                }
+            } else if outcome_guard.class == ReconnectPeerClass::Other && !network.is_isolated() {
+                let gate = classify_reconnect_peer(
+                    network.as_ref(),
+                    &classify,
+                    peer_id_bytes,
+                    dm::now_unix_ms(),
+                );
+                let isolated = network.is_isolated();
+                let would_skip = reconnect_would_skip(gate.class, isolated);
+                outcome_guard.apply_classification(&gate);
+                outcome_guard.isolated = Some(isolated);
+                outcome_guard.would_skip = would_skip;
+                if would_skip {
+                    if let Some(pubsub) = classify.pubsub.as_ref() {
+                        pubsub
+                            .reconnect_partners()
+                            .note_would_skip_agents(&gate.agent_ids);
+                    }
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        peer_id_prefix = %prefix,
+                        attempt,
+                        class = gate.class.as_str(),
+                        "proactive reconnect skipped after leaving isolation",
+                    );
+                    early_outcome = Some(ReconnectOutcome::Skipped);
+                    break;
+                }
             }
 
             // A repair may have claimed the backoff during the wait above.
@@ -33102,7 +33142,10 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
         // The online reconnector takes the peer over for that window. It
         // dials with its own backoff and does not start a new sequence here.
         let mut r1_eligible = false;
-        if !is_connected {
+        // Skip the failure cooldown when the gate skipped further redials:
+        // holding `active_reconnects` for 60 s would block peerless bootstrap
+        // if our remaining link drops.
+        if !is_connected && final_outcome != ReconnectOutcome::Skipped {
             task_dials_done.store(true, std::sync::atomic::Ordering::Release);
             r1_eligible = match r1_handoff.as_ref() {
                 Some(handoff) => handoff.is_r1_eligible(machine_id).await,
@@ -63169,7 +63212,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn redial_records_contact_and_stranger_outcomes_without_behaviour_change() {
+    async fn redial_skips_non_isolated_other_and_dials_unknown_and_contact() {
         let plane = "redial-contact-and-stranger-outcomes";
         network::sim::register(plane, &network::sim::SimFabric::new(25952));
         let dir = tempfile::tempdir().expect("tmpdir");
@@ -63187,25 +63230,28 @@ mod tests {
         let alice_addr = std::net::SocketAddr::from(([198, 18, 26, 1], 5483));
         let bob_addr = std::net::SocketAddr::from(([198, 18, 26, 2], 5483));
 
-        let stranger_exhausted = [0x9e; 32];
-        let stranger_superseded = carol.machine_id().0;
-        let stranger_aborted = [0x9d; 32];
+        let other_skipped = [0x9f; 32];
+        let other_skipped_agent = identity::AgentId([0x8f; 32]);
+        let unknown_exhausted = [0x9e; 32];
+        let unknown_superseded = carol.machine_id().0;
+        let unknown_aborted = [0x9d; 32];
         for id in [
             bob_id,
-            stranger_exhausted,
-            stranger_superseded,
-            stranger_aborted,
+            other_skipped,
+            unknown_exhausted,
+            unknown_superseded,
+            unknown_aborted,
         ] {
             RECONNECT_SEQUENCE_OUTCOMES
                 .lock()
                 .expect("outcomes")
                 .remove(&id);
+            RECONNECT_PHASE1_DIALS.lock().expect("phase1").remove(&id);
             RECONNECT_PHASE2_DIALS.lock().expect("phase2").remove(&id);
         }
 
-        let wait_record = |id: [u8; 32], secs: u64| async move {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
-            loop {
+        let wait_record = |id: [u8; 32], ticks: usize| async move {
+            for _ in 0..ticks {
                 let rec = RECONNECT_SEQUENCE_OUTCOMES
                     .lock()
                     .expect("outcomes")
@@ -63215,16 +63261,12 @@ mod tests {
                 if !rec.is_empty() {
                     return rec;
                 }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for outcome"
-                );
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
+            panic!("timed out waiting for outcome");
         };
         let wait_dial1 = |id: [u8; 32]| async move {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
+            for _ in 0..200 {
                 if RECONNECT_PHASE2_DIALS
                     .lock()
                     .expect("phase2")
@@ -63235,12 +63277,13 @@ mod tests {
                 {
                     return;
                 }
-                assert!(tokio::time::Instant::now() < deadline);
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
+            panic!("timed out waiting for first dial");
         };
 
         alice.start_network_event_listener();
+        tokio::task::yield_now().await;
         alice.replace_group_rosters_for_gossip(Vec::new()).await;
         alice
             .contact_store
@@ -63254,22 +63297,15 @@ mod tests {
                 bob.agent_id(),
                 test_discovered_agent(bob.agent_id(), bob.machine_id(), vec![bob_addr], now_secs),
             );
-            for (agent_byte, peer_bytes) in [
-                (0x8e, stranger_exhausted),
-                (0x8c, stranger_superseded),
-                (0x8d, stranger_aborted),
-            ] {
-                let aid = identity::AgentId([agent_byte; 32]);
-                ids.insert(
-                    aid,
-                    test_discovered_agent(
-                        aid,
-                        identity::MachineId(peer_bytes),
-                        Vec::new(),
-                        now_secs,
-                    ),
-                );
-            }
+            ids.insert(
+                other_skipped_agent,
+                test_discovered_agent(
+                    other_skipped_agent,
+                    identity::MachineId(other_skipped),
+                    Vec::new(),
+                    now_secs,
+                ),
+            );
         }
 
         alice_net.connect_addr(bob_addr).await.expect("connect bob");
@@ -63281,13 +63317,15 @@ mod tests {
             .disconnect(&alice_peer)
             .await
             .expect("bob disconnect");
-        let drop_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while alice_net.is_connected(&bob_peer).await {
-            assert!(tokio::time::Instant::now() < drop_deadline);
+        for _ in 0..500 {
+            if !alice_net.is_connected(&bob_peer).await {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(!alice_net.is_connected(&bob_peer).await);
 
-        let bob_records = wait_record(bob_id, 30).await;
+        let bob_records = wait_record(bob_id, 1200).await;
         assert!(alice_net.is_connected(&bob_peer).await);
         assert_eq!(bob_records.len(), 1);
         assert_eq!(bob_records[0].class, ReconnectPeerClass::Contact);
@@ -63310,51 +63348,112 @@ mod tests {
             });
         };
 
-        emit_disconnect(stranger_exhausted);
-        let exhausted = wait_record(stranger_exhausted, 60).await;
+        // Non-isolated Other peer is skipped with 0 dials and releases active_reconnects immediately.
+        let diag_before = alice
+            .reconnect_diagnostics()
+            .snapshot()
+            .bounded_redial
+            .attempts;
+        emit_disconnect(other_skipped);
+        let skipped = wait_record(other_skipped, 200).await;
         assert_eq!(
-            exhausted,
+            skipped,
             vec![ReconnectSequenceRecord {
                 class: ReconnectPeerClass::Other,
                 unknown_reason: None,
                 isolated: Some(false),
                 would_skip: true,
+                outcome: ReconnectOutcome::Skipped,
+                dials: 0,
+            }]
+        );
+        assert_eq!(
+            RECONNECT_PHASE1_DIALS
+                .lock()
+                .expect("phase1")
+                .get(&other_skipped)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            RECONNECT_PHASE2_DIALS
+                .lock()
+                .expect("phase2")
+                .get(&other_skipped)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            alice
+                .reconnect_diagnostics()
+                .snapshot()
+                .bounded_redial
+                .attempts,
+            diag_before
+        );
+        assert!(alice
+            .pubsub()
+            .expect("alice pubsub")
+            .reconnect_partners()
+            .has_would_skip_agent_for_test(&other_skipped_agent));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !alice
+                .active_reconnects
+                .lock()
+                .expect("active_reconnects")
+                .contains_key(&other_skipped),
+            "skipped Other peer must not hold the 60 s failure cooldown slot"
+        );
+
+        // Unknown peers (no identity row) still dial even when the node is not isolated.
+        emit_disconnect(unknown_exhausted);
+        let exhausted = wait_record(unknown_exhausted, 2400).await;
+        assert_eq!(
+            exhausted,
+            vec![ReconnectSequenceRecord {
+                class: ReconnectPeerClass::Unknown,
+                unknown_reason: Some(ReconnectUnknownReason::NoIdentity),
+                isolated: Some(false),
+                would_skip: false,
                 outcome: ReconnectOutcome::Exhausted,
                 dials: RECONNECT_BACKOFF_DELAYS.len() as u32,
             }]
         );
-        emit_connected(stranger_exhausted);
+        emit_connected(unknown_exhausted);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(wait_record(stranger_exhausted, 1).await.len(), 1);
+        assert_eq!(wait_record(unknown_exhausted, 40).await.len(), 1);
 
-        emit_disconnect(stranger_superseded);
-        wait_dial1(stranger_superseded).await;
+        emit_disconnect(unknown_superseded);
+        wait_dial1(unknown_superseded).await;
         carol_net
             .connect_addr(alice_addr)
             .await
             .expect("carol connect alice");
         assert_eq!(
-            wait_record(stranger_superseded, 5).await,
+            wait_record(unknown_superseded, 200).await,
             vec![ReconnectSequenceRecord {
-                class: ReconnectPeerClass::Other,
-                unknown_reason: None,
+                class: ReconnectPeerClass::Unknown,
+                unknown_reason: Some(ReconnectUnknownReason::NoIdentity),
                 isolated: Some(false),
-                would_skip: true,
+                would_skip: false,
                 outcome: ReconnectOutcome::Superseded,
                 dials: 1,
             }]
         );
 
-        emit_disconnect(stranger_aborted);
-        wait_dial1(stranger_aborted).await;
+        emit_disconnect(unknown_aborted);
+        wait_dial1(unknown_aborted).await;
         alice.shutdown_token.cancel();
         assert_eq!(
-            wait_record(stranger_aborted, 5).await,
+            wait_record(unknown_aborted, 200).await,
             vec![ReconnectSequenceRecord {
-                class: ReconnectPeerClass::Other,
-                unknown_reason: None,
+                class: ReconnectPeerClass::Unknown,
+                unknown_reason: Some(ReconnectUnknownReason::NoIdentity),
                 isolated: Some(false),
-                would_skip: true,
+                would_skip: false,
                 outcome: ReconnectOutcome::Aborted,
                 dials: 1,
             }]
@@ -63363,6 +63462,318 @@ mod tests {
         let _ = alice.shutdown().await;
         let _ = bob.shutdown().await;
         let _ = carol.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_isolated_other_dials_and_stops_once_no_longer_isolated() {
+        let plane = "redial-isolated-other-gate";
+        network::sim::register(plane, &network::sim::SimFabric::new(25960));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 29, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 29, 2, empty).await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let bob_addr = std::net::SocketAddr::from(([198, 18, 29, 2], 5483));
+
+        let other_isolated = [0x91; 32];
+        let other_leaves_isolation = [0x92; 32];
+        let other_leaves_agent = identity::AgentId([0x82; 32]);
+        for id in [other_isolated, other_leaves_isolation] {
+            RECONNECT_SEQUENCE_OUTCOMES
+                .lock()
+                .expect("outcomes")
+                .remove(&id);
+            RECONNECT_PHASE2_DIALS.lock().expect("phase2").remove(&id);
+        }
+
+        alice.start_network_event_listener();
+        tokio::task::yield_now().await;
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
+        {
+            let now_secs = Agent::unix_timestamp_secs();
+            let mut ids = alice.identity_discovery_cache.write().await;
+            for (agent_id, peer_bytes) in [
+                (identity::AgentId([0x81; 32]), other_isolated),
+                (other_leaves_agent, other_leaves_isolation),
+            ] {
+                ids.insert(
+                    agent_id,
+                    test_discovered_agent(
+                        agent_id,
+                        identity::MachineId(peer_bytes),
+                        Vec::new(),
+                        now_secs,
+                    ),
+                );
+            }
+        }
+        assert!(alice_net.is_isolated());
+
+        // While isolated, an Other peer still dials the full backoff ladder.
+        alice_net.emit_event(network::NetworkEvent::PeerDisconnected {
+            peer_id: other_isolated,
+            reason: network::DisconnectReason::Transport,
+        });
+        let mut isolated_records = Vec::new();
+        for _ in 0..2400 {
+            isolated_records = RECONNECT_SEQUENCE_OUTCOMES
+                .lock()
+                .expect("outcomes")
+                .get(&other_isolated)
+                .cloned()
+                .unwrap_or_default();
+            if !isolated_records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            isolated_records,
+            vec![ReconnectSequenceRecord {
+                class: ReconnectPeerClass::Other,
+                unknown_reason: None,
+                isolated: Some(true),
+                would_skip: false,
+                outcome: ReconnectOutcome::Exhausted,
+                dials: RECONNECT_BACKOFF_DELAYS.len() as u32,
+            }]
+        );
+
+        // If the node starts isolated (attempt 0 dials) and then connects to
+        // another peer before attempt 1, the remaining dials are skipped.
+        alice_net.emit_event(network::NetworkEvent::PeerDisconnected {
+            peer_id: other_leaves_isolation,
+            reason: network::DisconnectReason::Transport,
+        });
+        for _ in 0..200 {
+            if RECONNECT_PHASE2_DIALS
+                .lock()
+                .expect("phase2")
+                .get(&other_leaves_isolation)
+                .copied()
+                .unwrap_or(0)
+                >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            RECONNECT_PHASE2_DIALS
+                .lock()
+                .expect("phase2")
+                .get(&other_leaves_isolation)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+
+        alice_net.connect_addr(bob_addr).await.expect("connect bob");
+        await_quiesced_connection(&alice_net, &bob_peer, std::time::Duration::from_millis(200))
+            .await;
+        assert!(!alice_net.is_isolated());
+
+        let mut stopped_records = Vec::new();
+        for _ in 0..400 {
+            stopped_records = RECONNECT_SEQUENCE_OUTCOMES
+                .lock()
+                .expect("outcomes")
+                .get(&other_leaves_isolation)
+                .cloned()
+                .unwrap_or_default();
+            if !stopped_records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            stopped_records,
+            vec![ReconnectSequenceRecord {
+                class: ReconnectPeerClass::Other,
+                unknown_reason: None,
+                isolated: Some(false),
+                would_skip: true,
+                outcome: ReconnectOutcome::Skipped,
+                dials: 1,
+            }]
+        );
+        assert!(alice
+            .pubsub()
+            .expect("alice pubsub")
+            .reconnect_partners()
+            .has_would_skip_agent_for_test(&other_leaves_agent));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !alice
+                .active_reconnects
+                .lock()
+                .expect("active_reconnects")
+                .contains_key(&other_leaves_isolation),
+            "peer skipped after leaving isolation must release active_reconnects immediately"
+        );
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_group_partner_and_join_seed_recover_when_not_isolated() {
+        let plane = "redial-group-and-seed-not-isolated";
+        network::sim::register(plane, &network::sim::SimFabric::new(25961));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let seed_addr: std::net::SocketAddr = "198.18.30.4:5483".parse().expect("seed addr");
+        let alice = build_redial_sim_agent_with_bootstrap(
+            dir.path(),
+            "alice",
+            plane,
+            30,
+            1,
+            empty.clone(),
+            vec![seed_addr],
+        )
+        .await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 30, 2, empty.clone()).await;
+        let charlie =
+            build_redial_sim_agent(dir.path(), "charlie", plane, 30, 3, empty.clone()).await;
+        let seed = build_redial_sim_agent(dir.path(), "seed", plane, 30, 4, empty).await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_net = bob.network().expect("bob net").clone();
+        let seed_net = seed.network().expect("seed net").clone();
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let charlie_peer = ant_quic::PeerId(charlie.machine_id().0);
+        let seed_peer = ant_quic::PeerId(seed.machine_id().0);
+        let bob_addr = std::net::SocketAddr::from(([198, 18, 30, 2], 5483));
+        let charlie_addr = std::net::SocketAddr::from(([198, 18, 30, 3], 5483));
+
+        for id in [bob.machine_id().0, seed.machine_id().0] {
+            RECONNECT_SEQUENCE_OUTCOMES
+                .lock()
+                .expect("outcomes")
+                .remove(&id);
+        }
+
+        alice.start_network_event_listener();
+        alice
+            .replace_group_rosters_for_gossip(vec![(
+                "grp-redial".to_string(),
+                "meta-redial".to_string(),
+                vec![bob.agent_id()],
+            )])
+            .await;
+        {
+            let now_secs = Agent::unix_timestamp_secs();
+            let mut ids = alice.identity_discovery_cache.write().await;
+            ids.insert(
+                bob.agent_id(),
+                test_discovered_agent(bob.agent_id(), bob.machine_id(), vec![bob_addr], now_secs),
+            );
+            ids.insert(
+                seed.agent_id(),
+                test_discovered_agent(
+                    seed.agent_id(),
+                    seed.machine_id(),
+                    vec![seed_addr],
+                    now_secs,
+                ),
+            );
+        }
+
+        // Charlie keeps Alice non-isolated throughout.
+        alice_net
+            .connect_addr(charlie_addr)
+            .await
+            .expect("connect charlie");
+        await_quiesced_connection(
+            &alice_net,
+            &charlie_peer,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        alice_net.connect_addr(bob_addr).await.expect("connect bob");
+        await_quiesced_connection(&alice_net, &bob_peer, std::time::Duration::from_millis(200))
+            .await;
+        alice_net
+            .connect_addr(seed_addr)
+            .await
+            .expect("connect seed");
+        await_quiesced_connection(
+            &alice_net,
+            &seed_peer,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+
+        // Drop group partner Bob while Charlie stays connected -> dials and recovers.
+        bob_net
+            .disconnect(&alice_peer)
+            .await
+            .expect("bob disconnect");
+        for _ in 0..200 {
+            if !alice_net.is_connected(&bob_peer).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut bob_records = Vec::new();
+        for _ in 0..400 {
+            bob_records = RECONNECT_SEQUENCE_OUTCOMES
+                .lock()
+                .expect("outcomes")
+                .get(&bob.machine_id().0)
+                .cloned()
+                .unwrap_or_default();
+            if !bob_records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(bob_records.len(), 1);
+        assert_eq!(bob_records[0].class, ReconnectPeerClass::GroupPartner);
+        assert_eq!(bob_records[0].isolated, Some(false));
+        assert!(!bob_records[0].would_skip);
+        assert!(bob_records[0].dials >= 1);
+        assert!(alice_net.is_connected(&bob_peer).await);
+
+        // Drop address-matched bootstrap seed while Charlie stays connected -> dials and recovers.
+        seed_net
+            .disconnect(&alice_peer)
+            .await
+            .expect("seed disconnect");
+        for _ in 0..200 {
+            if !alice_net.is_connected(&seed_peer).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mut seed_records = Vec::new();
+        for _ in 0..400 {
+            seed_records = RECONNECT_SEQUENCE_OUTCOMES
+                .lock()
+                .expect("outcomes")
+                .get(&seed.machine_id().0)
+                .cloned()
+                .unwrap_or_default();
+            if !seed_records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(seed_records.len(), 1);
+        assert_eq!(seed_records[0].class, ReconnectPeerClass::JoinSeed);
+        assert_eq!(seed_records[0].isolated, Some(false));
+        assert!(!seed_records[0].would_skip);
+        assert!(seed_records[0].dials >= 1);
+        assert!(alice_net.is_connected(&seed_peer).await);
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+        let _ = charlie.shutdown().await;
+        let _ = seed.shutdown().await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -63390,6 +63801,7 @@ mod tests {
             .remove(&bob_id);
 
         alice.start_network_event_listener();
+        tokio::task::yield_now().await;
         alice.replace_group_rosters_for_gossip(Vec::new()).await;
         alice.identity_discovery_cache.write().await.insert(
             bob.agent_id(),
@@ -64120,6 +64532,7 @@ mod tests {
             .remove(&carol_id);
 
         alice.start_network_event_listener();
+        tokio::task::yield_now().await;
         alice.replace_group_rosters_for_gossip(Vec::new()).await;
         alice.identity_discovery_cache.write().await.insert(
             carol.agent_id(),
