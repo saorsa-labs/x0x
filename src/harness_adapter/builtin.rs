@@ -218,8 +218,9 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     // Lockdown: grok.help:102-105 (--permission-mode dontAsk), grok.help:37 (--disable-web-search),
     // grok.help:82 (--no-subagents), grok.help:40 (--disallowed-tools), grok.help:34 (--deny),
     // grok.help:67 (--max-turns), grok.help:99 (-p); plus workdir .grok/config.toml.
-    // Cross-owner refused: a live probe of 1.0.3 with `--tools ""` still offered the model `write`,
-    // `monitor`, `use_tool` and others, and expanded an `@/abs/path` mention into the prompt.
+    // Cross-owner refused: live probes of 1.0.3 and 1.0.122 with `--tools ""` (and `--verbatim`
+    // in 1.0.122) still offered built-in tools (15 in 1.0.3; 24 in 1.0.122, including
+    // `run_terminal_command`, `read_file`, `write`) and expanded `@/abs/path` mentions.
     BuiltinProfile {
         name: "grok",
         bin: "grok",
@@ -260,7 +261,8 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     // Live probe (agy 1.6.5, macOS, no TTY): --sandbox (agy.help:31) still allowed run_command
     // and write_file (inside and outside cwd); --mode plan (agy.help:16) warned it has no effect
     // with --disable-slash-commands, and without it auto-denied command permissions without hanging
-    // (exit 0). Cross-owner refused: no tool-disable or no-session-persistence flag in agy --help.
+    // (exit 0). Cross-owner refused: no tool-disable or no-session-persistence flag in agy --help
+    // (re-checked on 1.6.7).
     BuiltinProfile {
         name: "agy",
         bin: "agy",
@@ -403,7 +405,14 @@ pub(crate) static BUILTIN_PROFILES: &[BuiltinProfile] = &[
     // codex-exec.help:81 (--skip-git-repo-check), codex-exec.help:84 (--ephemeral),
     // codex-exec.help:96-100 (--color never), codex-exec.help:105 (--output-last-message),
     // codex-exec.help:13-16 (stdin '-').
-    // Cross-owner refused: no flag turns tools off, and --sandbox read-only can read host files.
+    // Cross-owner refused: live probe of 0.159.2 with `--strict-config --ignore-user-config
+    // --ignore-rules --ephemeral`, `-c agents.enabled=false`, and `--disable` on all tool features
+    // still injected `additional_tools` inside `input` (`functions.{exec,wait,request_user_input_async}`)
+    // on the default model (`gpt-6.1-sol`) and top-level `apply_patch` on `gpt-5.5`; `apply_patch`
+    // oracle-probes host files outside `temp_cwd` before failing the read-only write check. Only
+    // uncatalogued fallback models (e.g. `gpt-5.4`) dropped tools. `--ignore-user-config` also does
+    // not override `/etc/codex/{config,managed_config,requirements}.toml` or `com.openai.codex`
+    // managed preferences.
     BuiltinProfile {
         name: "codex",
         bin: "codex",

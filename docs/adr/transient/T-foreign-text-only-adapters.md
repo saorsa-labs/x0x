@@ -57,3 +57,13 @@ In `BUILTIN_PROFILES` (`src/harness_adapter/builtin.rs`), only `claude` previous
 ## Amendment (24 Dec 2026): `omp` opt-in
 
 By David's ruling on #2795, `omp` (`19.6.1`) gets a version-pinned text-only spec, but new `omp` enrols stay `allow_foreign_wake: false` / `off`. This replaces the `omp` entry in Decision 4 and the adapter list in Decision 6. The `@/abs/path` finding still holds: x0x escapes `@`, and other `omp` prompt syntax is unchecked, so the owner must opt in. `HOME` is not isolated for `omp`, because it reads its login from `HOME/.omp`. The defaults of `claude` and `pi` do not change.
+
+## Amendment (1 Jan 2027): #2382 live re-audit of remaining CLIs
+
+A live re-audit against locally installed versions confirmed that all remaining built-in adapters (`codex` `0.159.2`, `grok` `1.0.122`, `agy` `1.6.7`, `gemini` `0.46.0`, `droid` `0.53.0`, `cursor` `3.25.6`, and unverified `amp`) still lack verifiable tool-free cross-owner flags and remain fail-closed (`foreign_text_only: None`):
+
+- `codex` (`0.159.2`): even with `--sandbox read-only --strict-config --ignore-user-config --ignore-rules --ephemeral`, `-c agents.enabled=false`, and `--disable` on all tool features, the default model (`gpt-6.1-sol`) still injects `additional_tools` inside `input` (`functions.{exec, wait, request_user_input_async}`; without `-c agents.enabled=false`, `collaboration.{spawn_agent, ...}` is also active), and `gpt-5.5` still offers top-level `apply_patch`. `apply_patch` oracle-probes host files outside `temp_cwd` before failing the read-only write check. Only uncatalogued fallback models (e.g. `gpt-5.4`, which falls back with `Model metadata for 'gpt-5.4' not found`) dropped tools. `--ignore-user-config` also does not override `/etc/codex/{config,managed_config,requirements}.toml` or macOS `com.openai.codex` managed preferences, and the default `openai` provider only honours `CODEX_API_KEY` (not `OPENAI_API_KEY`).
+- `grok` (`1.0.122`): `--tools "" --disable-web-search --no-subagents --no-memory --no-plan --verbatim --permission-mode dontAsk --max-turns 1` still offered 24 tools (`run_terminal_command`, `read_file`, `search_replace`, `write`, etc.), expanded `@/abs/path` canary files into the prompt even with `--verbatim`, and leaked `~/.grok/AGENTS.md`.
+- `agy` (`1.6.7`): `--help` flags unchanged from `1.6.5` (no `--no-tools` or no-session-persistence flag).
+- `cursor` (`3.25.6`): `cursor` is the Electron IDE wrapper; `cursor agent -p` has full write/shell tools and `--mode ask|plan` has no `--no-tools` or `--no-session` flag.
+- `gemini` (`0.46.0`), `droid` (`0.53.0`), and `amp` (not installed): unchanged from Decision 4.
