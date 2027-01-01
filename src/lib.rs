@@ -969,6 +969,7 @@ pub struct Agent {
     /// Ensures network event reconciliation listener is spawned once.
     network_event_listener_started: std::sync::atomic::AtomicBool,
     active_reconnects: ReconnectTracker,
+    reconnect_seeds: Option<std::sync::Arc<seed_links::SeedEvidence>>,
     dial_claims: DialClaims,
     online_reconnector_started: std::sync::atomic::AtomicBool,
     online_reconnector_diagnostics: std::sync::Arc<connect::ReconnectDiagnostics>,
@@ -12149,6 +12150,14 @@ impl Agent {
         runtime.pubsub().replace_group_rosters(rosters).await;
     }
 
+    pub(crate) fn begin_crdt_rehydrate_readiness(
+        &self,
+    ) -> Option<gossip::reconnect_partners::RehydrateReadyGuard> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().reconnect_partners().begin_rehydrate())
+    }
+
     /// Replace the committed group rosters, each with its delivery policy.
     ///
     /// Under `[gossip] group_delivery = "roster"`, the store topics of a
@@ -12156,12 +12165,22 @@ impl Agent {
     /// [`Self::replace_group_rosters_for_gossip`] treats every group as
     /// restricted. Each call replaces the whole feed.
     pub async fn replace_group_rosters_with_policy(&self, rosters: Vec<gossip::GroupGossipRoster>) {
-        if let Some(runtime) = self.gossip_runtime.as_ref() {
-            runtime
-                .pubsub()
-                .replace_group_rosters_with_policy(rosters)
-                .await;
-        }
+        self.replace_group_rosters_with_policy_and_held_back(rosters, false)
+            .await;
+    }
+
+    pub(crate) async fn replace_group_rosters_with_policy_and_held_back(
+        &self,
+        rosters: Vec<gossip::GroupGossipRoster>,
+        any_held_back_without_hint: bool,
+    ) {
+        let Some(runtime) = self.gossip_runtime.as_ref() else {
+            return;
+        };
+        runtime
+            .pubsub()
+            .replace_group_rosters_with_policy_and_held_back(rosters, any_held_back_without_hint)
+            .await;
     }
 
     /// Group store delivery counters. `None` without a gossip runtime.
@@ -26873,6 +26892,7 @@ impl Agent {
         let gossip_runtime = self.gossip_runtime.clone();
         let self_agent_id = self.agent_id();
         let classify_ctx = self.reconnect_classify_context();
+        let reconnect_seeds = self.reconnect_seeds.clone();
 
         let lifecycle_network = std::sync::Arc::clone(&network);
         let lifecycle_dm = std::sync::Arc::clone(&dm);
@@ -26931,6 +26951,9 @@ impl Agent {
 
                 match event {
                     network::NetworkEvent::PeerConnected { peer_id, address } => {
+                        if let Some(seeds) = reconnect_seeds.as_ref() {
+                            seeds.note_connected(&ant_quic::PeerId(peer_id), address);
+                        }
                         let machine_id = identity::MachineId(peer_id);
 
                         let cached_agent_id = {
@@ -30787,6 +30810,9 @@ trait ProactiveReconnectBackend: Send + Sync + 'static {
     fn is_pinned_bootstrap_peer(&self, _peer_id: [u8; 32]) -> bool {
         false
     }
+    fn is_isolated(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait::async_trait]
@@ -30837,6 +30863,10 @@ impl ProactiveReconnectBackend for network::NetworkNode {
 
     fn is_pinned_bootstrap_peer(&self, peer_id: [u8; 32]) -> bool {
         self.config().pinned_bootstrap_peers.contains(&peer_id)
+    }
+
+    fn is_isolated(&self) -> bool {
+        Self::is_isolated(self)
     }
 }
 
@@ -31782,6 +31812,8 @@ async fn run_peerless_bootstrap_loop(
 enum ReconnectPeerClass {
     Contact,
     RecentDm,
+    GroupPartner,
+    CrdtPartner,
     JoinSeed,
     Other,
     Unknown,
@@ -31792,6 +31824,8 @@ impl ReconnectPeerClass {
         match self {
             Self::Contact => "contact",
             Self::RecentDm => "recent_dm",
+            Self::GroupPartner => "group_partner",
+            Self::CrdtPartner => "crdt_partner",
             Self::JoinSeed => "join_seed",
             Self::Other => "other",
             Self::Unknown => "unknown",
@@ -31799,8 +31833,72 @@ impl ReconnectPeerClass {
     }
 
     const fn log_at_info(self) -> bool {
-        matches!(self, Self::Contact | Self::RecentDm | Self::JoinSeed)
+        match self {
+            Self::Contact
+            | Self::RecentDm
+            | Self::GroupPartner
+            | Self::CrdtPartner
+            | Self::JoinSeed
+            | Self::Other
+            | Self::Unknown => true,
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReconnectUnknownReason {
+    NoContext,
+    Lock,
+    NotReady,
+    RostersUnpublished,
+    NoIdentity,
+    UnsettledTopic,
+}
+
+impl ReconnectUnknownReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoContext => "no_context",
+            Self::Lock => "lock",
+            Self::NotReady => "not_ready",
+            Self::RostersUnpublished => "rosters_unpublished",
+            Self::NoIdentity => "no_identity",
+            Self::UnsettledTopic => "unsettled_topic",
+        }
+    }
+}
+
+impl From<gossip::reconnect_partners::PartnerUnsureReason> for ReconnectUnknownReason {
+    fn from(reason: gossip::reconnect_partners::PartnerUnsureReason) -> Self {
+        match reason {
+            gossip::reconnect_partners::PartnerUnsureReason::Lock => Self::Lock,
+            gossip::reconnect_partners::PartnerUnsureReason::NotReady => Self::NotReady,
+            gossip::reconnect_partners::PartnerUnsureReason::RostersUnpublished => {
+                Self::RostersUnpublished
+            }
+            gossip::reconnect_partners::PartnerUnsureReason::UnsettledTopic => Self::UnsettledTopic,
+        }
+    }
+}
+
+fn note_unsure(current: &mut Option<ReconnectUnknownReason>, reason: ReconnectUnknownReason) {
+    *current = match *current {
+        Some(existing) if existing <= reason => Some(existing),
+        _ => Some(reason),
+    };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReconnectClassification {
+    class: ReconnectPeerClass,
+    unknown_reason: Option<ReconnectUnknownReason>,
+    unsettled_topics: usize,
+    unsettled_age_secs: Option<u64>,
+    agent_ids: Vec<identity::AgentId>,
+}
+
+const fn reconnect_would_skip(class: ReconnectPeerClass, isolated: bool) -> bool {
+    matches!(class, ReconnectPeerClass::Other) && !isolated
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31832,12 +31930,25 @@ pub(crate) struct ReconnectClassifyContext {
     pub(crate) contact_store: Option<std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>>,
     pub(crate) direct_messaging: Option<std::sync::Arc<direct::DirectMessaging>>,
     pub(crate) recent_dm_window_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) pubsub: Option<std::sync::Arc<gossip::PubSubManager>>,
+    pub(crate) machine_cache: Option<
+        std::sync::Arc<
+            tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+        >,
+    >,
+    pub(crate) seeds: Option<std::sync::Arc<seed_links::SeedEvidence>>,
+    pub(crate) owner_trust: Option<owner_trust::OwnerTrust>,
+    pub(crate) revocation_set:
+        Option<std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>>,
 }
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReconnectSequenceRecord {
     class: ReconnectPeerClass,
+    unknown_reason: Option<ReconnectUnknownReason>,
+    isolated: Option<bool>,
+    would_skip: bool,
     outcome: ReconnectOutcome,
     dials: u32,
 }
@@ -31852,17 +31963,31 @@ struct ReconnectOutcomeGuard {
     peer_id_bytes: [u8; 32],
     prefix: String,
     class: ReconnectPeerClass,
+    unknown_reason: Option<ReconnectUnknownReason>,
+    isolated: Option<bool>,
+    would_skip: bool,
+    unsettled_topics: usize,
+    unsettled_age_secs: Option<u64>,
+    same_owner: Option<bool>,
     dials: u32,
     superseded: std::sync::Arc<std::sync::atomic::AtomicBool>,
     logged: bool,
 }
 
 impl ReconnectOutcomeGuard {
+    fn apply_classification(&mut self, classification: &ReconnectClassification) {
+        self.class = classification.class;
+        self.unknown_reason = classification.unknown_reason;
+        self.unsettled_topics = classification.unsettled_topics;
+        self.unsettled_age_secs = classification.unsettled_age_secs;
+    }
+
     fn emit(&mut self, outcome: ReconnectOutcome) {
         if self.logged {
             return;
         }
         self.logged = true;
+        let unknown_reason = self.unknown_reason.map(ReconnectUnknownReason::as_str);
         if self.class.log_at_info() {
             tracing::info!(
                 target: "x0x::connect",
@@ -31870,6 +31995,12 @@ impl ReconnectOutcomeGuard {
                 class = self.class.as_str(),
                 outcome = outcome.as_str(),
                 dials = self.dials,
+                would_skip = self.would_skip,
+                isolated = self.isolated,
+                unknown_reason = unknown_reason,
+                unsettled_topics = self.unsettled_topics,
+                unsettled_age_secs = self.unsettled_age_secs,
+                same_owner = self.same_owner,
                 "proactive reconnect sequence finished",
             );
         } else {
@@ -31879,6 +32010,12 @@ impl ReconnectOutcomeGuard {
                 class = self.class.as_str(),
                 outcome = outcome.as_str(),
                 dials = self.dials,
+                would_skip = self.would_skip,
+                isolated = self.isolated,
+                unknown_reason = unknown_reason,
+                unsettled_topics = self.unsettled_topics,
+                unsettled_age_secs = self.unsettled_age_secs,
+                same_owner = self.same_owner,
                 "proactive reconnect sequence finished",
             );
         }
@@ -31889,6 +32026,9 @@ impl ReconnectOutcomeGuard {
                 .or_default()
                 .push(ReconnectSequenceRecord {
                     class: self.class,
+                    unknown_reason: self.unknown_reason,
+                    isolated: self.isolated,
+                    would_skip: self.would_skip,
                     outcome,
                     dials: self.dials,
                 });
@@ -31935,59 +32075,190 @@ fn classify_reconnect_peer<B: ProactiveReconnectBackend>(
     classify: &ReconnectClassifyContext,
     peer_id_bytes: [u8; 32],
     now_ms: u64,
-) -> ReconnectPeerClass {
-    let (Some(identity_cache), Some(contact_store), Some(dm), Some(recent_dm_window_ms)) = (
-        &classify.identity_cache,
-        &classify.contact_store,
-        &classify.direct_messaging,
-        &classify.recent_dm_window_ms,
-    ) else {
-        return ReconnectPeerClass::Unknown;
-    };
-    let Ok(identities) = identity_cache.try_read() else {
-        return ReconnectPeerClass::Unknown;
-    };
+) -> ReconnectClassification {
+    let now = tokio::time::Instant::now();
+    let unsettled = classify
+        .pubsub
+        .as_ref()
+        .and_then(|p| p.reconnect_partners().unsettled_stats(now));
+    let unsettled_topics = unsettled.map_or(0, |s| s.count);
+    let unsettled_age_secs = unsettled.and_then(|s| s.youngest_age_secs);
+
+    let mut unsure: Option<ReconnectUnknownReason> = None;
+    if classify.identity_cache.is_none()
+        || classify.contact_store.is_none()
+        || classify.direct_messaging.is_none()
+        || classify.recent_dm_window_ms.is_none()
+        || classify.pubsub.is_none()
+        || classify.machine_cache.is_none()
+        || classify.seeds.is_none()
+    {
+        note_unsure(&mut unsure, ReconnectUnknownReason::NoContext);
+    }
+
     let machine_id = identity::MachineId(peer_id_bytes);
-    let agent_ids: Vec<identity::AgentId> = identities
-        .values()
-        .filter(|entry| entry.machine_id == machine_id)
-        .map(|entry| entry.agent_id)
-        .collect();
-    drop(identities);
+    let mut agent_ids: Vec<identity::AgentId> = Vec::new();
+    let push_unique = |ids: &mut Vec<identity::AgentId>, id: identity::AgentId| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+
+    if let Some(identity_cache) = classify.identity_cache.as_ref() {
+        match identity_cache.try_read() {
+            Ok(identities) => {
+                for entry in identities.values() {
+                    if entry.machine_id == machine_id {
+                        push_unique(&mut agent_ids, entry.agent_id);
+                    }
+                }
+            }
+            Err(_) => note_unsure(&mut unsure, ReconnectUnknownReason::Lock),
+        }
+    }
+
+    let contacts_guard = match classify.contact_store.as_ref() {
+        Some(contact_store) => match contact_store.try_read() {
+            Ok(contacts) => {
+                for contact in contacts.list() {
+                    if contact.machines.iter().any(|m| m.machine_id == machine_id) {
+                        push_unique(&mut agent_ids, contact.agent_id);
+                    }
+                }
+                Some(contacts)
+            }
+            Err(_) => {
+                note_unsure(&mut unsure, ReconnectUnknownReason::Lock);
+                None
+            }
+        },
+        None => None,
+    };
+
+    if let Some(dm) = classify.direct_messaging.as_ref() {
+        match dm.try_lookup_agent(&machine_id) {
+            Ok(Some(agent_id)) => push_unique(&mut agent_ids, agent_id),
+            Ok(None) => {}
+            Err(()) => note_unsure(&mut unsure, ReconnectUnknownReason::Lock),
+        }
+    }
+
+    let finish = |class: ReconnectPeerClass,
+                  unknown_reason: Option<ReconnectUnknownReason>,
+                  agent_ids: Vec<identity::AgentId>| ReconnectClassification {
+        class,
+        unknown_reason,
+        unsettled_topics,
+        unsettled_age_secs,
+        agent_ids,
+    };
+
+    if let Some(contacts) = contacts_guard.as_ref() {
+        if agent_ids.iter().any(|agent_id| {
+            contacts.get(agent_id).is_some_and(|c| {
+                matches!(
+                    c.trust_level,
+                    contacts::TrustLevel::Known | contacts::TrustLevel::Trusted
+                )
+            })
+        }) {
+            return finish(ReconnectPeerClass::Contact, None, agent_ids);
+        }
+    }
+
     if !agent_ids.is_empty() {
-        let Ok(contacts) = contact_store.try_read() else {
-            return ReconnectPeerClass::Unknown;
-        };
-        let window_ms = recent_dm_window_ms.load(std::sync::atomic::Ordering::Acquire);
-        let Some(recent_outbound_dms) =
-            dm.try_recent_outbound_dm_agents(now_ms.saturating_sub(window_ms))
-        else {
-            return ReconnectPeerClass::Unknown;
-        };
-        let mut has_recent_dm = false;
-        for agent_id in &agent_ids {
-            let (is_contact, last_dm_ms) = reconnect_agent_contact_and_dm(
-                &contacts,
-                &recent_outbound_dms,
-                agent_id,
-                now_ms,
-                window_ms,
-            );
-            if is_contact {
-                return ReconnectPeerClass::Contact;
+        if let (Some(dm), Some(recent_dm_window_ms)) = (
+            classify.direct_messaging.as_ref(),
+            classify.recent_dm_window_ms.as_ref(),
+        ) {
+            let window_ms = recent_dm_window_ms.load(std::sync::atomic::Ordering::Acquire);
+            let cutoff_ms = now_ms.saturating_sub(window_ms);
+            match dm.try_recent_outbound_dm_agents(cutoff_ms) {
+                Some(recent_outbound_dms) => {
+                    if agent_ids.iter().any(|agent_id| {
+                        recent_outbound_dms
+                            .get(agent_id)
+                            .is_some_and(|&ts| ts >= cutoff_ms)
+                    }) {
+                        return finish(ReconnectPeerClass::RecentDm, None, agent_ids);
+                    }
+                }
+                None => note_unsure(&mut unsure, ReconnectUnknownReason::Lock),
             }
-            if last_dm_ms.is_some() {
-                has_recent_dm = true;
-            }
-        }
-        if has_recent_dm {
-            return ReconnectPeerClass::RecentDm;
         }
     }
+
+    if agent_ids.is_empty() {
+        note_unsure(&mut unsure, ReconnectUnknownReason::NoIdentity);
+        if let Some(pubsub) = classify.pubsub.as_ref() {
+            if !pubsub.reconnect_partners().is_ready() {
+                note_unsure(&mut unsure, ReconnectUnknownReason::NotReady);
+            } else if !pubsub.reconnect_partners().rosters_published() {
+                note_unsure(&mut unsure, ReconnectUnknownReason::RostersUnpublished);
+            }
+        }
+    } else if let (Some(contacts), Some(pubsub)) =
+        (contacts_guard.as_ref(), classify.pubsub.as_ref())
+    {
+        let non_blocked: Vec<identity::AgentId> = agent_ids
+            .iter()
+            .copied()
+            .filter(|aid| {
+                !contacts
+                    .get(aid)
+                    .is_some_and(|c| c.trust_level == contacts::TrustLevel::Blocked)
+            })
+            .collect();
+        if !non_blocked.is_empty() {
+            match pubsub.try_partner(&non_blocked, now) {
+                gossip::reconnect_partners::PartnerMatch::Group => {
+                    return finish(ReconnectPeerClass::GroupPartner, None, agent_ids);
+                }
+                gossip::reconnect_partners::PartnerMatch::Crdt => {
+                    return finish(ReconnectPeerClass::CrdtPartner, None, agent_ids);
+                }
+                gossip::reconnect_partners::PartnerMatch::Unsure(reason) => {
+                    note_unsure(&mut unsure, reason.into());
+                }
+                gossip::reconnect_partners::PartnerMatch::NotPartner => {}
+            }
+        }
+    }
+    drop(contacts_guard);
+
     if network.is_pinned_bootstrap_peer(peer_id_bytes) {
-        return ReconnectPeerClass::JoinSeed;
+        return finish(ReconnectPeerClass::JoinSeed, None, agent_ids);
     }
-    ReconnectPeerClass::Other
+    if let Some(seeds) = classify.seeds.as_ref() {
+        match seeds.try_is_seen(&peer_id_bytes) {
+            Ok(true) => return finish(ReconnectPeerClass::JoinSeed, None, agent_ids),
+            Ok(false) => {}
+            Err(()) => note_unsure(&mut unsure, ReconnectUnknownReason::Lock),
+        }
+        let ant_peer = ant_quic::PeerId(peer_id_bytes);
+        if seeds.is_seed_row(&ant_peer, &[]) {
+            return finish(ReconnectPeerClass::JoinSeed, None, agent_ids);
+        }
+        if let Some(machine_cache) = classify.machine_cache.as_ref() {
+            match machine_cache.try_read() {
+                Ok(machines) => {
+                    if machines
+                        .get(&machine_id)
+                        .is_some_and(|m| seeds.is_seed_row(&ant_peer, &m.addresses))
+                    {
+                        return finish(ReconnectPeerClass::JoinSeed, None, agent_ids);
+                    }
+                }
+                Err(_) => note_unsure(&mut unsure, ReconnectUnknownReason::Lock),
+            }
+        }
+    }
+
+    if let Some(reason) = unsure {
+        finish(ReconnectPeerClass::Unknown, Some(reason), agent_ids)
+    } else {
+        finish(ReconnectPeerClass::Other, None, agent_ids)
+    }
 }
 
 /// Schedule a bounded, backoff reconnect for a peer that just disconnected.
@@ -32119,6 +32390,12 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
             peer_id_bytes,
             prefix: prefix.clone(),
             class: ReconnectPeerClass::Unknown,
+            unknown_reason: None,
+            isolated: None,
+            would_skip: false,
+            unsettled_topics: 0,
+            unsettled_age_secs: None,
+            same_owner: None,
             dials: 0,
             superseded: task_superseded,
             logged: false,
@@ -32176,12 +32453,13 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
             if attempt == 0 {
                 let sleep = tokio::time::sleep(wait_delay);
                 let classify_fut = async {
-                    outcome_guard.class = classify_reconnect_peer(
+                    let initial = classify_reconnect_peer(
                         network.as_ref(),
                         &classify,
                         peer_id_bytes,
                         dm::now_unix_ms(),
                     );
+                    outcome_guard.apply_classification(&initial);
                     classified = true;
                 };
                 tokio::select! {
@@ -32229,6 +32507,58 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
                 );
                 early_outcome = Some(ReconnectOutcome::Superseded);
                 break;
+            }
+
+            if attempt == 0 {
+                let gate = classify_reconnect_peer(
+                    network.as_ref(),
+                    &classify,
+                    peer_id_bytes,
+                    dm::now_unix_ms(),
+                );
+                let isolated = network.is_isolated();
+                let would_skip = reconnect_would_skip(gate.class, isolated);
+                let same_owner = if gate.class == ReconnectPeerClass::Other {
+                    if let (Some(owner_trust), Some(identity_cache), Some(revocation_set)) = (
+                        classify.owner_trust.as_ref(),
+                        classify.identity_cache.as_ref(),
+                        classify.revocation_set.as_ref(),
+                    ) {
+                        let mut matched = false;
+                        for agent_id in &gate.agent_ids {
+                            if owner_trust
+                                .is_cached_same_owner(
+                                    identity_cache.as_ref(),
+                                    revocation_set.as_ref(),
+                                    agent_id,
+                                    &machine_id,
+                                    false,
+                                )
+                                .await
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        Some(matched)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if would_skip {
+                    if let Some(pubsub) = classify.pubsub.as_ref() {
+                        pubsub
+                            .reconnect_partners()
+                            .note_would_skip_agents(&gate.agent_ids);
+                    }
+                }
+                outcome_guard.apply_classification(&gate);
+                outcome_guard.isolated = Some(isolated);
+                outcome_guard.would_skip = would_skip;
+                outcome_guard.same_owner = same_owner;
+                classified = true;
             }
 
             // A repair may have claimed the backoff during the wait above.
@@ -32615,12 +32945,13 @@ fn schedule_reconnect_with_backend<B: ProactiveReconnectBackend>(
             None => ReconnectOutcome::Exhausted,
         };
         if !classified {
-            outcome_guard.class = classify_reconnect_peer(
+            let final_class = classify_reconnect_peer(
                 network.as_ref(),
                 &classify,
                 peer_id_bytes,
                 dm::now_unix_ms(),
             );
+            outcome_guard.apply_classification(&final_class);
         }
         outcome_guard.emit(final_outcome);
 
@@ -33444,6 +33775,11 @@ impl Agent {
             recent_dm_window_ms: Some(std::sync::Arc::clone(
                 &self.online_reconnector_recent_dm_window_ms,
             )),
+            pubsub: self.pubsub(),
+            machine_cache: Some(std::sync::Arc::clone(&self.machine_discovery_cache)),
+            seeds: self.reconnect_seeds.clone(),
+            owner_trust: Some(self.owner_trust.clone()),
+            revocation_set: Some(std::sync::Arc::clone(&self.revocation_set)),
         }
     }
 
@@ -34869,6 +35205,12 @@ impl AgentBuilder {
                 handle.mirror_dm_delivery(request_id, None, history::DmDeliveryState::Delivered);
             }));
         }
+        let reconnect_seeds = network.as_ref().map(|net| {
+            std::sync::Arc::new(seed_links::SeedEvidence::new(
+                &net.config().bootstrap_nodes,
+                network::dial_pin_table(),
+            ))
+        });
         Ok(Agent {
             move_state,
             move_state_load_failed,
@@ -34945,6 +35287,7 @@ impl AgentBuilder {
             active_reconnects: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            reconnect_seeds,
             dial_claims: DialClaims::default(),
             online_reconnector_started: std::sync::atomic::AtomicBool::new(false),
             online_reconnector_diagnostics: std::sync::Arc::new(
@@ -62469,11 +62812,24 @@ mod tests {
         host: u8,
         pinned: std::collections::HashSet<[u8; 32]>,
     ) -> Agent {
+        build_redial_sim_agent_with_bootstrap(dir, name, plane, subnet, host, pinned, Vec::new())
+            .await
+    }
+
+    async fn build_redial_sim_agent_with_bootstrap(
+        dir: &std::path::Path,
+        name: &str,
+        plane: &str,
+        subnet: u8,
+        host: u8,
+        pinned: std::collections::HashSet<[u8; 32]>,
+        bootstrap_nodes: Vec<std::net::SocketAddr>,
+    ) -> Agent {
         let adir = dir.join(name);
         let net = network::NetworkConfig {
             bind_addr: Some(std::net::SocketAddr::from(([198, 18, subnet, host], 5483))),
             network_id: Some(plane.to_string()),
-            bootstrap_nodes: Vec::new(),
+            bootstrap_nodes,
             pinned_bootstrap_peers: pinned,
             mdns_enabled: false,
             port_mapping_enabled: false,
@@ -62593,6 +62949,7 @@ mod tests {
         )
         .await;
         let alice_net = alice.network().expect("alice net");
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
         let ctx = alice.reconnect_classify_context();
         alice.start_online_reconnector_with_config(connect::ReconnectorConfig {
             recent_dm_window: std::time::Duration::from_secs(5),
@@ -62636,7 +62993,7 @@ mod tests {
         let now_ms = dm::now_unix_ms();
         let assert_class = |peer: [u8; 32], c: &ReconnectClassifyContext, now: u64, want| {
             assert_eq!(
-                classify_reconnect_peer(alice_net.as_ref(), c, peer, now),
+                classify_reconnect_peer(alice_net.as_ref(), c, peer, now).class,
                 want
             );
         };
@@ -62644,13 +63001,13 @@ mod tests {
         for (peer, c, now, want) in [
             ([0x22; 32], &ctx, now_ms, ReconnectPeerClass::Contact),
             ([0x24; 32], &ctx, now_ms, ReconnectPeerClass::Contact),
-            ([0x26; 32], &ctx, now_ms, ReconnectPeerClass::Other),
+            ([0x26; 32], &ctx, now_ms, ReconnectPeerClass::Contact),
             ([0x32; 32], &ctx, now_ms, ReconnectPeerClass::RecentDm),
             ([0x34; 32], &ctx, now_ms, ReconnectPeerClass::RecentDm),
             ([0x32; 32], &ctx, now_ms + 10_000, ReconnectPeerClass::Other),
             (pinned_seed, &ctx, now_ms, ReconnectPeerClass::JoinSeed),
             ([0x62; 32], &ctx, now_ms, ReconnectPeerClass::Other),
-            ([0x64; 32], &ctx, now_ms, ReconnectPeerClass::Other),
+            ([0x64; 32], &ctx, now_ms, ReconnectPeerClass::Unknown),
             ([0x64; 32], &empty_ctx, now_ms, ReconnectPeerClass::Unknown),
         ] {
             assert_class(peer, c, now, want);
@@ -62663,14 +63020,16 @@ mod tests {
         assert_class([0x22; 32], &ctx, now_ms, ReconnectPeerClass::Unknown);
         drop(contact_guard);
 
-        for (class, want_info) in [
-            (ReconnectPeerClass::Contact, true),
-            (ReconnectPeerClass::RecentDm, true),
-            (ReconnectPeerClass::JoinSeed, true),
-            (ReconnectPeerClass::Other, false),
-            (ReconnectPeerClass::Unknown, false),
+        for class in [
+            ReconnectPeerClass::Contact,
+            ReconnectPeerClass::RecentDm,
+            ReconnectPeerClass::GroupPartner,
+            ReconnectPeerClass::CrdtPartner,
+            ReconnectPeerClass::JoinSeed,
+            ReconnectPeerClass::Other,
+            ReconnectPeerClass::Unknown,
         ] {
-            assert_eq!(class.log_at_info(), want_info);
+            assert!(class.log_at_info());
         }
 
         let _ = alice.shutdown().await;
@@ -62749,20 +63108,36 @@ mod tests {
         };
 
         alice.start_network_event_listener();
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
         alice
             .contact_store
             .write()
             .await
             .add(test_contact(bob.agent_id(), contacts::TrustLevel::Known));
-        alice.identity_discovery_cache.write().await.insert(
-            bob.agent_id(),
-            test_discovered_agent(
+        {
+            let now_secs = Agent::unix_timestamp_secs();
+            let mut ids = alice.identity_discovery_cache.write().await;
+            ids.insert(
                 bob.agent_id(),
-                bob.machine_id(),
-                vec![bob_addr],
-                Agent::unix_timestamp_secs(),
-            ),
-        );
+                test_discovered_agent(bob.agent_id(), bob.machine_id(), vec![bob_addr], now_secs),
+            );
+            for (agent_byte, peer_bytes) in [
+                (0x8e, stranger_exhausted),
+                (0x8c, stranger_superseded),
+                (0x8d, stranger_aborted),
+            ] {
+                let aid = identity::AgentId([agent_byte; 32]);
+                ids.insert(
+                    aid,
+                    test_discovered_agent(
+                        aid,
+                        identity::MachineId(peer_bytes),
+                        Vec::new(),
+                        now_secs,
+                    ),
+                );
+            }
+        }
 
         alice_net.connect_addr(bob_addr).await.expect("connect bob");
         await_quiesced_connection(&alice_net, &bob_peer, std::time::Duration::from_millis(200))
@@ -62808,6 +63183,9 @@ mod tests {
             exhausted,
             vec![ReconnectSequenceRecord {
                 class: ReconnectPeerClass::Other,
+                unknown_reason: None,
+                isolated: Some(false),
+                would_skip: true,
                 outcome: ReconnectOutcome::Exhausted,
                 dials: RECONNECT_BACKOFF_DELAYS.len() as u32,
             }]
@@ -62826,6 +63204,9 @@ mod tests {
             wait_record(stranger_superseded, 5).await,
             vec![ReconnectSequenceRecord {
                 class: ReconnectPeerClass::Other,
+                unknown_reason: None,
+                isolated: Some(false),
+                would_skip: true,
                 outcome: ReconnectOutcome::Superseded,
                 dials: 1,
             }]
@@ -62838,10 +63219,819 @@ mod tests {
             wait_record(stranger_aborted, 5).await,
             vec![ReconnectSequenceRecord {
                 class: ReconnectPeerClass::Other,
+                unknown_reason: None,
+                isolated: Some(false),
+                would_skip: true,
                 outcome: ReconnectOutcome::Aborted,
                 dials: 1,
             }]
         );
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+        let _ = carol.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_crdt_partner_recovers_with_third_peer_linked() {
+        let plane = "redial-crdt-partner-recovery";
+        network::sim::register(plane, &network::sim::SimFabric::new(25953));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 27, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 27, 2, empty.clone()).await;
+        let charlie = build_redial_sim_agent(dir.path(), "charlie", plane, 27, 3, empty).await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_net = bob.network().expect("bob net").clone();
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let charlie_peer = ant_quic::PeerId(charlie.machine_id().0);
+        let bob_id = bob.machine_id().0;
+        let bob_addr = std::net::SocketAddr::from(([198, 18, 27, 2], 5483));
+        let charlie_addr = std::net::SocketAddr::from(([198, 18, 27, 3], 5483));
+
+        RECONNECT_SEQUENCE_OUTCOMES
+            .lock()
+            .expect("outcomes")
+            .remove(&bob_id);
+
+        alice.start_network_event_listener();
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
+        alice.identity_discovery_cache.write().await.insert(
+            bob.agent_id(),
+            test_discovered_agent(
+                bob.agent_id(),
+                bob.machine_id(),
+                vec![bob_addr],
+                Agent::unix_timestamp_secs(),
+            ),
+        );
+
+        alice_net
+            .connect_addr(charlie_addr)
+            .await
+            .expect("connect charlie");
+        await_quiesced_connection(
+            &alice_net,
+            &charlie_peer,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        alice_net.connect_addr(bob_addr).await.expect("connect bob");
+        await_quiesced_connection(&alice_net, &bob_peer, std::time::Duration::from_millis(200))
+            .await;
+
+        // Open a plain TaskListSync on Alice and record Bob as a verified CRDT partner.
+        let alice_pubsub = alice.pubsub().expect("alice pubsub");
+        let list_id = crdt::TaskListId::from_topic("sim-crdt-partner");
+        let list = crdt::TaskList::new(
+            list_id,
+            "Sim".to_string(),
+            saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+        );
+        let sync = crdt::TaskListSync::new(
+            list,
+            std::sync::Arc::clone(&alice_pubsub),
+            "sim-crdt-partner".to_string(),
+            saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+        )
+        .expect("task list sync");
+        sync.start_with_spawner(|fut| alice.spawn_tracked(fut))
+            .await
+            .expect("start sync");
+        let guard = alice_pubsub.reconnect_partners().register(false);
+        guard.record(bob.agent_id());
+
+        let ctx = alice.reconnect_classify_context();
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, bob_id, dm::now_unix_ms()).class,
+            ReconnectPeerClass::CrdtPartner
+        );
+
+        // Bob drops while Charlie stays linked (Alice is NOT isolated).
+        bob_net
+            .disconnect(&alice_peer)
+            .await
+            .expect("bob disconnect");
+        for _ in 0..200 {
+            if !alice_net.is_connected(&bob_peer).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(alice_net.is_connected(&charlie_peer).await);
+
+        let mut records = Vec::new();
+        for _ in 0..400 {
+            records = RECONNECT_SEQUENCE_OUTCOMES
+                .lock()
+                .expect("outcomes")
+                .get(&bob_id)
+                .cloned()
+                .unwrap_or_default();
+            if !records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].class, ReconnectPeerClass::CrdtPartner);
+        assert_eq!(records[0].isolated, Some(false));
+        assert!(!records[0].would_skip);
+        assert!(records[0].dials >= 1);
+        assert!(matches!(
+            records[0].outcome,
+            ReconnectOutcome::Reconnected | ReconnectOutcome::Superseded
+        ));
+        assert!(alice_net.is_connected(&bob_peer).await);
+
+        drop(guard);
+        sync.cancel_sync();
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+        let _ = charlie.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_classifies_unpinned_and_builtin_seeds() {
+        let plane = "redial-seed-matching";
+        network::sim::register(plane, &network::sim::SimFabric::new(25954));
+        let dir = tempfile::tempdir().expect("tmpdir");
+
+        let unpinned_seed_addr: std::net::SocketAddr = "198.18.28.9:5483".parse().expect("addr");
+        let builtin_pin = &network::SEED_PEER_ID_PINS[0];
+        let builtin_addr: std::net::SocketAddr = builtin_pin.addr.parse().expect("builtin addr");
+        let builtin_peer = *builtin_pin.expected_peer_ids[0];
+
+        let alice = build_redial_sim_agent_with_bootstrap(
+            dir.path(),
+            "alice",
+            plane,
+            28,
+            1,
+            std::collections::HashSet::new(), // no operator pins
+            vec![unpinned_seed_addr, builtin_addr],
+        )
+        .await;
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
+        let alice_net = alice.network().expect("alice net");
+        let ctx = alice.reconnect_classify_context();
+        let now_ms = dm::now_unix_ms();
+        let now_secs = Agent::unix_timestamp_secs();
+
+        // Test 6: unpinned seed observed by link address stays JoinSeed even after cached addr changes.
+        let seed_by_link = [0xA1; 32];
+        alice
+            .reconnect_seeds
+            .as_ref()
+            .expect("seeds")
+            .note_connected(&ant_quic::PeerId(seed_by_link), unpinned_seed_addr);
+        alice.machine_discovery_cache.write().await.insert(
+            identity::MachineId(seed_by_link),
+            DiscoveredMachine {
+                machine_id: identity::MachineId(seed_by_link),
+                addresses: vec!["198.18.28.99:40000".parse().expect("addr")],
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            },
+        );
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, seed_by_link, now_ms).class,
+            ReconnectPeerClass::JoinSeed
+        );
+
+        // Test 7: unpinned seed matched only by cached machine row (no prior link).
+        let seed_by_row = [0xA2; 32];
+        alice.machine_discovery_cache.write().await.insert(
+            identity::MachineId(seed_by_row),
+            DiscoveredMachine {
+                machine_id: identity::MachineId(seed_by_row),
+                addresses: vec![unpinned_seed_addr],
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            },
+        );
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, seed_by_row, now_ms).class,
+            ReconnectPeerClass::JoinSeed
+        );
+
+        // Test 8: built-in pinned seed with NO operator pin matches JoinSeed.
+        assert!(!alice_net.is_pinned_bootstrap_peer(builtin_peer));
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, builtin_peer, now_ms).class,
+            ReconnectPeerClass::JoinSeed
+        );
+
+        // Test 9 negatives in classifier: relay port on seed IP and pin mismatch are Other.
+        let relay_on_seed_ip = [0xA3; 32];
+        let impostor_on_pinned_ip = [0xA4; 32];
+        for (peer_bytes, addr) in [
+            (
+                relay_on_seed_ip,
+                "198.18.28.9:41234"
+                    .parse::<std::net::SocketAddr>()
+                    .expect("addr"),
+            ),
+            (impostor_on_pinned_ip, builtin_addr),
+        ] {
+            let aid = identity::AgentId(peer_bytes);
+            alice.identity_discovery_cache.write().await.insert(
+                aid,
+                test_discovered_agent(aid, identity::MachineId(peer_bytes), vec![addr], now_secs),
+            );
+            alice.machine_discovery_cache.write().await.insert(
+                identity::MachineId(peer_bytes),
+                DiscoveredMachine {
+                    machine_id: identity::MachineId(peer_bytes),
+                    addresses: vec![addr],
+                    announced_at: now_secs,
+                    last_seen: now_secs,
+                    machine_public_key: Vec::new(),
+                    nat_type: None,
+                    can_receive_direct: None,
+                    is_relay: None,
+                    is_coordinator: None,
+                    reachable_via: Vec::new(),
+                    relay_candidates: Vec::new(),
+                    machine_kem_public_key: None,
+                    placement_digests: Vec::new(),
+                    agent_ids: Vec::new(),
+                    user_ids: Vec::new(),
+                },
+            );
+            assert_eq!(
+                classify_reconnect_peer(alice_net.as_ref(), &ctx, peer_bytes, now_ms).class,
+                ReconnectPeerClass::Other
+            );
+        }
+
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_contact_by_machine_record_and_dm_map_beats_foreign_identity() {
+        let plane = "redial-contact-union";
+        network::sim::register(plane, &network::sim::SimFabric::new(25955));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_redial_sim_agent(
+            dir.path(),
+            "alice",
+            plane,
+            28,
+            10,
+            std::collections::HashSet::new(),
+        )
+        .await;
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
+        let alice_net = alice.network().expect("alice net");
+        let ctx = alice.reconnect_classify_context();
+        let now_secs = Agent::unix_timestamp_secs();
+        let now_ms = dm::now_unix_ms();
+
+        // Machine 1: foreign identity row + contact machine record -> Contact.
+        let m1 = [0xB1; 32];
+        let foreign1 = identity::AgentId([0xF1; 32]);
+        let contact1 = identity::AgentId([0xC1; 32]);
+        alice.identity_discovery_cache.write().await.insert(
+            foreign1,
+            test_discovered_agent(foreign1, identity::MachineId(m1), Vec::new(), now_secs),
+        );
+        let mut c1 = test_contact(contact1, contacts::TrustLevel::Known);
+        c1.machines
+            .push(contacts::MachineRecord::new(identity::MachineId(m1), None));
+        alice.contact_store.write().await.add(c1);
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, m1, now_ms).class,
+            ReconnectPeerClass::Contact
+        );
+
+        // Machine 2: foreign identity row + DM map entry for contact -> Contact.
+        let m2 = [0xB2; 32];
+        let foreign2 = identity::AgentId([0xF2; 32]);
+        let contact2 = identity::AgentId([0xC2; 32]);
+        alice.identity_discovery_cache.write().await.insert(
+            foreign2,
+            test_discovered_agent(foreign2, identity::MachineId(m2), Vec::new(), now_secs),
+        );
+        alice
+            .contact_store
+            .write()
+            .await
+            .add(test_contact(contact2, contacts::TrustLevel::Trusted));
+        alice
+            .direct_messaging
+            .register_agent(contact2, identity::MachineId(m2))
+            .await;
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, m2, now_ms).class,
+            ReconnectPeerClass::Contact
+        );
+
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_blocked_partner_handling_and_mixed_machine() {
+        let plane = "redial-blocked-partner";
+        network::sim::register(plane, &network::sim::SimFabric::new(25956));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_redial_sim_agent(
+            dir.path(),
+            "alice",
+            plane,
+            28,
+            11,
+            std::collections::HashSet::new(),
+        )
+        .await;
+        let alice_net = alice.network().expect("alice net");
+        let alice_pubsub = alice.pubsub().expect("alice pubsub");
+        let now_secs = Agent::unix_timestamp_secs();
+        let now_ms = dm::now_unix_ms();
+
+        let blocked_agent = identity::AgentId([0xD1; 32]);
+        let good_group_agent = identity::AgentId([0xD2; 32]);
+        let good_crdt_agent = identity::AgentId([0xD3; 32]);
+        let blocked_only_machine = [0xE1; 32];
+        let mixed_group_machine = [0xE2; 32];
+        let mixed_crdt_machine = [0xE3; 32];
+
+        alice
+            .contact_store
+            .write()
+            .await
+            .add(test_contact(blocked_agent, contacts::TrustLevel::Blocked));
+        {
+            let mut ids = alice.identity_discovery_cache.write().await;
+            ids.insert(
+                blocked_agent,
+                test_discovered_agent(
+                    blocked_agent,
+                    identity::MachineId(blocked_only_machine),
+                    Vec::new(),
+                    now_secs,
+                ),
+            );
+            ids.insert(
+                good_group_agent,
+                test_discovered_agent(
+                    good_group_agent,
+                    identity::MachineId(mixed_group_machine),
+                    Vec::new(),
+                    now_secs,
+                ),
+            );
+            ids.insert(
+                good_crdt_agent,
+                test_discovered_agent(
+                    good_crdt_agent,
+                    identity::MachineId(mixed_crdt_machine),
+                    Vec::new(),
+                    now_secs,
+                ),
+            );
+        }
+        // Attach blocked_agent to both mixed machines via DM map as well.
+        alice
+            .direct_messaging
+            .register_agent(blocked_agent, identity::MachineId(mixed_group_machine))
+            .await;
+        alice
+            .direct_messaging
+            .register_agent(blocked_agent, identity::MachineId(mixed_crdt_machine))
+            .await;
+
+        // Put blocked_agent AND good_group_agent in group rosters, and register an unsettled CRDT topic.
+        alice
+            .replace_group_rosters_for_gossip(vec![(
+                "grp-1".to_string(),
+                "meta-1".to_string(),
+                vec![blocked_agent, good_group_agent],
+            )])
+            .await;
+        let unsettled_guard = alice_pubsub.reconnect_partners().register(true);
+        unsettled_guard.seed([blocked_agent, good_crdt_agent]);
+
+        let ctx = alice.reconnect_classify_context();
+
+        // Blocked-only machine skips try_partner: stays Other even with unsettled topic + roster match.
+        let r = classify_reconnect_peer(alice_net.as_ref(), &ctx, blocked_only_machine, now_ms);
+        assert_eq!(r.class, ReconnectPeerClass::Other);
+        assert_eq!(r.unknown_reason, None);
+
+        // With contacts lock held: Blocked-only machine is Unknown(Lock), never GroupPartner/CrdtPartner/Other.
+        let c_guard = alice.contact_store.write().await;
+        let r_locked =
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, blocked_only_machine, now_ms);
+        assert_eq!(r_locked.class, ReconnectPeerClass::Unknown);
+        assert_eq!(r_locked.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        drop(c_guard);
+
+        // Mixed machine (Blocked + GroupPartner) -> GroupPartner.
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, mixed_group_machine, now_ms).class,
+            ReconnectPeerClass::GroupPartner
+        );
+        // Mixed machine (Blocked + CrdtPartner) -> CrdtPartner.
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, mixed_crdt_machine, now_ms).class,
+            ReconnectPeerClass::CrdtPartner
+        );
+
+        drop(unsettled_guard);
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_lock_contention_and_missing_context_never_produce_other() {
+        let plane = "redial-locks-and-none";
+        network::sim::register(plane, &network::sim::SimFabric::new(25957));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_redial_sim_agent(
+            dir.path(),
+            "alice",
+            plane,
+            28,
+            12,
+            std::collections::HashSet::new(),
+        )
+        .await;
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
+        let alice_net = alice.network().expect("alice net");
+        let alice_pubsub = alice.pubsub().expect("alice pubsub");
+        let now_secs = Agent::unix_timestamp_secs();
+        let now_ms = dm::now_unix_ms();
+
+        let stranger_peer = [0x77; 32];
+        let stranger_agent = identity::AgentId([0x78; 32]);
+        alice.identity_discovery_cache.write().await.insert(
+            stranger_agent,
+            test_discovered_agent(
+                stranger_agent,
+                identity::MachineId(stranger_peer),
+                Vec::new(),
+                now_secs,
+            ),
+        );
+
+        let base = alice.reconnect_classify_context();
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms).class,
+            ReconnectPeerClass::Other
+        );
+
+        // Log-only fields (owner_trust, revocation_set) never affect the class.
+        let mut log_only_none = base.clone();
+        log_only_none.owner_trust = None;
+        log_only_none.revocation_set = None;
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &log_only_none, stranger_peer, now_ms)
+                .class,
+            ReconnectPeerClass::Other
+        );
+
+        // Each classification field None in turn -> Unknown(NoContext), never Other.
+        for mutate in [
+            (|c: &mut ReconnectClassifyContext| c.identity_cache = None)
+                as fn(&mut ReconnectClassifyContext),
+            |c| c.contact_store = None,
+            |c| c.direct_messaging = None,
+            |c| c.recent_dm_window_ms = None,
+            |c| c.pubsub = None,
+            |c| c.machine_cache = None,
+            |c| c.seeds = None,
+        ] {
+            let mut partial = base.clone();
+            mutate(&mut partial);
+            let res = classify_reconnect_peer(alice_net.as_ref(), &partial, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::NoContext));
+        }
+
+        // Each lock held in turn -> Unknown(Lock), never Other.
+        {
+            let _g = alice.identity_discovery_cache.write().await;
+            let res = classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        }
+        {
+            let _g = alice.contact_store.write().await;
+            let res = classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        }
+        {
+            let _g = alice
+                .direct_messaging
+                .write_lock_machine_to_agent_for_test()
+                .await;
+            let res = classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        }
+        {
+            let _g = alice.direct_messaging.lock_peer_diagnostics_for_test();
+            let res = classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        }
+        {
+            let _g = alice_pubsub.write_lock_group_rosters_for_test().await;
+            let res = classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        }
+        {
+            let _g = alice_pubsub
+                .reconnect_partners()
+                .write_lock_topics_for_test();
+            let res = classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        }
+        {
+            let _g = alice.machine_discovery_cache.write().await;
+            let res = classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        }
+        {
+            let _g = alice
+                .reconnect_seeds
+                .as_ref()
+                .expect("seeds")
+                .lock_seen_for_test();
+            let res = classify_reconnect_peer(alice_net.as_ref(), &base, stranger_peer, now_ms);
+            assert_eq!(res.class, ReconnectPeerClass::Unknown);
+            assert_eq!(res.unknown_reason, Some(ReconnectUnknownReason::Lock));
+        }
+
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_readiness_rosters_held_back_and_unsettled_window() {
+        let plane = "redial-readiness-unsettled";
+        network::sim::register(plane, &network::sim::SimFabric::new(25958));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_redial_sim_agent(
+            dir.path(),
+            "alice",
+            plane,
+            28,
+            13,
+            std::collections::HashSet::new(),
+        )
+        .await;
+        let alice_net = alice.network().expect("alice net");
+        let alice_pubsub = alice.pubsub().expect("alice pubsub");
+        let now_secs = Agent::unix_timestamp_secs();
+        let now_ms = dm::now_unix_ms();
+
+        let stranger_peer = [0x81; 32];
+        let stranger_agent = identity::AgentId([0x82; 32]);
+        alice.identity_discovery_cache.write().await.insert(
+            stranger_agent,
+            test_discovered_agent(
+                stranger_agent,
+                identity::MachineId(stranger_peer),
+                Vec::new(),
+                now_secs,
+            ),
+        );
+        let ctx = alice.reconnect_classify_context();
+
+        // Test 13: before rosters publish -> Unknown(RostersUnpublished).
+        let r0 = classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms);
+        assert_eq!(r0.class, ReconnectPeerClass::Unknown);
+        assert_eq!(
+            r0.unknown_reason,
+            Some(ReconnectUnknownReason::RostersUnpublished)
+        );
+
+        // Empty first publish sets rosters_published=true -> Other.
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms).class,
+            ReconnectPeerClass::Other
+        );
+
+        // Held-back group with no hint -> Unknown(RostersUnpublished), then clears.
+        alice
+            .replace_group_rosters_with_policy_and_held_back(Vec::new(), true)
+            .await;
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms).unknown_reason,
+            Some(ReconnectUnknownReason::RostersUnpublished)
+        );
+        alice
+            .replace_group_rosters_with_policy_and_held_back(Vec::new(), false)
+            .await;
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms).class,
+            ReconnectPeerClass::Other
+        );
+
+        // Rehydrate guard held -> Unknown(NotReady); panic inside task restores ready=true.
+        let guard = alice.begin_crdt_rehydrate_readiness().expect("guard");
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms).unknown_reason,
+            Some(ReconnectUnknownReason::NotReady)
+        );
+        let panicked = tokio::spawn(async move {
+            let _g = guard;
+            panic!("rehydrate panic");
+        })
+        .await;
+        assert!(panicked.is_err());
+        assert_eq!(
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms).class,
+            ReconnectPeerClass::Other
+        );
+
+        // Test 14: fresh private TaskListSync and fresh private KvStoreSync do NOT hold the gate.
+        let fresh_list = crdt::TaskListSync::new(
+            crdt::TaskList::new(
+                crdt::TaskListId::from_topic("fresh-list"),
+                "Fresh".to_string(),
+                saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+            ),
+            std::sync::Arc::clone(&alice_pubsub),
+            "fresh-list".to_string(),
+            saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+        )
+        .expect("fresh list");
+        fresh_list
+            .start_with_spawner(|fut| alice.spawn_tracked(fut))
+            .await
+            .expect("start fresh list");
+        let fresh_kv = kv::KvStoreSync::new(
+            kv::KvStore::new(
+                kv::KvStoreId::new([0x51; 32]),
+                "FreshKv".to_string(),
+                alice.agent_id(),
+                kv::AccessPolicy::Signed,
+            )
+            .expect("fresh kv store"),
+            std::sync::Arc::clone(&alice_pubsub),
+            "fresh-kv".to_string(),
+            saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+            Some(alice.agent_id()),
+        )
+        .expect("fresh kv");
+        fresh_kv
+            .start_with_spawner(|fut| alice.spawn_tracked(fut))
+            .await
+            .expect("start fresh kv");
+        let fresh_res = classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms);
+        assert_eq!(fresh_res.class, ReconnectPeerClass::Other);
+        assert_eq!(fresh_res.unsettled_topics, 0);
+
+        // Restored TaskListSync (started with pre-loaded content) holds the gate until heard or 24 h.
+        let mut loaded_list = crdt::TaskList::new(
+            crdt::TaskListId::from_topic("restored-list"),
+            "Restored".to_string(),
+            saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+        );
+        let tid = crdt::TaskId::from_bytes([0x52; 32]);
+        let item = crdt::TaskItem::new(
+            tid,
+            crdt::TaskMetadata::new("t1", "", 128, alice.agent_id(), 1000),
+            saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+        );
+        loaded_list
+            .add_task(
+                item,
+                saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+                1,
+            )
+            .expect("add task");
+        let restored_list = crdt::TaskListSync::new(
+            loaded_list,
+            std::sync::Arc::clone(&alice_pubsub),
+            "restored-list".to_string(),
+            saorsa_gossip_types::PeerId::new(alice.machine_id().0),
+        )
+        .expect("restored list");
+        restored_list
+            .start_with_spawner(|fut| alice.spawn_tracked(fut))
+            .await
+            .expect("start restored list");
+
+        let unsettled_res =
+            classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms);
+        assert_eq!(unsettled_res.class, ReconnectPeerClass::Unknown);
+        assert_eq!(
+            unsettled_res.unknown_reason,
+            Some(ReconnectUnknownReason::UnsettledTopic)
+        );
+        assert_eq!(unsettled_res.unsettled_topics, 1);
+
+        // Advance paused clock by 24 h: unsettled window expires -> Other.
+        tokio::time::advance(gossip::reconnect_partners::RECONNECT_UNSETTLED_WINDOW).await;
+        let expired_res = classify_reconnect_peer(alice_net.as_ref(), &ctx, stranger_peer, now_ms);
+        assert_eq!(expired_res.class, ReconnectPeerClass::Other);
+        assert_eq!(expired_res.unsettled_topics, 0);
+
+        fresh_list.cancel_sync();
+        fresh_kv.cancel_sync();
+        restored_list.cancel_sync();
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn redial_peer_recovers_during_first_wait_logs_would_skip_false() {
+        let plane = "redial-recover-first-wait";
+        network::sim::register(plane, &network::sim::SimFabric::new(25959));
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 28, 20, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 28, 21, empty.clone()).await;
+        let carol = build_redial_sim_agent(dir.path(), "carol", plane, 28, 22, empty).await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let carol_net = carol.network().expect("carol net").clone();
+        let alice_addr = std::net::SocketAddr::from(([198, 18, 28, 20], 5483));
+        let bob_addr = std::net::SocketAddr::from(([198, 18, 28, 21], 5483));
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let carol_id = carol.machine_id().0;
+
+        RECONNECT_SEQUENCE_OUTCOMES
+            .lock()
+            .expect("outcomes")
+            .remove(&carol_id);
+
+        alice.start_network_event_listener();
+        alice.replace_group_rosters_for_gossip(Vec::new()).await;
+        alice.identity_discovery_cache.write().await.insert(
+            carol.agent_id(),
+            test_discovered_agent(
+                carol.agent_id(),
+                carol.machine_id(),
+                Vec::new(),
+                Agent::unix_timestamp_secs(),
+            ),
+        );
+
+        // Keep Bob connected so Alice is not isolated.
+        alice_net.connect_addr(bob_addr).await.expect("connect bob");
+        await_quiesced_connection(&alice_net, &bob_peer, std::time::Duration::from_millis(200))
+            .await;
+
+        // Emit disconnect for Carol, then Carol reconnects within 100 ms (before first 1 s wait).
+        alice_net.emit_event(network::NetworkEvent::PeerDisconnected {
+            peer_id: carol_id,
+            reason: network::DisconnectReason::Transport,
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        carol_net
+            .connect_addr(alice_addr)
+            .await
+            .expect("carol connects during first wait");
+
+        let mut records = Vec::new();
+        for _ in 0..200 {
+            records = RECONNECT_SEQUENCE_OUTCOMES
+                .lock()
+                .expect("outcomes")
+                .get(&carol_id)
+                .cloned()
+                .unwrap_or_default();
+            if !records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, ReconnectOutcome::Superseded);
+        assert!(!records[0].would_skip);
+        assert_eq!(records[0].isolated, None);
+        assert_eq!(records[0].dials, 0);
 
         let _ = alice.shutdown().await;
         let _ = bob.shutdown().await;

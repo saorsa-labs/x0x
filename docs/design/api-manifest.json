@@ -4035,7 +4035,7 @@
     {
       "category": "named-groups",
       "cli_name": "group leave",
-      "description": "Leave a group (sole-member leave deletes the group)",
+      "description": "Leave a group (sole-member leave deletes; non-member forgets locally with durable token)",
       "effect": "destructive",
       "method": "DELETE",
       "path": "/groups/:id",

@@ -1518,6 +1518,11 @@ pub struct DirectMessaging {
     last_ack_publish_ms: Mutex<Option<u64>>,
 }
 
+#[cfg(test)]
+pub(crate) struct PeerDiagnosticsLockGuard<'a>(
+    #[allow(dead_code)] std::sync::MutexGuard<'a, HashMap<AgentId, DirectPeerDiagnosticsState>>,
+);
+
 /// #380 leaf-reverse-ACK: Direct/typed ACK hedge outcome record.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AckDirectHedgeOutcomeRecord {
@@ -1608,6 +1613,29 @@ impl DirectMessaging {
     pub async fn lookup_agent(&self, machine_id: &MachineId) -> Option<AgentId> {
         let map = self.machine_to_agent.read().await;
         map.get(machine_id).copied()
+    }
+
+    /// Non-blocking lookup of AgentId from MachineId. Returns `Err(())` when
+    /// the map lock is currently held by a writer.
+    pub(crate) fn try_lookup_agent(&self, machine_id: &MachineId) -> Result<Option<AgentId>, ()> {
+        let map = self.machine_to_agent.try_read().map_err(|_| ())?;
+        Ok(map.get(machine_id).copied())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn write_lock_machine_to_agent_for_test(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<MachineId, AgentId>> {
+        self.machine_to_agent.write().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_peer_diagnostics_for_test(&self) -> PeerDiagnosticsLockGuard<'_> {
+        PeerDiagnosticsLockGuard(
+            self.peer_diagnostics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Mark an agent as connected.

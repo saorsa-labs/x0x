@@ -1644,6 +1644,11 @@ struct GroupEagerRoster {
     active_agents: Vec<AgentId>,
 }
 
+#[cfg(test)]
+pub(crate) struct GroupRostersWriteGuard<'a>(
+    #[allow(dead_code)] tokio::sync::RwLockWriteGuard<'a, HashMap<String, GroupEagerRoster>>,
+);
+
 #[derive(Clone)]
 struct GroupTopicBinding {
     name: String,
@@ -1839,6 +1844,7 @@ pub struct PubSubManager {
     passthrough_refresh_runs: AtomicU64,
     topic_id_by_name: Arc<std::sync::RwLock<HashMap<String, TopicId>>>,
     group_rosters: RwLock<HashMap<String, GroupEagerRoster>>,
+    reconnect_partners: Arc<super::reconnect_partners::ReconnectPartners>,
     group_delivery: Arc<GroupDeliveryPolicy>,
     group_delivery_feed: tokio::sync::Mutex<GroupDeliveryFeed>,
     group_authority: std::sync::OnceLock<crate::owner_trust::OwnerTrust>,
@@ -2201,6 +2207,57 @@ impl PubSubManager {
         });
     }
 
+    pub(crate) fn reconnect_partners(&self) -> &Arc<super::reconnect_partners::ReconnectPartners> {
+        &self.reconnect_partners
+    }
+
+    pub(crate) fn try_partner(
+        &self,
+        agents: &[AgentId],
+        now: tokio::time::Instant,
+    ) -> super::reconnect_partners::PartnerMatch {
+        use super::reconnect_partners::{PartnerMatch, PartnerUnsureReason};
+
+        let mut lock_failed = false;
+        match self.group_rosters.try_read() {
+            Ok(rosters) => {
+                if rosters
+                    .values()
+                    .any(|r| agents.iter().any(|a| r.active_agents.contains(a)))
+                {
+                    return PartnerMatch::Group;
+                }
+            }
+            Err(_) => {
+                lock_failed = true;
+            }
+        }
+
+        let mut any_unsettled = false;
+        match self.reconnect_partners.try_crdt_partner(agents, now) {
+            Ok((true, _)) => return PartnerMatch::Crdt,
+            Ok((false, unsettled)) => any_unsettled = unsettled,
+            Err(()) => lock_failed = true,
+        }
+
+        if lock_failed {
+            PartnerMatch::Unsure(PartnerUnsureReason::Lock)
+        } else if !self.reconnect_partners.is_ready() {
+            PartnerMatch::Unsure(PartnerUnsureReason::NotReady)
+        } else if !self.reconnect_partners.rosters_published() {
+            PartnerMatch::Unsure(PartnerUnsureReason::RostersUnpublished)
+        } else if any_unsettled {
+            PartnerMatch::Unsure(PartnerUnsureReason::UnsettledTopic)
+        } else {
+            PartnerMatch::NotPartner
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn write_lock_group_rosters_for_test(&self) -> GroupRostersWriteGuard<'_> {
+        GroupRostersWriteGuard(self.group_rosters.write().await)
+    }
+
     /// Replace committed group rosters. The daemon calls this after group
     /// commits and at startup; transport connection changes are read live on
     /// each ordinary peer refresh.
@@ -2226,6 +2283,15 @@ impl PubSubManager {
 
     /// Replace committed group rosters, each with its delivery policy.
     pub async fn replace_group_rosters_with_policy(&self, rosters: Vec<GroupGossipRoster>) {
+        self.replace_group_rosters_with_policy_and_held_back(rosters, false)
+            .await;
+    }
+
+    pub(crate) async fn replace_group_rosters_with_policy_and_held_back(
+        &self,
+        rosters: Vec<GroupGossipRoster>,
+        any_held_back_without_hint: bool,
+    ) {
         // Held to the end, so that admissions and eager preferences always come
         // from the same call.
         let _writer_guard = self.group_preference_apply_locks.roster_update.lock().await;
@@ -2249,6 +2315,8 @@ impl PubSubManager {
         );
         let mut current = self.group_rosters.write().await;
         if *current == next {
+            self.reconnect_partners
+                .set_rosters_published(!any_held_back_without_hint);
             return;
         }
         let changed_groups: HashSet<String> = current
@@ -2267,6 +2335,8 @@ impl PubSubManager {
             }
         }
         *current = next;
+        self.reconnect_partners
+            .set_rosters_published(!any_held_back_without_hint);
         drop(current);
         #[cfg(test)]
         {
@@ -3267,6 +3337,7 @@ impl PubSubManager {
         #[cfg(test)]
         let reads = Arc::new(AtomicU64::new(0));
 
+        let local_agent_id = signing.agent_id;
         let manager = Self {
             network,
             plumtree,
@@ -3307,6 +3378,9 @@ impl PubSubManager {
             passthrough_refresh_runs: AtomicU64::new(0),
             topic_id_by_name: Arc::new(std::sync::RwLock::new(HashMap::new())),
             group_rosters: RwLock::new(HashMap::new()),
+            reconnect_partners: Arc::new(super::reconnect_partners::ReconnectPartners::new(
+                local_agent_id,
+            )),
             group_delivery,
             group_delivery_feed: tokio::sync::Mutex::new(GroupDeliveryFeed::default()),
             group_authority: std::sync::OnceLock::new(),

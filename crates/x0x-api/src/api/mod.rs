@@ -2698,7 +2698,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         method: Method::Delete,
         path: "/groups/:id",
         cli_name: "group leave",
-        description: "Leave a group (sole-member leave deletes the group)",
+        description: "Leave a group (sole-member leave deletes; non-member forgets locally with durable token)",
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,

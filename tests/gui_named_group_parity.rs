@@ -1810,6 +1810,7 @@ fn response_fields(method: Method, path: &str) -> &'static [&'static str] {
         (Method::Get, "/history", &["records"]),
         (Method::Get, "/groups/:id/members", &["members"]),
         (Method::Get, "/groups/:id/requests", &["requests"]),
+        (Method::Post, "/groups/:id/requests", &["request_id"]),
         (Method::Get, "/groups", &["groups"]),
         (Method::Post, "/groups", &["group_id", "policy"]),
         (Method::Post, "/groups/join", &["group_id", "group_name"]),
@@ -1819,7 +1820,18 @@ fn response_fields(method: Method, path: &str) -> &'static [&'static str] {
             "/groups/:id/invite",
             &["invite_link", "expires_at"],
         ),
-        (Method::Delete, "/groups/:id", &["deleted"]),
+        (
+            Method::Delete,
+            "/groups/:id",
+            &[
+                "deleted",
+                "left",
+                "local_only",
+                "forgotten",
+                "pending_request_open",
+                "cleanup_incomplete",
+            ],
+        ),
         (Method::Get, "/groups/discover", &["groups"]),
         (Method::Get, "/groups/discover/nearby", &["groups"]),
         (
