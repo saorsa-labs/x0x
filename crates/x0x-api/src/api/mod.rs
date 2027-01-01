@@ -4229,15 +4229,12 @@ mod tests {
                 RouteEffect::Read => assert!(
                     ep.reversible,
                     "read endpoint {} {} must be reversible",
-                    ep.method,
-                    ep.path
+                    ep.method, ep.path
                 ),
                 RouteEffect::Send | RouteEffect::Destructive => assert!(
                     !ep.reversible,
                     "{} endpoint {} {} must not be reversible",
-                    ep.effect,
-                    ep.method,
-                    ep.path
+                    ep.effect, ep.method, ep.path
                 ),
                 RouteEffect::Write => {}
             }

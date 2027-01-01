@@ -209,16 +209,14 @@ fn every_endpoint_manifest_metadata_is_valid() {
             assert!(
                 reversible,
                 "read endpoint {} {} must be reversible",
-                ep.method,
-                ep.path
+                ep.method, ep.path
             );
         }
         if matches!(effect, "send" | "destructive") {
             assert!(
                 !reversible,
                 "{effect} endpoint {} {} must not be reversible",
-                ep.method,
-                ep.path
+                ep.method, ep.path
             );
         }
         let since = entry["since"].as_str().expect("since must be a string");

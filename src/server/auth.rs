@@ -682,12 +682,14 @@ pub(in crate::server) fn route_auth_requirement(
         return "none";
     }
     if *method == Method::POST
-        && matches!(concrete.as_str(), SESSION_REFRESH_PATH | SESSION_REVOKE_PATH)
+        && matches!(
+            concrete.as_str(),
+            SESSION_REFRESH_PATH | SESSION_REVOKE_PATH
+        )
     {
         return "session_only";
     }
-    if requires_durable_owner(method, &concrete)
-        || is_handler_durable_owner(method, path_template)
+    if requires_durable_owner(method, &concrete) || is_handler_durable_owner(method, path_template)
     {
         return "durable_owner";
     }
