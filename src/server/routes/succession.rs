@@ -155,7 +155,10 @@ pub(in crate::server) async fn user_key_commitment(
         Err(e) => return bad_request(format!("failed to issue commitment: {e}")),
     };
     let accepted = {
-        let mut store = state.succession.write().await;
+        let mut store = state
+            .succession
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match store.record_commitment(&state.succession_path, commitment.clone()) {
             Ok(accepted) => accepted,
             Err(e) => return map_succession_error(e),
@@ -189,7 +192,10 @@ pub(in crate::server) async fn user_key_rotate(
     }
     let accepted_at_ms = unix_now_ms();
     let accepted = {
-        let mut store = state.succession.write().await;
+        let mut store = state
+            .succession
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match store.record_link(&state.succession_path, req.link, accepted_at_ms) {
             Ok(accepted) => accepted,
             Err(e) => return map_succession_error(e),
@@ -218,7 +224,10 @@ pub(in crate::server) async fn user_key_recover(
     }
     let accepted_at_ms = unix_now_ms();
     let accepted = {
-        let mut store = state.succession.write().await;
+        let mut store = state
+            .succession
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match store.record_recovery(&state.succession_path, req.recovery, accepted_at_ms) {
             Ok(accepted) => accepted,
             Err(e) => return map_succession_error(e),
@@ -290,7 +299,10 @@ pub(in crate::server) async fn user_key_revoke(
         }
     };
     let accepted_at_ms = unix_now_ms();
-    let mut store = state.succession.write().await;
+    let mut store = state
+        .succession
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(e) = store.record_revocation(&state.succession_path, revocation, accepted_at_ms) {
         return map_succession_error(e);
     }
@@ -315,7 +327,11 @@ pub(in crate::server) async fn user_lineage(
         Ok(raw) => raw,
         Err(err) => return err,
     };
-    let lineage = state.succession.read().await.user_lineage(&UserId(raw));
+    let lineage = state
+        .succession
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .user_lineage(&UserId(raw));
     (
         StatusCode::OK,
         Json(
@@ -347,7 +363,10 @@ pub(in crate::server) async fn owner_agent_succeed(
     }
     let now_ms = unix_now_ms();
     let accepted = {
-        let mut store = state.succession.write().await;
+        let mut store = state
+            .succession
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match store.record_agent_succession(
             &state.succession_path,
             req.succession,
@@ -378,7 +397,11 @@ pub(in crate::server) async fn agent_lineage(
         Ok(raw) => raw,
         Err(err) => return err,
     };
-    let lineage = state.succession.read().await.agent_lineage(&AgentId(raw));
+    let lineage = state
+        .succession
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .agent_lineage(&AgentId(raw));
     (
         StatusCode::OK,
         Json(
@@ -467,7 +490,10 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT);
             let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
             {
-                let mut store = state.succession.write().await;
+                let mut store = state
+                    .succession
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 store.record_commitment(&state.succession_path, c).unwrap();
             }
             let (status, lin) =
@@ -486,7 +512,10 @@ mod tests {
         let o2 = UserKeypair::generate().unwrap();
         let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
         {
-            let mut store = state.succession.write().await;
+            let mut store = state
+                .succession
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.record_commitment(&state.succession_path, c).unwrap();
         }
         let link = UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
@@ -504,7 +533,10 @@ mod tests {
         assert_eq!(body["data"]["accepted"], true);
 
         let accepted_at = body["data"]["accepted_at_ms"].as_u64().unwrap();
-        let store = state.succession.read().await;
+        let store = state
+            .succession
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(store.is_new_owner_sig_allowed(&o1.user_id(), accepted_at - 1));
         assert!(!store.is_new_owner_sig_allowed(&o1.user_id(), accepted_at));
     }
@@ -516,7 +548,10 @@ mod tests {
         let o2 = UserKeypair::generate().unwrap();
         let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
         {
-            let mut store = state.succession.write().await;
+            let mut store = state
+                .succession
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             store
                 .record_commitment(&state.succession_path, c.clone())
                 .unwrap();
@@ -562,7 +597,7 @@ mod tests {
         assert!(state
             .succession
             .read()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_owner_retired_or_revoked(&o1.user_id()));
     }
 

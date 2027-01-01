@@ -138,6 +138,8 @@ pub struct OwnerTrust {
     local_owner_cert: Arc<std::sync::RwLock<Option<AgentCertificate>>>,
     evidence: Arc<std::sync::RwLock<std::sync::Weak<crate::peer_evidence::EvidenceRuntime>>>,
     devices: Arc<std::sync::RwLock<Option<Arc<OwnerSyncStore>>>>,
+    succession:
+        Arc<std::sync::RwLock<Option<Arc<std::sync::RwLock<crate::succession::SuccessionStore>>>>>,
     /// The agent's authenticated agent→machine bindings (#890). The default
     /// is an empty cache, which owner-trusts nothing.
     bindings: AuthenticatedMachineBindings,
@@ -162,6 +164,7 @@ impl Default for OwnerTrust {
             local_owner_cert: Arc::new(std::sync::RwLock::new(None)),
             evidence: Default::default(),
             devices: Arc::new(std::sync::RwLock::new(None)),
+            succession: Arc::new(std::sync::RwLock::new(None)),
             bindings: AuthenticatedMachineBindings::default(),
             announced: Arc::new(std::sync::RwLock::new(None)),
             grants: Arc::new(std::sync::RwLock::new(None)),
@@ -202,6 +205,7 @@ impl OwnerTrust {
             local_owner_cert: Arc::new(std::sync::RwLock::new(None)),
             evidence: Default::default(),
             devices: Arc::new(std::sync::RwLock::new(None)),
+            succession: Arc::new(std::sync::RwLock::new(None)),
             bindings,
             announced: Arc::new(std::sync::RwLock::new(None)),
             grants: Arc::new(std::sync::RwLock::new(None)),
@@ -770,6 +774,28 @@ impl OwnerTrust {
 
     pub(crate) fn device_store(&self) -> Option<Arc<OwnerSyncStore>> {
         self.devices
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Install the shared user-key succession store for read-time lineage
+    /// stance carry-over. Every clone sees it.
+    pub fn install_succession_store(
+        &self,
+        store: Arc<std::sync::RwLock<crate::succession::SuccessionStore>>,
+    ) {
+        let mut slot = self
+            .succession
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(store);
+    }
+
+    pub(crate) fn succession_store(
+        &self,
+    ) -> Option<Arc<std::sync::RwLock<crate::succession::SuccessionStore>>> {
+        self.succession
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -1419,7 +1445,7 @@ impl OwnerTrust {
     ) -> NonblockingEval<crate::user_trust::UserTrustDecision> {
         use crate::user_trust::{
             evaluate as evaluate_user_trust, PerAgentTrust, UserTrustDecision, UserTrustIndex,
-            UserTrustState, VerifiedCertEvidence,
+            UserTrustState,
         };
 
         if per_agent == PerAgentTrust::Blocked {
@@ -1452,8 +1478,8 @@ impl OwnerTrust {
             NonblockingEval::Done(owner) => owner,
             NonblockingEval::Busy => return NonblockingEval::Busy,
         };
-        let evidence = verified_owner.map(|uid| VerifiedCertEvidence { user_id: uid.0 });
-        let decision = evaluate_user_trust(per_agent, evidence.as_ref(), &index);
+        let decision =
+            self.resolve_user_trust_decision(per_agent, verified_owner, &index, has_blocked);
         if decision != UserTrustDecision::Accept || per_agent == PerAgentTrust::Allowed {
             return NonblockingEval::Done(decision);
         }
@@ -1478,6 +1504,74 @@ impl OwnerTrust {
             }
         }
         NonblockingEval::Done(UserTrustDecision::Accept)
+    }
+
+    fn resolve_user_trust_decision(
+        &self,
+        per_agent: crate::user_trust::PerAgentTrust,
+        verified_owner: Option<UserId>,
+        index: &crate::user_trust::UserTrustIndex,
+        has_blocked: bool,
+    ) -> crate::user_trust::UserTrustDecision {
+        use crate::user_trust::{
+            evaluate as evaluate_user_trust, PerAgentTrust, UserTrustDecision, UserTrustState,
+            VerifiedCertEvidence,
+        };
+        use x0x_identity::user_key_link::Stance;
+
+        if per_agent == PerAgentTrust::Blocked {
+            return UserTrustDecision::Reject;
+        }
+        if let Some(owner) = verified_owner {
+            if let Some(succession) = self.succession_store() {
+                let guard = succession
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(resolved) = guard.resolve_user_stance_with(&owner, has_blocked, || {
+                    index
+                        .values()
+                        .filter_map(|state| match state {
+                            UserTrustState::Allowed { user_id, .. } => {
+                                Some((UserId(*user_id), Stance::Allow))
+                            }
+                            UserTrustState::Blocked { user_id, .. } => {
+                                Some((UserId(*user_id), Stance::Block))
+                            }
+                            UserTrustState::Removed { .. } => None,
+                        })
+                        .collect()
+                }) {
+                    return match resolved {
+                        Some(Stance::Block) => UserTrustDecision::Reject,
+                        Some(Stance::Allow) => UserTrustDecision::Accept,
+                        Some(Stance::Disclose) | None => UserTrustDecision::FallThrough,
+                    };
+                }
+            }
+        }
+        let evidence = verified_owner.map(|uid| VerifiedCertEvidence { user_id: uid.0 });
+        evaluate_user_trust(per_agent, evidence.as_ref(), index)
+    }
+
+    /// Whether `owner` or any key in its verified succession lineage is
+    /// blocked in the installed [`OwnerSyncStore`]'s user-trust index.
+    pub(crate) async fn is_user_blocked_in_lineage(&self, owner: &UserId) -> bool {
+        let Some(devices) = self.device_store() else {
+            return false;
+        };
+        let index = devices.user_trust_index().await;
+        let has_blocked = index
+            .values()
+            .any(|state| matches!(state, crate::user_trust::UserTrustState::Blocked { .. }));
+        if !has_blocked {
+            return false;
+        }
+        self.resolve_user_trust_decision(
+            crate::user_trust::PerAgentTrust::Unknown,
+            Some(*owner),
+            &index,
+            has_blocked,
+        ) == crate::user_trust::UserTrustDecision::Reject
     }
 
     /// Whether a local DM-allow record admits direct messages from
@@ -2055,6 +2149,15 @@ impl crate::Agent {
         // loop so owner-admitted streams close within the event bound.
         store.set_device_change_notify(std::sync::Arc::clone(&self.stream_reauth));
         self.owner_trust.install_device_store(store);
+    }
+
+    /// Install the shared user-key succession store for read-time lineage
+    /// stance carry-over in user-trust and contact-request gates.
+    pub fn install_succession_store(
+        &self,
+        store: Arc<std::sync::RwLock<crate::succession::SuccessionStore>>,
+    ) {
+        self.owner_trust.install_succession_store(store);
     }
 
     /// Whether `(agent_id, machine_id)` is owner-trusted (ADR-0070 §1). See
