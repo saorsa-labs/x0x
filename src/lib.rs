@@ -10101,6 +10101,59 @@ pub(crate) async fn ingest_share_grant_revocation_records(
     inserted
 }
 
+/// Verify and apply one inbound `x0x.revocation.v4` payload (#2478).
+///
+/// Decodes strictly with size bounds, runs stateless signature and structural
+/// verification outside the store lock, then applies and atomically persists
+/// to `path` under the shared [`succession::SuccessionStore`] write lock.
+/// Invalid, duplicate, or poisoned-store writes are ignored cleanly without
+/// panicking. Returns `true` when the store state changed and was persisted.
+pub(crate) fn ingest_revocation_v4_payload(
+    store: &std::sync::RwLock<succession::SuccessionStore>,
+    path: &std::path::Path,
+    payload: &[u8],
+    now_ms: u64,
+) -> bool {
+    if payload.len() > succession::MAX_REVOCATION_V4_PAYLOAD_BYTES {
+        tracing::debug!(
+            len = payload.len(),
+            "v4 succession payload rejected: exceeds size cap"
+        );
+        return false;
+    }
+    let record = match succession::SuccessionWireRecord::decode(payload) {
+        Ok(record) => record,
+        Err(err) => {
+            tracing::debug!(%err, "v4 succession payload rejected: malformed wire bytes");
+            return false;
+        }
+    };
+    if let Err(err) = record.verify_stateless(now_ms / 1000) {
+        tracing::debug!(
+            %err,
+            "v4 succession payload rejected: stateless verification failed"
+        );
+        return false;
+    }
+    let mut guard = store
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(reason) = guard.poisoned_reason() {
+        tracing::warn!(
+            reason,
+            "v4 succession payload ignored: local succession store is poisoned"
+        );
+        return false;
+    }
+    match guard.ingest_wire_record(path, record, now_ms) {
+        Ok(changed) => changed,
+        Err(err) => {
+            tracing::debug!(%err, "v4 succession record rejected by succession store");
+            false
+        }
+    }
+}
+
 /// #1107: whether the consent record at `path` applies to `identity`.
 ///
 /// A missing, unreadable or corrupt record is "not consented"; it never
@@ -20710,6 +20763,11 @@ impl Agent {
             .pubsub()
             .subscribe(REVOCATION_V3_TOPIC.to_string())
             .await;
+        // #2478 / #2750: user-key and agent-key succession records (v4 carrier).
+        let mut sub_revocation_v4 = runtime
+            .pubsub()
+            .subscribe(REVOCATION_V4_TOPIC.to_string())
+            .await;
         let mut sub_move_activation = runtime
             .pubsub()
             .subscribe(MOVE_ACTIVATION_TOPIC.to_string())
@@ -20750,6 +20808,7 @@ impl Agent {
                 MachineV3(crate::gossip::PubSubMessage),
                 RevocationV2(crate::gossip::PubSubMessage),
                 RevocationV3(crate::gossip::PubSubMessage),
+                RevocationV4(crate::gossip::PubSubMessage),
                 MoveActivation(crate::gossip::PubSubMessage),
             }
 
@@ -20811,6 +20870,7 @@ impl Agent {
                     Some(m) = sub_machine_v3.recv() => DiscoveryMessage::MachineV3(m),
                     Some(m) = sub_revocation_v2.recv() => DiscoveryMessage::RevocationV2(m),
                     Some(m) = sub_revocation_v3.recv() => DiscoveryMessage::RevocationV3(m),
+                    Some(m) = sub_revocation_v4.recv() => DiscoveryMessage::RevocationV4(m),
                     Some(m) = sub_move_activation.recv() => DiscoveryMessage::MoveActivation(m),
                     // Required for PROMPT shutdown: without this arm the listener
                     // only exits when every gossip subscription closes (the
@@ -21232,6 +21292,31 @@ impl Agent {
                             &msg.payload,
                         )
                         .await;
+                        continue;
+                    }
+                    // #2478 / #2750: user-key and agent-key succession records on the v4 carrier.
+                    DiscoveryMessage::RevocationV4(msg) => {
+                        if !msg.verified {
+                            continue;
+                        }
+                        if let Some(store) = owner_trust_for_listener.succession_store() {
+                            let path = owner_trust_for_listener.succession_path().or_else(|| {
+                                identity_dir_for_listener
+                                    .as_ref()
+                                    .map(|dir| dir.join(succession::USER_SUCCESSION_FILE))
+                            });
+                            if let Some(path) = path {
+                                let payload = msg.payload;
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                                    .unwrap_or(0);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    ingest_revocation_v4_payload(&store, &path, &payload, now_ms)
+                                })
+                                .await;
+                            }
+                        }
                         continue;
                     }
                     // ADR-0043 §3.3: a carried ActivationBundle under the
@@ -73865,5 +73950,101 @@ mod announce_blob_consent_tests {
             "NewMachineName"
         );
         agent.shutdown().await;
+    }
+
+    #[test]
+    fn revocation_v4_inbound_ingest_verify_persist_dedupe_and_poisoned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(succession::USER_SUCCESSION_FILE);
+        let store = std::sync::RwLock::new(succession::SuccessionStore::new());
+
+        let o1 = identity::UserKeypair::generate().unwrap();
+        let o2 = identity::UserKeypair::generate().unwrap();
+        let commitment = x0x_identity::user_key_link::NextKeyCommitment::issue(
+            &o1,
+            o2.public_key().as_bytes(),
+            1,
+            100,
+        )
+        .unwrap();
+        let link = x0x_identity::user_key_link::UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
+
+        let commit_bytes = succession::SuccessionWireRecord::NextKeyCommitment(commitment.clone())
+            .encode()
+            .unwrap();
+        let link_bytes = succession::SuccessionWireRecord::UserKeyLink(link)
+            .encode()
+            .unwrap();
+
+        // Malformed, oversized, and tampered payloads are rejected cleanly.
+        assert!(!ingest_revocation_v4_payload(
+            &store, &path, b"garbage", 1_000
+        ));
+        assert!(!ingest_revocation_v4_payload(
+            &store,
+            &path,
+            &vec![0u8; succession::MAX_REVOCATION_V4_PAYLOAD_BYTES + 1],
+            1_000,
+        ));
+        let mut bad_commit = commitment;
+        bad_commit.signature[0] ^= 0x55;
+        let bad_commit_bytes = succession::SuccessionWireRecord::NextKeyCommitment(bad_commit)
+            .encode()
+            .unwrap();
+        assert!(!ingest_revocation_v4_payload(
+            &store,
+            &path,
+            &bad_commit_bytes,
+            1_000
+        ));
+        assert!(!path.exists());
+
+        // Valid commitment persists; duplicate replay is a clean no-op.
+        assert!(ingest_revocation_v4_payload(
+            &store,
+            &path,
+            &commit_bytes,
+            1_000
+        ));
+        assert!(!ingest_revocation_v4_payload(
+            &store,
+            &path,
+            &commit_bytes,
+            1_500
+        ));
+
+        // Valid link persists; duplicate replay is a clean no-op.
+        assert!(ingest_revocation_v4_payload(
+            &store,
+            &path,
+            &link_bytes,
+            2_000
+        ));
+        assert!(!ingest_revocation_v4_payload(
+            &store,
+            &path,
+            &link_bytes,
+            2_500
+        ));
+
+        let reloaded = succession::SuccessionStore::load(&path).unwrap();
+        assert!(reloaded.user_lineage(&o1.user_id()).retired);
+        assert_eq!(
+            reloaded.user_lineage(&o1.user_id()).successor,
+            Some(hex::encode(o2.user_id().0))
+        );
+
+        // Poisoned store refuses inbound records cleanly without touching disk.
+        let poisoned_path = dir.path().join("poisoned-succession.bin");
+        std::fs::write(&poisoned_path, b"corrupt-on-disk").unwrap();
+        let poisoned =
+            std::sync::RwLock::new(succession::SuccessionStore::poisoned("corrupt test".into()));
+        assert!(!ingest_revocation_v4_payload(
+            &poisoned,
+            &poisoned_path,
+            &commit_bytes,
+            3_000
+        ));
+        assert_eq!(std::fs::read(&poisoned_path).unwrap(), b"corrupt-on-disk");
     }
 }

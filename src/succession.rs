@@ -9,19 +9,209 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
-use ant_quic::crypto::raw_public_keys::pqc::MlDsaPublicKey;
+use ant_quic::crypto::raw_public_keys::pqc::{verify_with_ml_dsa, MlDsaPublicKey, MlDsaSignature};
 use serde::{Deserialize, Serialize};
 use x0x_identity::agent_key_link::{AgentKeyLinkError, AgentKeySuccession};
 use x0x_identity::identity::{AgentCertificate, AgentId, UserId};
 use x0x_identity::user_key_link::{
     NextKeyCommitment, Stance, SuccessionLedger, UserKeyLink, UserKeyLinkError, UserKeyRecovery,
     UserKeyRevocation, MAX_LINEAGE_DEPTH, MAX_STATEMENTS_PER_KIND, USER_PUBLIC_KEY_LEN,
+    USER_SIGNATURE_LEN,
 };
 
 pub const USER_SUCCESSION_FILE: &str = "user-succession.bin";
 pub const USER_SUCCESSION_MAGIC: &[u8; 4] = b"X0US";
 pub const USER_SUCCESSION_VERSION: u16 = 2;
 const HEADER_LEN: usize = USER_SUCCESSION_MAGIC.len() + 2;
+
+pub const REVOCATION_V4_WIRE_MAGIC: &[u8; 4] = b"X0R4";
+pub const REVOCATION_V4_WIRE_VERSION: u16 = 1;
+const REVOCATION_V4_HEADER_LEN: usize = REVOCATION_V4_WIRE_MAGIC.len() + 2;
+/// Hard size cap for a single `x0x.revocation.v4` gossip payload.
+/// Largest valid variant (`AgentSuccession` + `AgentCertificate`) is ~18.2 KiB.
+pub const MAX_REVOCATION_V4_PAYLOAD_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SuccessionWireError {
+    #[error("revocation v4 payload exceeds {MAX_REVOCATION_V4_PAYLOAD_BYTES} bytes")]
+    Oversized,
+    #[error("revocation v4 payload has truncated header")]
+    TruncatedHeader,
+    #[error("revocation v4 payload has bad magic")]
+    BadMagic,
+    #[error("revocation v4 payload has unsupported version {0}")]
+    UnsupportedVersion(u16),
+    #[error("revocation v4 bincode codec error: {0}")]
+    Bincode(String),
+}
+
+/// Versioned wire record carried on [`crate::REVOCATION_V4_TOPIC`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SuccessionWireRecord {
+    NextKeyCommitment(NextKeyCommitment),
+    UserKeyLink(UserKeyLink),
+    UserKeyRecovery(UserKeyRecovery),
+    UserKeyRevocation(UserKeyRevocation),
+    AgentSuccession {
+        succession: AgentKeySuccession,
+        owner_cert: AgentCertificate,
+    },
+}
+
+fn parse_user_pk(bytes: &[u8], which: &'static str) -> Result<MlDsaPublicKey, UserKeyLinkError> {
+    if bytes.len() != USER_PUBLIC_KEY_LEN {
+        return Err(UserKeyLinkError::InvalidPublicKey(which));
+    }
+    MlDsaPublicKey::from_bytes(bytes).map_err(|_| UserKeyLinkError::InvalidPublicKey(which))
+}
+
+fn verify_ml_dsa_sig(
+    pk: &MlDsaPublicKey,
+    msg: &[u8],
+    sig_bytes: &[u8],
+    which: &'static str,
+) -> Result<(), UserKeyLinkError> {
+    if sig_bytes.len() != USER_SIGNATURE_LEN {
+        return Err(UserKeyLinkError::InvalidSignature(which));
+    }
+    let sig = MlDsaSignature::from_bytes(sig_bytes)
+        .map_err(|_| UserKeyLinkError::InvalidSignature(which))?;
+    verify_with_ml_dsa(pk, msg, &sig).map_err(|_| UserKeyLinkError::InvalidSignature(which))
+}
+
+impl SuccessionWireRecord {
+    /// Encode as `REVOCATION_V4_WIRE_MAGIC || version_le || strict_bincode(self)`.
+    pub fn encode(&self) -> Result<Vec<u8>, SuccessionWireError> {
+        use bincode::Options;
+        let max_body = (MAX_REVOCATION_V4_PAYLOAD_BYTES - REVOCATION_V4_HEADER_LEN) as u64;
+        let body = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(max_body)
+            .reject_trailing_bytes()
+            .serialize(self)
+            .map_err(|e| SuccessionWireError::Bincode(e.to_string()))?;
+        let mut out = Vec::with_capacity(REVOCATION_V4_HEADER_LEN + body.len());
+        out.extend_from_slice(REVOCATION_V4_WIRE_MAGIC);
+        out.extend_from_slice(&REVOCATION_V4_WIRE_VERSION.to_le_bytes());
+        out.extend_from_slice(&body);
+        if out.len() > MAX_REVOCATION_V4_PAYLOAD_BYTES {
+            return Err(SuccessionWireError::Oversized);
+        }
+        Ok(out)
+    }
+
+    /// Strictly decode one `x0x.revocation.v4` payload with size cap and no
+    /// trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, SuccessionWireError> {
+        if bytes.len() > MAX_REVOCATION_V4_PAYLOAD_BYTES {
+            return Err(SuccessionWireError::Oversized);
+        }
+        if bytes.len() < REVOCATION_V4_HEADER_LEN {
+            return Err(SuccessionWireError::TruncatedHeader);
+        }
+        if &bytes[..4] != REVOCATION_V4_WIRE_MAGIC {
+            return Err(SuccessionWireError::BadMagic);
+        }
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if version != REVOCATION_V4_WIRE_VERSION {
+            return Err(SuccessionWireError::UnsupportedVersion(version));
+        }
+        use bincode::Options;
+        let max_body = (MAX_REVOCATION_V4_PAYLOAD_BYTES - REVOCATION_V4_HEADER_LEN) as u64;
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(max_body)
+            .reject_trailing_bytes()
+            .deserialize(&bytes[REVOCATION_V4_HEADER_LEN..])
+            .map_err(|e| SuccessionWireError::Bincode(e.to_string()))
+    }
+
+    /// Stateless structural and cryptographic check without local ledger state.
+    ///
+    /// Used by the storm-control relay validator and as a pre-lock check on
+    /// inbound gossip. Commitment matching, retirement, and lineage rules are
+    /// still enforced by [`SuccessionStore`].
+    pub fn verify_stateless(&self, now_secs: u64) -> Result<(), SuccessionError> {
+        match self {
+            Self::NextKeyCommitment(commitment) => {
+                commitment.verify()?;
+                if commitment.commits_to(&commitment.current_public_key) {
+                    return Err(UserKeyLinkError::SameKey.into());
+                }
+                Ok(())
+            }
+            Self::UserKeyLink(link) => {
+                link.verify()?;
+                Ok(())
+            }
+            Self::UserKeyRecovery(recovery) => {
+                let _old = parse_user_pk(&recovery.old_public_key, "old")?;
+                let new_pk = parse_user_pk(&recovery.new_public_key, "new")?;
+                if recovery.old_public_key == recovery.new_public_key {
+                    return Err(UserKeyLinkError::SameKey.into());
+                }
+                verify_ml_dsa_sig(
+                    &new_pk,
+                    &recovery.signed_bytes(),
+                    &recovery.new_signature,
+                    "recovery new",
+                )?;
+                Ok(())
+            }
+            Self::UserKeyRevocation(revocation) => {
+                let _user = parse_user_pk(&revocation.user_public_key, "revoked")?;
+                match revocation.authority {
+                    0 => {
+                        revocation.verify(None)?;
+                        Ok(())
+                    }
+                    1 => {
+                        let signer_pk = parse_user_pk(&revocation.signer_public_key, "signer")?;
+                        if revocation.signer_public_key == revocation.user_public_key {
+                            return Err(UserKeyLinkError::SameKey.into());
+                        }
+                        verify_ml_dsa_sig(
+                            &signer_pk,
+                            &revocation.signed_bytes(),
+                            &revocation.signature,
+                            "revocation next",
+                        )?;
+                        Ok(())
+                    }
+                    _ => Err(UserKeyLinkError::UnknownAuthority.into()),
+                }
+            }
+            Self::AgentSuccession {
+                succession,
+                owner_cert,
+            } => {
+                succession.verify()?;
+                owner_cert
+                    .verify()
+                    .map_err(|e| SuccessionError::InvalidAgentCert(e.to_string()))?;
+                if owner_cert.is_expired(now_secs) {
+                    return Err(SuccessionError::InvalidAgentCert(
+                        "certificate has expired".into(),
+                    ));
+                }
+                if owner_cert.user_public_key_bytes() != succession.owner_public_key.as_slice() {
+                    return Err(SuccessionError::InvalidAgentCert(
+                        "certificate issuer does not match succession owner".into(),
+                    ));
+                }
+                let cert_agent_id = owner_cert
+                    .agent_id()
+                    .map_err(|e| SuccessionError::InvalidAgentCert(e.to_string()))?;
+                if *cert_agent_id.as_bytes() != succession.old_agent_id {
+                    return Err(SuccessionError::InvalidAgentCert(
+                        "certificate agent does not match succession old_agent_id".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SuccessionError {
@@ -255,25 +445,25 @@ impl SuccessionStore {
     ) -> Result<bool, SuccessionError> {
         self.ensure_writable()?;
         let old_id = commitment.current_user_id()?;
-        let was_conflicted = self.ledger.lineage(&old_id).conflicted;
+        let before = self.ledger.lineage(&old_id);
         let mut candidate = self.clone();
         let accepted = candidate.ledger.insert_commitment(commitment.clone())?;
-        let became_conflicted = !was_conflicted && candidate.ledger.lineage(&old_id).conflicted;
-        let should_persist = accepted || became_conflicted;
-        if should_persist
-            && !candidate.persisted.user_events.iter().any(|e| match e {
+        let after = candidate.ledger.lineage(&old_id);
+        let newly_committed = !before.has_commitment && after.has_commitment;
+        let became_conflicted = !before.conflicted && after.conflicted;
+        let should_persist = newly_committed || became_conflicted;
+        if should_persist {
+            if !candidate.persisted.user_events.iter().any(|e| match e {
                 UserSuccessionEvent::Commitment(c) => {
                     c.commitment_hash() == commitment.commitment_hash()
                 }
                 _ => false,
-            })
-        {
-            candidate
-                .persisted
-                .user_events
-                .push(UserSuccessionEvent::Commitment(commitment));
-        }
-        if should_persist {
+            }) {
+                candidate
+                    .persisted
+                    .user_events
+                    .push(UserSuccessionEvent::Commitment(commitment));
+            }
             Self::persist_candidate(&candidate, path)?;
             *self = candidate;
         }
@@ -289,31 +479,32 @@ impl SuccessionStore {
     ) -> Result<bool, SuccessionError> {
         self.ensure_writable()?;
         let old_id = user_id_from_pk_bytes(&link.old_public_key)?;
-        let was_conflicted = self.ledger.lineage(&old_id).conflicted;
+        let before = self.ledger.lineage(&old_id);
         let mut candidate = self.clone();
         let accepted = candidate.ledger.insert_link(&link)?;
-        let became_conflicted = !was_conflicted && candidate.ledger.lineage(&old_id).conflicted;
-        let should_persist = accepted || became_conflicted;
-        if should_persist
-            && !candidate
+        let after = candidate.ledger.lineage(&old_id);
+        let newly_retired = !before.retired && after.retired;
+        let became_conflicted = !before.conflicted && after.conflicted;
+        let should_persist = newly_retired || became_conflicted;
+        if should_persist {
+            if !candidate
                 .persisted
                 .user_events
                 .iter()
                 .any(|e| matches!(e, UserSuccessionEvent::Link(l) if l == &link))
-        {
-            candidate
-                .persisted
-                .user_events
-                .push(UserSuccessionEvent::Link(link));
-        }
-        if accepted {
-            candidate
-                .persisted
-                .retired_at_ms
-                .entry(old_id.0)
-                .or_insert(accepted_at_ms);
-        }
-        if should_persist {
+            {
+                candidate
+                    .persisted
+                    .user_events
+                    .push(UserSuccessionEvent::Link(link));
+            }
+            if newly_retired {
+                candidate
+                    .persisted
+                    .retired_at_ms
+                    .entry(old_id.0)
+                    .or_insert(accepted_at_ms);
+            }
             Self::persist_candidate(&candidate, path)?;
             *self = candidate;
         }
@@ -329,31 +520,32 @@ impl SuccessionStore {
     ) -> Result<bool, SuccessionError> {
         self.ensure_writable()?;
         let old_id = user_id_from_pk_bytes(&recovery.old_public_key)?;
-        let was_conflicted = self.ledger.lineage(&old_id).conflicted;
+        let before = self.ledger.lineage(&old_id);
         let mut candidate = self.clone();
         let accepted = candidate.ledger.insert_recovery(&recovery)?;
-        let became_conflicted = !was_conflicted && candidate.ledger.lineage(&old_id).conflicted;
-        let should_persist = accepted || became_conflicted;
-        if should_persist
-            && !candidate
+        let after = candidate.ledger.lineage(&old_id);
+        let newly_retired = !before.retired && after.retired;
+        let became_conflicted = !before.conflicted && after.conflicted;
+        let should_persist = newly_retired || became_conflicted;
+        if should_persist {
+            if !candidate
                 .persisted
                 .user_events
                 .iter()
                 .any(|e| matches!(e, UserSuccessionEvent::Recovery(r) if r == &recovery))
-        {
-            candidate
-                .persisted
-                .user_events
-                .push(UserSuccessionEvent::Recovery(recovery));
-        }
-        if accepted {
-            candidate
-                .persisted
-                .retired_at_ms
-                .entry(old_id.0)
-                .or_insert(accepted_at_ms);
-        }
-        if should_persist {
+            {
+                candidate
+                    .persisted
+                    .user_events
+                    .push(UserSuccessionEvent::Recovery(recovery));
+            }
+            if newly_retired {
+                candidate
+                    .persisted
+                    .retired_at_ms
+                    .entry(old_id.0)
+                    .or_insert(accepted_at_ms);
+            }
             Self::persist_candidate(&candidate, path)?;
             *self = candidate;
         }
@@ -369,27 +561,33 @@ impl SuccessionStore {
     ) -> Result<(), SuccessionError> {
         self.ensure_writable()?;
         let id = user_id_from_pk_bytes(&revocation.user_public_key)?;
+        let before = self.ledger.lineage(&id);
         let mut candidate = self.clone();
         candidate.ledger.insert_revocation(&revocation)?;
-        if !candidate
-            .persisted
-            .user_events
-            .iter()
-            .any(|e| matches!(e, UserSuccessionEvent::Revocation(r) if r == &revocation))
-        {
-            candidate
+        let after = candidate.ledger.lineage(&id);
+        let newly_revoked = (!before.revoked_by_self && after.revoked_by_self)
+            || (!before.revoked_by_next && after.revoked_by_next);
+        if newly_revoked {
+            if !candidate
                 .persisted
                 .user_events
-                .push(UserSuccessionEvent::Revocation(revocation));
+                .iter()
+                .any(|e| matches!(e, UserSuccessionEvent::Revocation(r) if r == &revocation))
+            {
+                candidate
+                    .persisted
+                    .user_events
+                    .push(UserSuccessionEvent::Revocation(revocation));
+            }
+            candidate
+                .persisted
+                .revoked_at_ms
+                .entry(id.0)
+                .and_modify(|ts| *ts = (*ts).min(accepted_at_ms))
+                .or_insert(accepted_at_ms);
+            Self::persist_candidate(&candidate, path)?;
+            *self = candidate;
         }
-        candidate
-            .persisted
-            .revoked_at_ms
-            .entry(id.0)
-            .and_modify(|ts| *ts = (*ts).min(accepted_at_ms))
-            .or_insert(accepted_at_ms);
-        Self::persist_candidate(&candidate, path)?;
-        *self = candidate;
         Ok(())
     }
 
@@ -665,6 +863,50 @@ impl SuccessionStore {
     #[must_use]
     pub fn is_user_ledger_empty(&self) -> bool {
         self.poisoned_reason.is_none() && self.ledger.is_empty()
+    }
+
+    /// Total number of persisted user-key and agent-key succession events.
+    #[must_use]
+    pub fn persisted_event_count(&self) -> usize {
+        self.persisted.user_events.len() + self.persisted.agent_successions.len()
+    }
+
+    /// Verify and apply a gossiped [`SuccessionWireRecord`], persisting
+    /// atomically to `path` only when the store state changes.
+    ///
+    /// Returns `Ok(true)` if the record changed and was persisted to the store,
+    /// `Ok(false)` if it was a valid duplicate or inert no-op, and `Err(_)` if
+    /// the store is poisoned, verification/lineage checks fail, or persistence
+    /// fails.
+    pub fn ingest_wire_record(
+        &mut self,
+        path: &Path,
+        record: SuccessionWireRecord,
+        now_ms: u64,
+    ) -> Result<bool, SuccessionError> {
+        self.ensure_writable()?;
+        let before = self.persisted_event_count();
+        match record {
+            SuccessionWireRecord::NextKeyCommitment(commitment) => {
+                self.record_commitment(path, commitment)?;
+            }
+            SuccessionWireRecord::UserKeyLink(link) => {
+                self.record_link(path, link, now_ms)?;
+            }
+            SuccessionWireRecord::UserKeyRecovery(recovery) => {
+                self.record_recovery(path, recovery, now_ms)?;
+            }
+            SuccessionWireRecord::UserKeyRevocation(revocation) => {
+                self.record_revocation(path, revocation, now_ms)?;
+            }
+            SuccessionWireRecord::AgentSuccession {
+                succession,
+                owner_cert,
+            } => {
+                self.record_agent_succession(path, succession, &owner_cert, now_ms)?;
+            }
+        }
+        Ok(self.persisted_event_count() != before)
     }
 
     /// Resolve a stance map for `user_id` via [`SuccessionLedger::resolve_stance`].
@@ -954,5 +1196,250 @@ mod tests {
             store.record_agent_succession(&path, late, &cert_a3, 5_000),
             Err(SuccessionError::OwnerRetiredOrRevoked(_))
         ));
+    }
+
+    #[test]
+    fn revocation_v4_wire_codec_round_trip_all_variants() {
+        let (o1, o2, o3) = (user(), user(), user());
+        let (a1, a2) = (agent(), agent());
+
+        let commitment = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let link = UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
+        let recovery =
+            UserKeyRecovery::issue(o1.public_key().as_bytes(), &o2, &commitment, 3, 300).unwrap();
+        let rev_self = UserKeyRevocation::issue_self(&o1, 4, 400).unwrap();
+        let rev_next =
+            UserKeyRevocation::issue_by_committed_next(&o2, &commitment, 5, 500).unwrap();
+        let cert = AgentCertificate::issue_with_expiry(&o3, &a1, Some(10_000)).unwrap();
+        let succ =
+            AgentKeySuccession::issue(&o3, a1.agent_id(), &a2, 1, 100, "rotate".into()).unwrap();
+
+        let records = [
+            SuccessionWireRecord::NextKeyCommitment(commitment),
+            SuccessionWireRecord::UserKeyLink(link),
+            SuccessionWireRecord::UserKeyRecovery(recovery),
+            SuccessionWireRecord::UserKeyRevocation(rev_self),
+            SuccessionWireRecord::UserKeyRevocation(rev_next),
+            SuccessionWireRecord::AgentSuccession {
+                succession: succ,
+                owner_cert: cert,
+            },
+        ];
+
+        for record in records {
+            let encoded = record.encode().expect("encode");
+            assert!(encoded.starts_with(REVOCATION_V4_WIRE_MAGIC));
+            assert!(encoded.len() <= MAX_REVOCATION_V4_PAYLOAD_BYTES);
+            let decoded = SuccessionWireRecord::decode(&encoded).expect("decode");
+            assert_eq!(decoded, record);
+            decoded.verify_stateless(5_000).expect("stateless verify");
+        }
+    }
+
+    #[test]
+    fn revocation_v4_wire_codec_rejects_malformed_and_oversized() {
+        let (o1, o2) = (user(), user());
+        let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let valid = SuccessionWireRecord::NextKeyCommitment(c).encode().unwrap();
+
+        assert_eq!(
+            SuccessionWireRecord::decode(&valid[..REVOCATION_V4_HEADER_LEN - 1]),
+            Err(SuccessionWireError::TruncatedHeader)
+        );
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0xff;
+        assert_eq!(
+            SuccessionWireRecord::decode(&bad_magic),
+            Err(SuccessionWireError::BadMagic)
+        );
+
+        let mut bad_version = valid.clone();
+        bad_version[4..6].copy_from_slice(&99u16.to_le_bytes());
+        assert_eq!(
+            SuccessionWireRecord::decode(&bad_version),
+            Err(SuccessionWireError::UnsupportedVersion(99))
+        );
+
+        let mut trailing = valid.clone();
+        trailing.push(0x00);
+        assert!(matches!(
+            SuccessionWireRecord::decode(&trailing),
+            Err(SuccessionWireError::Bincode(_))
+        ));
+
+        let truncated = &valid[..valid.len() - 5];
+        assert!(matches!(
+            SuccessionWireRecord::decode(truncated),
+            Err(SuccessionWireError::Bincode(_))
+        ));
+
+        let oversized = vec![0u8; MAX_REVOCATION_V4_PAYLOAD_BYTES + 1];
+        assert_eq!(
+            SuccessionWireRecord::decode(&oversized),
+            Err(SuccessionWireError::Oversized)
+        );
+
+        // Crafted bincode claiming a huge Vec length is rejected by the limit.
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(REVOCATION_V4_WIRE_MAGIC);
+        crafted.extend_from_slice(&REVOCATION_V4_WIRE_VERSION.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes());
+        crafted.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            SuccessionWireRecord::decode(&crafted),
+            Err(SuccessionWireError::Bincode(_))
+        ));
+    }
+
+    #[test]
+    fn revocation_v4_verify_stateless_rejects_tampered_and_expired() {
+        let (o1, o2) = (user(), user());
+        let (a1, a2) = (agent(), agent());
+
+        let mut bad_commit =
+            NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        bad_commit.signature[0] ^= 0x01;
+        assert!(SuccessionWireRecord::NextKeyCommitment(bad_commit)
+            .verify_stateless(1_000)
+            .is_err());
+
+        let mut bad_link = UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
+        bad_link.new_signature[0] ^= 0x01;
+        assert!(SuccessionWireRecord::UserKeyLink(bad_link)
+            .verify_stateless(1_000)
+            .is_err());
+
+        let commitment = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let mut bad_recovery =
+            UserKeyRecovery::issue(o1.public_key().as_bytes(), &o2, &commitment, 2, 200).unwrap();
+        bad_recovery.new_signature[0] ^= 0x01;
+        assert!(SuccessionWireRecord::UserKeyRecovery(bad_recovery)
+            .verify_stateless(1_000)
+            .is_err());
+
+        let mut bad_rev_auth = UserKeyRevocation::issue_self(&o1, 2, 200).unwrap();
+        bad_rev_auth.authority = 9;
+        assert!(SuccessionWireRecord::UserKeyRevocation(bad_rev_auth)
+            .verify_stateless(1_000)
+            .is_err());
+
+        let mut bad_rev_next =
+            UserKeyRevocation::issue_by_committed_next(&o2, &commitment, 3, 300).unwrap();
+        bad_rev_next.signature[0] ^= 0x01;
+        assert!(SuccessionWireRecord::UserKeyRevocation(bad_rev_next)
+            .verify_stateless(1_000)
+            .is_err());
+
+        let expired_cert = AgentCertificate::issue_with_expiry(&o1, &a1, Some(500)).unwrap();
+        let succ =
+            AgentKeySuccession::issue(&o1, a1.agent_id(), &a2, 1, 100, "rotate".into()).unwrap();
+        assert!(SuccessionWireRecord::AgentSuccession {
+            succession: succ.clone(),
+            owner_cert: expired_cert,
+        }
+        .verify_stateless(1_000)
+        .is_err());
+
+        let wrong_owner_cert = AgentCertificate::issue(&o2, &a1).unwrap();
+        assert!(SuccessionWireRecord::AgentSuccession {
+            succession: succ,
+            owner_cert: wrong_owner_cert,
+        }
+        .verify_stateless(1_000)
+        .is_err());
+    }
+
+    #[test]
+    fn revocation_v4_ingest_verify_persist_and_dedupe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(USER_SUCCESSION_FILE);
+        let (o1, o2, o3) = (user(), user(), user());
+        let (a1, a2) = (agent(), agent());
+
+        let mut store = SuccessionStore::new();
+
+        let commitment = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let link = UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
+
+        // Link before commitment is rejected without persisting.
+        assert!(store
+            .ingest_wire_record(
+                &path,
+                SuccessionWireRecord::UserKeyLink(link.clone()),
+                1_000
+            )
+            .is_err());
+        assert!(!path.exists());
+
+        // First commitment persists; replay is a no-op.
+        assert!(store
+            .ingest_wire_record(
+                &path,
+                SuccessionWireRecord::NextKeyCommitment(commitment.clone()),
+                1_000,
+            )
+            .unwrap());
+        assert_eq!(store.persisted_event_count(), 1);
+        assert!(!store
+            .ingest_wire_record(
+                &path,
+                SuccessionWireRecord::NextKeyCommitment(commitment),
+                1_500,
+            )
+            .unwrap());
+        assert_eq!(store.persisted_event_count(), 1);
+
+        // Link now persists; replay is a no-op.
+        assert!(store
+            .ingest_wire_record(
+                &path,
+                SuccessionWireRecord::UserKeyLink(link.clone()),
+                2_000
+            )
+            .unwrap());
+        assert_eq!(store.persisted_event_count(), 2);
+        assert!(!store
+            .ingest_wire_record(&path, SuccessionWireRecord::UserKeyLink(link), 2_500)
+            .unwrap());
+        assert_eq!(store.persisted_event_count(), 2);
+
+        // Revocation persists; replay is a no-op.
+        let rev = UserKeyRevocation::issue_self(&o2, 3, 300).unwrap();
+        assert!(store
+            .ingest_wire_record(
+                &path,
+                SuccessionWireRecord::UserKeyRevocation(rev.clone()),
+                3_000,
+            )
+            .unwrap());
+        assert_eq!(store.persisted_event_count(), 3);
+        assert!(!store
+            .ingest_wire_record(&path, SuccessionWireRecord::UserKeyRevocation(rev), 3_500)
+            .unwrap());
+        assert_eq!(store.persisted_event_count(), 3);
+
+        // Agent succession persists; replay is a no-op.
+        let cert = AgentCertificate::issue(&o3, &a1).unwrap();
+        let succ =
+            AgentKeySuccession::issue(&o3, a1.agent_id(), &a2, 1, 100, "rotate".into()).unwrap();
+        let agent_rec = SuccessionWireRecord::AgentSuccession {
+            succession: succ,
+            owner_cert: cert,
+        };
+        assert!(store
+            .ingest_wire_record(&path, agent_rec.clone(), 4_000)
+            .unwrap());
+        assert_eq!(store.persisted_event_count(), 4);
+        assert!(!store.ingest_wire_record(&path, agent_rec, 4_500).unwrap());
+        assert_eq!(store.persisted_event_count(), 4);
+
+        let reloaded = SuccessionStore::load(&path).unwrap();
+        assert!(reloaded.user_lineage(&o1.user_id()).retired);
+        assert!(reloaded.user_lineage(&o2.user_id()).revoked);
+        assert_eq!(
+            reloaded.agent_lineage(&a1.agent_id()).successor,
+            Some(hex::encode(a2.agent_id().as_bytes()))
+        );
     }
 }

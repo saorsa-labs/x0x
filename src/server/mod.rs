@@ -2045,7 +2045,7 @@ async fn serve_with_options_inner(
             }
         },
     ));
-    agent.install_succession_store(Arc::clone(&succession));
+    agent.install_succession_store_with_path(Arc::clone(&succession), succession_path.clone());
     let disclosure_store = Arc::new(
         x0x::disclosure::DisclosureStore::open(
             config
