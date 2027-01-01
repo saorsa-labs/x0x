@@ -67349,7 +67349,7 @@ pub(in crate::server) mod tests {
                 Err(err) => x0x::succession::SuccessionStore::poisoned(err.to_string()),
             },
         ));
-        agent.install_succession_store(Arc::clone(&succession));
+        agent.install_succession_store_with_path(Arc::clone(&succession), succession_path.clone());
         let disclosure_store = Arc::new(
             x0x::disclosure::DisclosureStore::open(
                 data_dir.join(x0x::disclosure::DISCLOSURE_POLICY_FILE),

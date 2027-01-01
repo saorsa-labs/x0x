@@ -1065,6 +1065,12 @@ fn register_announce_validators_with<R>(
         fanout.ensure_registered(registry, topic_id);
     }
 
+    {
+        let v4_topic_id = TopicId::from_entity(crate::REVOCATION_V4_TOPIC.as_bytes());
+        fanout.register_base(v4_topic_id, revocation_guard::validator_v4(now_unix));
+        fanout.ensure_registered(registry, v4_topic_id);
+    }
+
     // Generic broadcast guard for group discovery cards.
     {
         let topic = "x0x.discovery.groups";
@@ -2238,7 +2244,8 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct RecordingValidatorRegistry {
-        installed: std::sync::Mutex<std::collections::HashSet<saorsa_gossip_types::TopicId>>,
+        pub(super) installed:
+            std::sync::Mutex<std::collections::HashSet<saorsa_gossip_types::TopicId>>,
     }
 
     impl crate::gossip::relay_fanout::ValidatorRegistry for RecordingValidatorRegistry {

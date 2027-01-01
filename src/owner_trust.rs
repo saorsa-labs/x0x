@@ -140,6 +140,7 @@ pub struct OwnerTrust {
     devices: Arc<std::sync::RwLock<Option<Arc<OwnerSyncStore>>>>,
     succession:
         Arc<std::sync::RwLock<Option<Arc<std::sync::RwLock<crate::succession::SuccessionStore>>>>>,
+    succession_path: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     /// The agent's authenticated agent→machine bindings (#890). The default
     /// is an empty cache, which owner-trusts nothing.
     bindings: AuthenticatedMachineBindings,
@@ -165,6 +166,7 @@ impl Default for OwnerTrust {
             evidence: Default::default(),
             devices: Arc::new(std::sync::RwLock::new(None)),
             succession: Arc::new(std::sync::RwLock::new(None)),
+            succession_path: Arc::new(std::sync::RwLock::new(None)),
             bindings: AuthenticatedMachineBindings::default(),
             announced: Arc::new(std::sync::RwLock::new(None)),
             grants: Arc::new(std::sync::RwLock::new(None)),
@@ -206,6 +208,7 @@ impl OwnerTrust {
             evidence: Default::default(),
             devices: Arc::new(std::sync::RwLock::new(None)),
             succession: Arc::new(std::sync::RwLock::new(None)),
+            succession_path: Arc::new(std::sync::RwLock::new(None)),
             bindings,
             announced: Arc::new(std::sync::RwLock::new(None)),
             grants: Arc::new(std::sync::RwLock::new(None)),
@@ -792,6 +795,21 @@ impl OwnerTrust {
         *slot = Some(store);
     }
 
+    /// Install the shared user-key succession store together with its durable
+    /// file path so inbound `x0x.revocation.v4` gossip persists atomically.
+    pub fn install_succession_store_with_path(
+        &self,
+        store: Arc<std::sync::RwLock<crate::succession::SuccessionStore>>,
+        path: std::path::PathBuf,
+    ) {
+        self.install_succession_store(store);
+        let mut path_slot = self
+            .succession_path
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *path_slot = Some(path);
+    }
+
     pub(crate) fn succession_store(
         &self,
     ) -> Option<Arc<std::sync::RwLock<crate::succession::SuccessionStore>>> {
@@ -799,6 +817,43 @@ impl OwnerTrust {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn succession_path(&self) -> Option<std::path::PathBuf> {
+        self.succession_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether this node tracks `user_id` outside `SuccessionStore`: as the
+    /// local owner (keypair or installed local owner cert) or as an active
+    /// `Allowed`/`Blocked` entry in [`OwnerSyncStore::user_trust_index`].
+    pub(crate) async fn tracks_user_for_succession(&self, user_id: &UserId) -> bool {
+        if self.local_owner == Some(*user_id) {
+            return true;
+        }
+        let cert_owner = self
+            .local_owner_cert
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|c| c.user_id().ok()));
+        if cert_owner == Some(*user_id) {
+            return true;
+        }
+        if let Some(devices) = self.device_store() {
+            let index = devices.user_trust_index().await;
+            if matches!(
+                index.get(&user_id.0),
+                Some(
+                    crate::user_trust::UserTrustState::Allowed { .. }
+                        | crate::user_trust::UserTrustState::Blocked { .. }
+                )
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether the transport-authenticated `machine_id` is in this device's
@@ -2158,6 +2213,17 @@ impl crate::Agent {
         store: Arc<std::sync::RwLock<crate::succession::SuccessionStore>>,
     ) {
         self.owner_trust.install_succession_store(store);
+    }
+
+    /// Install the shared user-key succession store and its on-disk path so
+    /// inbound `x0x.revocation.v4` gossip persists atomically.
+    pub fn install_succession_store_with_path(
+        &self,
+        store: Arc<std::sync::RwLock<crate::succession::SuccessionStore>>,
+        path: std::path::PathBuf,
+    ) {
+        self.owner_trust
+            .install_succession_store_with_path(store, path);
     }
 
     /// Whether `(agent_id, machine_id)` is owner-trusted (ADR-0070 §1). See
