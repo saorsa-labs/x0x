@@ -1008,6 +1008,15 @@ mod tests {
             .unwrap());
         assert!(pre.is_owner_cert_allowed(&o1.user_id(), &cert));
 
+        // Exact upper-millisecond boundary of the issuance second fails closed.
+        let mut upper_ms = SuccessionStore::new();
+        let upper_path = dir.path().join("upper-ms.bin");
+        assert!(upper_ms.record_commitment(&upper_path, c.clone()).unwrap());
+        assert!(upper_ms
+            .record_link(&upper_path, link.clone(), issued_ms + 999)
+            .unwrap());
+        assert!(!upper_ms.is_owner_cert_allowed(&o1.user_id(), &cert));
+
         // Same-second cutoff fails closed (1s cert granularity cannot prove order).
         let mut same_sec = SuccessionStore::new();
         let same_path = dir.path().join("same-sec.bin");
