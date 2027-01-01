@@ -7009,7 +7009,7 @@ mod tests {
         );
     }
 
-    /// D23 / #1111: the three carriers are Critical by exact name. A suffix
+    /// D23 / #1111: the four carriers are Critical by exact name. A suffix
     /// or a version neighbour stays Normal. Prefix matching would promote
     /// those neighbours (`v1` also matches `v10` and `v1.extra`).
     #[test]
@@ -7018,6 +7018,7 @@ mod tests {
             crate::REVOCATION_TOPIC,
             crate::REVOCATION_V2_TOPIC,
             crate::REVOCATION_V3_TOPIC,
+            crate::REVOCATION_V4_TOPIC,
         ] {
             assert_eq!(
                 classify_x0x_topic(topic),
@@ -7071,6 +7072,7 @@ mod tests {
             crate::REVOCATION_TOPIC,
             crate::REVOCATION_V2_TOPIC,
             crate::REVOCATION_V3_TOPIC,
+            crate::REVOCATION_V4_TOPIC,
         ] {
             assert_eq!(
                 registry.priority_for(&TopicId::from_entity(topic.as_bytes())),

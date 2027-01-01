@@ -2231,7 +2231,7 @@ enum OwnerAgentsSub {
         /// Hex old agent id.
         #[arg(value_name = "AGENT_ID")]
         agent_id: String,
-        /// JSON request body containing the signed `succession` record.
+        /// JSON request body containing the signed `succession` record and `agent_cert`.
         #[arg(long, value_name = "JSON")]
         body: String,
     },
@@ -2632,7 +2632,7 @@ enum IdentityUserKeySub {
     },
     /// Record a user-level key revocation.
     Revoke {
-        /// JSON request body containing `revocation` or `{seq, issued_at}`.
+        /// JSON request body containing required `authority` (`"self"` or `"committed_next"`) and `revocation` or `{seq, issued_at}`.
         #[arg(long, value_name = "JSON")]
         body: String,
     },

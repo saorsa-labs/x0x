@@ -20,7 +20,7 @@ use x0x_identity::user_key_link::{
 
 pub const USER_SUCCESSION_FILE: &str = "user-succession.bin";
 pub const USER_SUCCESSION_MAGIC: &[u8; 4] = b"X0US";
-pub const USER_SUCCESSION_VERSION: u16 = 1;
+pub const USER_SUCCESSION_VERSION: u16 = 2;
 const HEADER_LEN: usize = USER_SUCCESSION_MAGIC.len() + 2;
 
 #[derive(Debug, thiserror::Error)]
@@ -43,12 +43,17 @@ pub enum SuccessionError {
     Corrupt(String),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum UserSuccessionEvent {
+    Commitment(NextKeyCommitment),
+    Link(UserKeyLink),
+    Recovery(UserKeyRecovery),
+    Revocation(UserKeyRevocation),
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedSuccession {
-    commitments: Vec<NextKeyCommitment>,
-    links: Vec<UserKeyLink>,
-    recoveries: Vec<UserKeyRecovery>,
-    revocations: Vec<UserKeyRevocation>,
+    user_events: Vec<UserSuccessionEvent>,
     retired_at_ms: BTreeMap<[u8; 32], u64>,
     revoked_at_ms: BTreeMap<[u8; 32], u64>,
     agent_successions: Vec<AgentKeySuccession>,
@@ -174,17 +179,21 @@ impl SuccessionStore {
             .map_err(|e| SuccessionError::Corrupt(format!("deserialize: {e}")))?;
 
         let mut store = Self::new();
-        for c in &persisted.commitments {
-            store.ledger.insert_commitment(c.clone())?;
-        }
-        for link in &persisted.links {
-            store.ledger.insert_link(link)?;
-        }
-        for rec in &persisted.recoveries {
-            store.ledger.insert_recovery(rec)?;
-        }
-        for rev in &persisted.revocations {
-            store.ledger.insert_revocation(rev)?;
+        for event in &persisted.user_events {
+            match event {
+                UserSuccessionEvent::Commitment(c) => {
+                    store.ledger.insert_commitment(c.clone())?;
+                }
+                UserSuccessionEvent::Link(link) => {
+                    store.ledger.insert_link(link)?;
+                }
+                UserSuccessionEvent::Recovery(rec) => {
+                    store.ledger.insert_recovery(rec)?;
+                }
+                UserSuccessionEvent::Revocation(rev) => {
+                    store.ledger.insert_revocation(rev)?;
+                }
+            }
         }
         if persisted.agent_successions.len() > MAX_STATEMENTS_PER_KIND {
             return Err(SuccessionError::LedgerFull);
@@ -208,6 +217,11 @@ impl SuccessionStore {
             }
             if store.agent_would_cycle(succ.old_agent_id, new_id) {
                 return Err(SuccessionError::Corrupt("agent succession cycle".into()));
+            }
+            if store.agent_chain_hops(succ.old_agent_id, new_id) > MAX_LINEAGE_DEPTH {
+                return Err(SuccessionError::Corrupt(
+                    "agent succession exceeds lineage depth".into(),
+                ));
             }
             store
                 .agent_successor
@@ -247,13 +261,17 @@ impl SuccessionStore {
         let became_conflicted = !was_conflicted && candidate.ledger.lineage(&old_id).conflicted;
         let should_persist = accepted || became_conflicted;
         if should_persist
-            && !candidate
-                .persisted
-                .commitments
-                .iter()
-                .any(|c| c.commitment_hash() == commitment.commitment_hash())
+            && !candidate.persisted.user_events.iter().any(|e| match e {
+                UserSuccessionEvent::Commitment(c) => {
+                    c.commitment_hash() == commitment.commitment_hash()
+                }
+                _ => false,
+            })
         {
-            candidate.persisted.commitments.push(commitment);
+            candidate
+                .persisted
+                .user_events
+                .push(UserSuccessionEvent::Commitment(commitment));
         }
         if should_persist {
             Self::persist_candidate(&candidate, path)?;
@@ -276,8 +294,17 @@ impl SuccessionStore {
         let accepted = candidate.ledger.insert_link(&link)?;
         let became_conflicted = !was_conflicted && candidate.ledger.lineage(&old_id).conflicted;
         let should_persist = accepted || became_conflicted;
-        if should_persist && !candidate.persisted.links.iter().any(|l| l == &link) {
-            candidate.persisted.links.push(link);
+        if should_persist
+            && !candidate
+                .persisted
+                .user_events
+                .iter()
+                .any(|e| matches!(e, UserSuccessionEvent::Link(l) if l == &link))
+        {
+            candidate
+                .persisted
+                .user_events
+                .push(UserSuccessionEvent::Link(link));
         }
         if accepted {
             candidate
@@ -310,11 +337,14 @@ impl SuccessionStore {
         if should_persist
             && !candidate
                 .persisted
-                .recoveries
+                .user_events
                 .iter()
-                .any(|r| r == &recovery)
+                .any(|e| matches!(e, UserSuccessionEvent::Recovery(r) if r == &recovery))
         {
-            candidate.persisted.recoveries.push(recovery);
+            candidate
+                .persisted
+                .user_events
+                .push(UserSuccessionEvent::Recovery(recovery));
         }
         if accepted {
             candidate
@@ -343,11 +373,14 @@ impl SuccessionStore {
         candidate.ledger.insert_revocation(&revocation)?;
         if !candidate
             .persisted
-            .revocations
+            .user_events
             .iter()
-            .any(|r| r == &revocation)
+            .any(|e| matches!(e, UserSuccessionEvent::Revocation(r) if r == &revocation))
         {
-            candidate.persisted.revocations.push(revocation);
+            candidate
+                .persisted
+                .user_events
+                .push(UserSuccessionEvent::Revocation(revocation));
         }
         candidate
             .persisted
@@ -373,6 +406,11 @@ impl SuccessionStore {
         owner_cert
             .verify()
             .map_err(|e| SuccessionError::InvalidAgentCert(e.to_string()))?;
+        if owner_cert.is_expired(now_ms / 1000) {
+            return Err(SuccessionError::InvalidAgentCert(
+                "certificate has expired".into(),
+            ));
+        }
         if owner_cert.user_public_key_bytes() != succession.owner_public_key.as_slice() {
             return Err(SuccessionError::InvalidAgentCert(
                 "certificate issuer does not match succession owner".into(),
@@ -496,8 +534,12 @@ impl SuccessionStore {
             return false;
         }
         if self.ledger.is_retired(owner_id) {
+            let lineage = self.ledger.lineage(owner_id);
             let retired = self.persisted.retired_at_ms.get(&owner_id.0).copied();
             let revoked = self.persisted.revoked_at_ms.get(&owner_id.0).copied();
+            if (lineage.revoked_by_self || lineage.revoked_by_next) && revoked.is_none() {
+                return false;
+            }
             let cutoff = match (retired, revoked) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) => a,
@@ -760,6 +802,32 @@ mod tests {
 
         let reloaded2 = SuccessionStore::load(&path2).unwrap();
         assert!(reloaded2.user_lineage(&x2.user_id()).conflicted);
+    }
+
+    #[test]
+    fn recovery_then_conflicting_link_preserves_winner_across_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("recovery-then-link.bin");
+        let (x1, x2, shared) = (user(), user(), user());
+
+        let mut store = SuccessionStore::new();
+        let cx1 = NextKeyCommitment::issue(&x1, shared.public_key().as_bytes(), 1, 100).unwrap();
+        let cx2 = NextKeyCommitment::issue(&x2, shared.public_key().as_bytes(), 1, 100).unwrap();
+        assert!(store.record_commitment(&path, cx1.clone()).unwrap());
+        assert!(store.record_commitment(&path, cx2).unwrap());
+
+        let recovery =
+            UserKeyRecovery::issue(x1.public_key().as_bytes(), &shared, &cx1, 2, 200).unwrap();
+        assert!(store.record_recovery(&path, recovery, 1_000).unwrap());
+
+        let conflicting_link = UserKeyLink::issue(&x2, &shared, 2, 250).unwrap();
+        assert!(!store.record_link(&path, conflicting_link, 2_000).unwrap());
+
+        let reloaded = SuccessionStore::load(&path).unwrap();
+        assert!(reloaded.user_lineage(&x1.user_id()).retired);
+        assert!(!reloaded.is_new_owner_sig_allowed(&x1.user_id(), 1_001));
+        assert!(reloaded.user_lineage(&x2.user_id()).conflicted);
+        assert!(!reloaded.user_lineage(&x2.user_id()).retired);
     }
 
     #[test]

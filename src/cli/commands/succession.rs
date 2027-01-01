@@ -5,7 +5,20 @@ use anyhow::{Context, Result};
 use crate::cli::{print_value, DaemonClient};
 
 fn parse_json_arg(raw: &str, what: &str) -> Result<serde_json::Value> {
-    serde_json::from_str(raw).with_context(|| format!("invalid JSON for {what}"))
+    let text = if raw == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .with_context(|| format!("stdin read failed for {what}"))?;
+        buf
+    } else if raw.trim_start().starts_with(['{', '[']) {
+        raw.to_string()
+    } else {
+        let path = raw.strip_prefix('@').unwrap_or(raw);
+        std::fs::read_to_string(path).with_context(|| format!("read {path} for {what}"))?
+    };
+    serde_json::from_str(&text).with_context(|| format!("invalid JSON for {what}"))
 }
 
 pub async fn user_key_commit(

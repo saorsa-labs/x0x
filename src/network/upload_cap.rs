@@ -1353,6 +1353,7 @@ mod tests {
         assert!(is_never_wait_gossip_topic(crate::REVOCATION_TOPIC));
         assert!(is_never_wait_gossip_topic(crate::REVOCATION_V2_TOPIC));
         assert!(is_never_wait_gossip_topic(crate::REVOCATION_V3_TOPIC));
+        assert!(is_never_wait_gossip_topic(crate::REVOCATION_V4_TOPIC));
         assert!(is_never_wait_gossip_topic(
             "x0x.group.0123456789abcdef.meta"
         ));
