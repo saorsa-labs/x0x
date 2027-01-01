@@ -16,6 +16,7 @@ pub mod crypto_exclusion;
 pub mod diagnostics;
 pub mod directory;
 pub mod discovery;
+pub(crate) mod displaced_self_leave;
 pub mod eviction;
 pub mod invite;
 pub mod join_outcome;
@@ -29,6 +30,7 @@ pub mod owner_recovery;
 pub mod policy;
 pub mod public_message;
 pub mod recovery;
+pub(crate) mod rejoin;
 pub mod request;
 pub mod state_commit;
 pub mod wire_v4;
@@ -800,6 +802,11 @@ pub struct GroupInfo {
     /// withdrawn-tombstone expiry across subsequent saves and restarts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub downgrade_quarantined: bool,
+    /// Local-only signed rejoin statements, keyed by member agent ID. A
+    /// listed leave causes no displaced follow-up removal. It is outside the
+    /// state hash and never rides an outbound snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) member_rejoins: BTreeMap<String, rejoin::MemberRejoin>,
 
     /// Counts deep clones of this record in tests.
     #[cfg(test)]
@@ -1200,6 +1207,7 @@ impl GroupInfo {
             minted_delegations: BTreeMap::new(),
             stub_delegated_authority: None,
             downgrade_quarantined: false,
+            member_rejoins: BTreeMap::new(),
             #[cfg(test)]
             clone_probe: CloneProbe::default(),
         };
@@ -2154,6 +2162,10 @@ impl GroupInfo {
         }
         if !self.displaced_certificates.is_empty() {
             self.displaced_certificates = BTreeMap::new();
+            changed = true;
+        }
+        if !self.member_rejoins.is_empty() {
+            self.member_rejoins = BTreeMap::new();
             changed = true;
         }
         changed

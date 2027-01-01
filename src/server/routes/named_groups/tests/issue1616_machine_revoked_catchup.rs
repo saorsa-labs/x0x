@@ -59,6 +59,7 @@ fn catchup_request(group_id: &str, requester: &AgentId) -> TreeKemCatchupRequest
         missing_prev_state_hash: None,
         target_member_id: None,
         limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+        rejoin_query: None,
     }
 }
 
@@ -70,6 +71,7 @@ fn truncated_catchup(group_id: &str) -> TreeKemCatchupResponse {
         truncated: true,
         responder_state_hash: None,
         responder_state_revision: None,
+        rejoin_answer: None,
     }
 }
 

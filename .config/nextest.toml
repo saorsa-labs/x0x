@@ -334,7 +334,7 @@ test-group = "quic-localhost"
 threads-required = 4
 
 [[profile.default.overrides]]
-filter = "binary(issue2048_invite_join_existing_member)"
+filter = "binary(issue2048_invite_join_existing_member) | binary(issue2986_displaced_self_leave)"
 test-group = "quic-localhost"
 threads-required = 4
 

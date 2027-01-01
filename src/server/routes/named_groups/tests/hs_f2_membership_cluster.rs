@@ -720,6 +720,7 @@ async fn issue457_treekem_unavailable_rejection_is_counted() -> Result<()> {
         signature_b64: BASE64.encode(signature.as_bytes()),
 
         certificate_b64: None,
+        rejoin: None,
     };
     state.treekem_groups.write().await.remove(&group_id);
 
@@ -7347,6 +7348,7 @@ async fn forking_catchup_responder_adopts_nothing_under_anchored_gap() -> Result
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         },
     )
     .await;
@@ -7517,6 +7519,7 @@ async fn forking_catchup_policy_page_leaves_group_state_untouched() -> Result<()
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         },
     )
     .await;
@@ -7791,6 +7794,7 @@ async fn honest_multicommit_gap_converges_page_by_page_under_gate() -> Result<()
                 truncated: false,
                 responder_state_hash: None,
                 responder_state_revision: None,
+                rejoin_answer: None,
             },
         )
         .await;
@@ -7837,6 +7841,7 @@ async fn honest_multicommit_gap_converges_page_by_page_under_gate() -> Result<()
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         },
     )
     .await;
@@ -8012,6 +8017,7 @@ async fn stale_record_in_one_group_does_not_block_another() -> Result<()> {
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         },
     )
     .await;

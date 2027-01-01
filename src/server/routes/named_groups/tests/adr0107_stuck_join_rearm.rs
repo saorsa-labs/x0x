@@ -3857,6 +3857,7 @@ async fn s8a_r5_g8_chunk_fetch_admission_is_validated_and_fair() -> anyhow::Resu
         join_result_key(&group_b, &j1_hex),
         super::super::PendingJoinResult {
             event: s.j1_add.clone(),
+            attempt_id: None,
             head_attestation: None,
             created_at: staged_at,
         },

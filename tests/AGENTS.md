@@ -90,6 +90,7 @@ each in a 12-CPU VM:
 | `e2e_vps_kv.py` | Testnet group-store | Needs `--allow-service-restart`; testnet only |
 | `e2e_vps_survivor_rekey.py` | Testnet GSS + TreeKEM rekey | Needs `--nodes` (≥5), `--allow-service-restart` for `restart` variant |
 | `e2e_deploy.sh` | Build + deploy to 4 VPS nodes | `--mesh-verify` chains Phase A + B after deploy |
+| `mixed_version/run.sh` | Signed rejoin with one released v0.73.0 daemon among three | 24 runs on 127.0.0.1, Linux only. Known failures: race 2 with v0.73.0 as the handling admin and an admin as the leaver can fork (that admin makes no catch-up check). It depends on timing |
 
 Quick commands:
 
@@ -99,6 +100,8 @@ bash tests/e2e_dogfood_groups.sh
 python3 tests/e2e_vps_mesh.py --anchor nyc --discover-secs 30 --settle-secs 60
 python3 tests/e2e_vps_groups.py --anchor nyc --discover-secs 45
 bash tests/e2e_deploy.sh --mesh-verify
+just test-mixed-version-rejoin
+bash tests/mixed_version/run.sh target/release /tmp/mixed-rejoin
 bash .deployment/health-check.sh --extended
 ```
 

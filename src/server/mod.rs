@@ -2092,6 +2092,7 @@ async fn serve_with_options_inner(
         base_roster_fetch_slots: StdMutex::new(HashMap::new()),
         base_roster_chunk_buffers: StdMutex::new(HashMap::new()),
         pending_open_joins: StdMutex::new(HashMap::new()),
+        rejoin: routes::named_groups::RejoinRuntime::new(&config.data_dir),
         expected_join_result_inviters: StdMutex::new(HashMap::new()),
         pending_welcomes: RwLock::new(HashMap::new()),
         pending_welcome_receives: RwLock::new(HashMap::new()),
@@ -2831,6 +2832,7 @@ async fn serve_with_options_inner(
     // #1427: the catch-up commits this node held before the restart. After
     // the S4 store, so a commit S4 still delivers is not served from it.
     routes::named_groups::restore_treekem_catchup_logs(&state).await;
+    routes::named_groups::load_group_departures(&state).await;
 
     // Bind the per-instance local API socket / named pipe just before
     // publishing `api.port`. Accepted connections wait for the router, closing
@@ -3936,6 +3938,12 @@ async fn serve_with_options_inner(
     bg_tasks.push((
         "treekem_start_catchup",
         tokio::spawn(routes::named_groups::run_treekem_start_catchup(Arc::clone(
+            &state,
+        ))),
+    ));
+    bg_tasks.push((
+        "rejoin_maintenance",
+        tokio::spawn(routes::named_groups::run_rejoin_maintenance(Arc::clone(
             &state,
         ))),
     ));

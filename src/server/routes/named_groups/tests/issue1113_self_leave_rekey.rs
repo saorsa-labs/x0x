@@ -880,6 +880,7 @@ fn empty_catchup(group_id: &str, truncated: bool) -> TreeKemCatchupResponse {
         truncated,
         responder_state_hash: None,
         responder_state_revision: None,
+        rejoin_answer: None,
     }
 }
 
@@ -903,6 +904,7 @@ async fn truncated_catchup_page_does_not_seal() -> Result<()> {
         truncated: true,
         responder_state_hash: None,
         responder_state_revision: None,
+        rejoin_answer: None,
     };
     // The transport sender is an active peer, not the leaver. The commit
     // signature is the author.
@@ -2035,6 +2037,7 @@ async fn deliver_catchup(
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         },
     )
     .await;
@@ -2258,6 +2261,7 @@ fn catchup_page(
         truncated,
         responder_state_hash,
         responder_state_revision: None,
+        rejoin_answer: None,
     }
 }
 
@@ -2299,10 +2303,12 @@ fn key_package_reply(
             recovery_authority_signature_b64: None,
             recovery_authority_commit: None,
             signature_b64: String::new(),
+            rejoin: None,
         }],
         truncated: false,
         responder_state_hash,
         responder_state_revision: None,
+        rejoin_answer: None,
     }
 }
 
@@ -2501,6 +2507,7 @@ async fn cold_responder_newer_head_does_not_clear_the_startup_gate() -> Result<(
             missing_prev_state_hash: None,
             target_member_id: None,
             limit: 8,
+            rejoin_query: None,
         },
     )
     .await;
@@ -4098,6 +4105,7 @@ async fn epoch_ahead_ciphertext_requests_catchup_and_converges() -> Result<()> {
             missing_prev_state_hash: None,
             target_member_id: None,
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         }
     };
     handle_treekem_catchup_request(admin, &victim_id, &clean_sender_machine(), true, request).await;
@@ -4374,6 +4382,7 @@ async fn newer_epoch_observation_survives_a_late_older_epoch_page() -> Result<()
             missing_prev_state_hash: None,
             target_member_id: None,
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         }
     };
     handle_treekem_catchup_request(admin, &victim_id, &clean_sender_machine(), true, request).await;

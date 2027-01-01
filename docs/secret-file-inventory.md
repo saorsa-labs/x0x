@@ -55,6 +55,7 @@ Where the previous implementation created files or directories without explicit 
 
 - **Already `0600`/`0700` with specialized protocols**:
   - `named_groups.json` / Home-suite sidecars (`write_named_groups_json_atomic` in `src/server/routes/named_groups.rs`): already creates unique temp files at `0600`, fsyncs, parks at a test seam, renames, and syncs the parent directory.
+  - `group-departures.json` (`src/server/routes/named_groups/rejoin/departures.rs`): holds a join message with an invite secret while a rejoin is active. It is written through `save_private_bytes_to` (`0600`, atomic rename). A file that cannot be read is renamed to `group-departures.json.unreadable-<ms>`, which keeps its mode and is not deleted.
   - CRDT subscription manifests (`src/server/crdt_subscriptions.rs`): already opens unique temp files synchronously with `create_new` + `mode(0o600)` before the first `.await` to remain cancellation-safe.
   - `models.lock` (`crates/x0x-api/src/ai_store.rs`): already uses `create_new` `mode(0o600)` + `0700` dirs without adding a dependency from `x0x-api` onto `x0x-identity`.
   - Upgrade journals, install locks, refusal records, companion failure records, and binary copy barriers (`src/upgrade/`): already use `mode(0o600)`, `O_NOFOLLOW`, held lock file descriptors, or streaming digest barriers.

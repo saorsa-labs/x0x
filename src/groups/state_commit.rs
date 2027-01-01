@@ -440,7 +440,7 @@ pub fn compute_state_hash(
     blake3_hex(&buf)
 }
 
-fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(bytes);
 }

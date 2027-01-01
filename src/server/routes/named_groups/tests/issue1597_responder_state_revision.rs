@@ -22,6 +22,7 @@ fn response(revision: Option<u64>) -> TreeKemCatchupResponse {
         truncated: false,
         responder_state_hash: Some("ab".repeat(32)),
         responder_state_revision: revision,
+        rejoin_answer: None,
     }
 }
 

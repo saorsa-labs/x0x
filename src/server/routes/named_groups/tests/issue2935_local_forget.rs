@@ -1895,6 +1895,7 @@ async fn stale_inputs_after_forget_do_not_resurrect_and_bootstrap_requires_activ
         truncated: false,
         responder_state_hash: Some(renamed_info.state_hash.clone()),
         responder_state_revision: Some(renamed_info.state_revision),
+        rejoin_answer: None,
     };
     handle_treekem_catchup_response(
         &state,

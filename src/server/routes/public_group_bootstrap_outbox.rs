@@ -47,9 +47,10 @@ use super::named_groups::{
     apply_signed_public_revision_catchup, confirm_named_groups_durability,
     ensure_named_group_listeners, group_membership_lock, named_group_direct_delivery_config,
     now_millis_u64, persist_named_group_info, persist_named_groups_mutation,
-    refresh_group_card_cache_from_info, signed_public_bootstrap_snapshot,
-    validate_public_group_bootstrap, write_named_groups_json_atomic, AtomicWriteOutcome,
-    PublicGroupBootstrap, MAX_BOOTSTRAP_INSTALLED_GROUPS,
+    refresh_group_card_cache_from_info, rejoin_refuses_snapshot, rejoin_seat_granted,
+    signed_public_bootstrap_snapshot, validate_public_group_bootstrap,
+    write_named_groups_json_atomic, AtomicWriteOutcome, PublicGroupBootstrap,
+    MAX_BOOTSTRAP_INSTALLED_GROUPS,
 };
 
 /// Strict typed-DM framing for a signed-public group bootstrap. The legacy
@@ -80,6 +81,13 @@ pub(in crate::server) struct PublicGroupBootstrapObligation {
     created_at_ms: u64,
     next_attempt_at_ms: u64,
     attempt_count: u32,
+}
+
+#[cfg(test)]
+impl PublicGroupBootstrapObligation {
+    pub(in crate::server) fn set_next_attempt_at_ms_for_test(&mut self, next_attempt_at_ms: u64) {
+        self.next_attempt_at_ms = next_attempt_at_ms;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,6 +403,27 @@ async fn deliver_public_group_bootstrap_bounded(
 
     let recipient = parse_agent_id_hex(&obligation.recipient_hex)
         .map_err(x0x::dm::DmError::EnvelopeConstruction)?;
+    #[cfg(test)]
+    if let Some(installed) = state
+        .rejoin
+        .link
+        .carry_snapshot(&state.agent, &recipient, &obligation.payload)
+        .await
+    {
+        return if installed {
+            Ok(PublicGroupBootstrapDelivery::V2ApplicationAck(
+                x0x::dm::DmReceipt {
+                    request_id: public_group_bootstrap_request_id(obligation)
+                        .map_err(x0x::dm::DmError::EnvelopeConstruction)?,
+                    accepted_at: state.rejoin.link.now().into_std(),
+                    retries_used: 0,
+                    path: x0x::dm::DmPath::GossipInbox,
+                },
+            ))
+        } else {
+            Err(x0x::dm::DmError::PublishFailed("snapshot refused".into()))
+        };
+    }
     if public_group_bootstrap_wire_version(state, &recipient).await
         == PublicGroupBootstrapWireVersion::LegacyV1
     {
@@ -940,6 +969,25 @@ pub(in crate::server) async fn load_public_group_bootstrap_outbox(
     }
 }
 
+#[cfg(test)]
+fn bootstrap_now_ms(state: &AppState) -> u64 {
+    if state.rejoin.link.is_active() {
+        return state.rejoin.clock().wall_ms;
+    }
+    now_millis_u64()
+}
+
+#[cfg(not(test))]
+fn bootstrap_now_ms(_state: &AppState) -> u64 {
+    now_millis_u64()
+}
+
+/// Never-attempted obligations are always due so a backward wall-clock step or
+/// post-lock refresh cannot defer initial delivery.
+fn obligation_is_due(obligation: &PublicGroupBootstrapObligation, now_ms: u64) -> bool {
+    obligation.attempt_count == 0 || obligation.next_attempt_at_ms <= now_ms
+}
+
 async fn reschedule_public_group_bootstrap_obligation(
     state: &AppState,
     key: &str,
@@ -953,7 +1001,7 @@ async fn reschedule_public_group_bootstrap_obligation(
         return Ok(AtomicWriteOutcome::NotReplaced);
     };
     obligation.attempt_count = obligation.attempt_count.saturating_add(1);
-    obligation.next_attempt_at_ms = now_millis_u64().saturating_add(
+    obligation.next_attempt_at_ms = bootstrap_now_ms(state).saturating_add(
         public_group_bootstrap_retry_delay_ms(obligation.attempt_count),
     );
     replace_public_group_bootstrap_outbox_unlocked(state, next).await
@@ -981,7 +1029,7 @@ async fn nudge_public_group_bootstrap_outbox(
     returned: ReturnedMember,
 ) -> std::io::Result<()> {
     let waiting: HashSet<AgentId> = {
-        let now_ms = now_millis_u64();
+        let now_ms = bootstrap_now_ms(state);
         state
             .public_group_bootstrap_outbox
             .read()
@@ -1014,7 +1062,7 @@ async fn nudge_public_group_bootstrap_outbox(
         .lock()
         .await;
     let mut next = state.public_group_bootstrap_outbox.read().await.clone();
-    let now_ms = now_millis_u64();
+    let now_ms = bootstrap_now_ms(state);
     let mut changed = false;
     for obligation in next.values_mut() {
         if awaits_return(obligation, now_ms) && recipients.contains(&obligation.recipient_hex) {
@@ -1167,7 +1215,7 @@ pub(in crate::server) async fn public_group_bootstrap_outbox_step(state: &Arc<Ap
         );
         return;
     }
-    let now_ms = now_millis_u64();
+    let now_ms = bootstrap_now_ms(state);
     // ADR-0066 §3c row 21, review r1 — HEAD-OF-LINE BLOCKING. A pass delivers
     // AT MOST ONE obligation, chosen as the minimum `(next_attempt_at_ms,
     // created_at_ms)` among the due ones, and a withheld obligation is
@@ -1195,7 +1243,7 @@ pub(in crate::server) async fn public_group_bootstrap_outbox_step(state: &Arc<Ap
         .read()
         .await
         .values()
-        .filter(|obligation| obligation.next_attempt_at_ms <= now_ms)
+        .filter(|obligation| obligation_is_due(obligation, now_ms))
         .filter(|obligation| {
             match quarantined.get(&obligation.group_id) {
                 None => true,
@@ -1266,13 +1314,14 @@ pub(in crate::server) async fn public_group_bootstrap_outbox_step(state: &Arc<Ap
             return;
         }
     }
+    let now_ms = bootstrap_now_ms(state);
     let due = state
         .public_group_bootstrap_outbox
         .read()
         .await
         .values()
         .filter(|obligation| {
-            obligation.group_id == candidate_group_id && obligation.next_attempt_at_ms <= now_ms
+            obligation.group_id == candidate_group_id && obligation_is_due(obligation, now_ms)
         })
         .min_by_key(|obligation| (obligation.next_attempt_at_ms, obligation.created_at_ms))
         .cloned();
@@ -1494,7 +1543,8 @@ pub(in crate::server) async fn admit_public_group_bootstrap(
         }
     };
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-    let group = *bootstrap.group;
+    let mut group = *bootstrap.group;
+    group.member_rejoins.clear();
     if sender_blocked {
         tracing::debug!(
             sender = %LogHexId::agent(&sender_hex),
@@ -1571,6 +1621,10 @@ pub(in crate::server) async fn admit_public_group_bootstrap(
                 membership_lock.lock().await
             }
         };
+
+    if rejoin_refuses_snapshot(state, &group_id, group.state_revision).await {
+        return Err("this node gave up the seat the public-group bootstrap grants".to_string());
+    }
 
     let installed_frontier_matches = {
         let groups = state.named_groups.read().await;
@@ -1658,6 +1712,7 @@ pub(in crate::server) async fn admit_public_group_bootstrap(
             })
             .await;
             if matches!(caught_up, Ok(AtomicWriteOutcome::Durable)) {
+                rejoin_seat_granted(state, &group_id).await;
                 if let Some((key, info)) = {
                     let groups = state.named_groups.read().await;
                     crate::server::resolve_group_entry_locked(&groups, &group_id)
@@ -1730,6 +1785,9 @@ pub(in crate::server) async fn admit_public_group_bootstrap(
         true
     })
     .await;
+    if matches!(outcome, Ok(AtomicWriteOutcome::Durable)) {
+        rejoin_seat_granted(state, &stable_group_id).await;
+    }
     drop(membership_guard);
     // Only `Durable` — rename plus parent-directory fsync — earns `Inserted`.
     // `ReplacedNotDurable` is visible but not yet proven to survive a crash, so
@@ -3021,5 +3079,48 @@ mod tests {
             PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX,
             crate::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX
         );
+    }
+
+    #[tokio::test]
+    async fn never_attempted_obligation_is_due_after_backward_clock_step() -> Result<()> {
+        let (state, _dir) = secure_endpoint_test_state().await?;
+        let mut fresh = seeded_obligation_for(&state, &"c1".repeat(32)).await?;
+        let future_ms = now_millis_u64() + 60_000;
+        fresh.next_attempt_at_ms = future_ms;
+        assert_eq!(fresh.attempt_count, 0);
+
+        let mut backed_off = seeded_obligation_for(&state, &"c2".repeat(32)).await?;
+        backed_off.attempt_count = 1;
+        backed_off.next_attempt_at_ms = future_ms;
+
+        {
+            let _guard = state
+                .public_group_bootstrap_outbox_persistence_lock
+                .lock()
+                .await;
+            upsert_public_group_bootstrap_obligation_unlocked(&state, fresh.clone()).await?;
+            upsert_public_group_bootstrap_obligation_unlocked(&state, backed_off.clone()).await?;
+        }
+
+        public_group_bootstrap_outbox_step(&state).await;
+
+        let outbox = state.public_group_bootstrap_outbox.read().await;
+        let fresh_after = outbox
+            .get(&fresh.key)
+            .context("fresh obligation should remain after failed send")?;
+        assert_eq!(
+            fresh_after.attempt_count, 1,
+            "a never-attempted obligation must be sent even if CLOCK_REALTIME stepped backwards"
+        );
+
+        let backed_off_after = outbox
+            .get(&backed_off.key)
+            .context("backed-off obligation should remain")?;
+        assert_eq!(
+            backed_off_after.attempt_count, 1,
+            "an already-failed obligation must still respect its backoff schedule"
+        );
+        assert_eq!(backed_off_after.next_attempt_at_ms, future_ms);
+        Ok(())
     }
 }

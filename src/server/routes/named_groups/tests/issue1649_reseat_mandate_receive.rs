@@ -857,6 +857,7 @@ fn member_joined_record_in_group_as(
         recovery_authority_signature_b64: None,
         recovery_authority_commit: None,
         signature_b64: BASE64.encode(signature.as_bytes()),
+        rejoin: None,
     }
 }
 

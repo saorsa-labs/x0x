@@ -81,6 +81,7 @@ async fn seal_home_add(
         recovery_authority_commit: None,
         signature_b64: String::new(),
         certificate_b64: None,
+        rejoin: None,
     };
     next.security_binding = treekem_recovery_security_binding(epoch, &direct_recovery);
     let mandate = mint_owner_mandate_for_seat(
@@ -428,6 +429,7 @@ fn catchup_page(s: &BackToBack) -> TreeKemCatchupResponse {
         truncated: false,
         responder_state_hash: None,
         responder_state_revision: None,
+        rejoin_answer: None,
     }
 }
 
@@ -648,6 +650,7 @@ async fn issue1139_catchup_page_converges_second_joiner() -> Result<()> {
         truncated: false,
         responder_state_hash: None,
         responder_state_revision: None,
+        rejoin_answer: None,
     })?
     .len();
     assert!(

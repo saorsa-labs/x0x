@@ -177,6 +177,7 @@ async fn deliver_page(
             truncated: false,
             responder_state_hash: None,
             responder_state_revision: None,
+            rejoin_answer: None,
         },
     )
     .await;
@@ -764,6 +765,7 @@ async fn pre_welcome_joiner_pages_two_links_from_a_real_responder() -> anyhow::R
             missing_prev_state_hash: None,
             target_member_id: None,
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         };
         let machine = x0x::identity::MachineId([0x24; 32]);
         let recorder = &responder.named_group_test_recorders.catchup_responses;
@@ -829,6 +831,7 @@ async fn pre_welcome_page_that_applies_nothing_stops_the_page_loop() -> anyhow::
         truncated: true,
         responder_state_hash: None,
         responder_state_revision: None,
+        rejoin_answer: None,
     };
     handle_treekem_catchup_response(
         &state,
@@ -1005,6 +1008,7 @@ async fn page_from_responder(
             missing_prev_state_hash: None,
             target_member_id: None,
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         };
         let recorder = &responder.named_group_test_recorders.catchup_responses;
         recorder.lock().expect("recorder").clear();
@@ -1438,6 +1442,7 @@ async fn membership_link_behind_the_roster_clock_is_still_served() -> anyhow::Re
             missing_prev_state_hash: None,
             target_member_id: None,
             limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+            rejoin_query: None,
         },
     )
     .await;
@@ -1501,6 +1506,7 @@ async fn refused_state_only_page_stops_the_page_loop() -> anyhow::Result<()> {
         truncated: true,
         responder_state_hash: None,
         responder_state_revision: None,
+        rejoin_answer: None,
     };
     handle_treekem_catchup_response(
         &state,
