@@ -5038,8 +5038,8 @@ mod tests {
         // Pending request remains queued after 409.
         assert!(state
             .dm_requests
-            .get_by_id(&id_blocked, now_ms)
-            .expect("get_by_id")
+            .get(&id_blocked, now_ms)
+            .expect("get")
             .is_some());
 
         // Already-allowed human keeps existing label (must not overwrite with None).

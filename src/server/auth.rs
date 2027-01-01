@@ -3638,9 +3638,9 @@ mod tests {
         assert!(requires_durable_owner(&Method::DELETE, &uid_path));
 
         let clock = TestClock::new();
-        let store = SessionStore::new(&clock);
+        let store = clock.store(IDLE);
         let session_tok = store.issue();
-        assert_eq!(
+        assert!(matches!(
             authorize(
                 "/trust/users",
                 &Method::HEAD,
@@ -3649,7 +3649,7 @@ mod tests {
                 "durable-secret",
                 &store,
             ),
-            Ok(Grant::Session)
-        );
+            Ok(Grant::Session(_))
+        ));
     }
 }
