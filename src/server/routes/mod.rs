@@ -13,6 +13,7 @@ pub(super) mod connect;
 mod contact_requests;
 pub(in crate::server) mod contacts;
 pub(in crate::server) mod direct;
+pub(in crate::server) mod disclosure;
 #[cfg(test)]
 pub(in crate::server) use direct::release_queued_dms_for_grant;
 pub(in crate::server) mod direct_outbox;
@@ -71,6 +72,10 @@ pub(super) use direct::{
     connect_agent, connect_machine, direct_cancel, direct_connections, direct_message_send_config,
     direct_receipt, direct_requests_accept, direct_requests_drop, direct_requests_list,
     direct_send, direct_typing, DIRECT_REQUEST_ACCEPTED_EVENT, DIRECT_REQUEST_DROPPED_EVENT,
+};
+pub(super) use disclosure::{
+    disclosure_policies_list, disclosure_policy_delete, disclosure_policy_upsert,
+    disclosure_prompt_decide, disclosure_prompts_list,
 };
 pub(super) use discovery::{
     agent_reachability, agents_by_user_handler, discovered_agent, discovered_agent_entry,

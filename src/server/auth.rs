@@ -687,6 +687,16 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
     if path == "/owner/harnesses" || path.starts_with("/owner/harnesses/") {
         return true;
     }
+    // #2477: certificate disclosure prompts and policies are owner-only on
+    // every method (`GET`, `POST`, `PUT`, `DELETE`).
+    if (path == "/disclosure" || path.starts_with("/disclosure/"))
+        && matches!(
+            *method,
+            Method::GET | Method::POST | Method::PUT | Method::DELETE
+        )
+    {
+        return true;
+    }
     match *method {
         Method::POST => {
             matches!(

@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 276,
+  "endpoint_count": 281,
   "endpoints": [
     {
       "category": "status",
@@ -2765,6 +2765,126 @@
             "cli": "default",
             "in": "body",
             "name": "block_sender",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure prompts list",
+      "description": "List pending or all private certificate disclosure prompts",
+      "method": "GET",
+      "path": "/disclosure/prompts",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "status",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "peer_agent_id",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure prompts decide",
+      "description": "Answer a pending certificate disclosure prompt with CAS semantics",
+      "method": "POST",
+      "path": "/disclosure/prompts/:id/decide",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "decision",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "scope",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure policies list",
+      "description": "List persisted certificate disclosure policies",
+      "method": "GET",
+      "path": "/disclosure/policies",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "target_kind",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "decision",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure policies set",
+      "description": "Create or update a persisted certificate disclosure policy",
+      "method": "PUT",
+      "path": "/disclosure/policies/:target",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "target_kind",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "decision",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure policies delete",
+      "description": "Delete a persisted certificate disclosure policy",
+      "method": "DELETE",
+      "path": "/disclosure/policies/:target",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "target_kind",
             "required": false
           }
         ],

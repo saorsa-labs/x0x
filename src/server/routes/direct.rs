@@ -1326,6 +1326,18 @@ pub(in crate::server) async fn direct_send(
         return forbidden(x0x::typing::GENERIC_SEND_REFUSAL);
     }
 
+    // #2477: raw certificate disclosure payloads cannot be sent over generic
+    // `/direct/send` by any caller.
+    if payload.starts_with(x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "cert_disclosure_generic_send_refused"
+            })),
+        );
+    }
+
     if payload.starts_with(x0x::exec::EXEC_DM_PREFIX) && !actor.is_durable_owner() {
         return (
             StatusCode::FORBIDDEN,
@@ -8182,6 +8194,21 @@ mod tests {
             StatusCode::NOT_FOUND,
             "exec frame must stay unqueued by default: {body}"
         );
+
+        let mut disclosure_bytes =
+            x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX.to_vec();
+        disclosure_bytes.extend_from_slice(b"raw-body");
+        let (status, body) = call_direct_send(
+            Arc::clone(&state),
+            true,
+            parse_request(serde_json::json!({
+                "agent_id": peer_hex,
+                "payload": base64::engine::general_purpose::STANDARD.encode(disclosure_bytes),
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "cert_disclosure_generic_send_refused");
         assert!(state.direct_send_outbox.snapshot().await.is_empty());
 
         let proto_json = br#"{"message_type":"treekem_catchup_request","group_id":"aa"}"#;
