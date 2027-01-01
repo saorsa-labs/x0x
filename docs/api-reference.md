@@ -351,7 +351,7 @@ The Home Suite campaign (ADRs 0036–0043, plus the 0044–0058 backfills) added
   `GET /diagnostics/ws`.
 
 Open issues for this release are listed in the README's *Known limitations*
-table (#446–#451). This reference documents **277 endpoints — exactly the set
+table (#446–#451). This reference documents **292 endpoints — exactly the set
 `x0x routes` prints** (further served paths sit outside the registry:
 `/.well-known/agent-card.json`, the `/gui/` alias, and the four `/v1`
 inference gateway routes in
@@ -388,9 +388,9 @@ token); rider tokens are denied (`403`), and unauthenticated requests receive
 ```json
 {
   "ok": true,
-  "version": "0.73.0",
+  "version": "0.74.0",
   "schema": "x0x-routes/v1",
-  "route_count": 283,
+  "route_count": 298,
   "routes": [
     {
       "method": "GET",
