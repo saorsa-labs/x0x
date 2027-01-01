@@ -250,6 +250,13 @@ const AUTH_TABLE: &[RouteContract] = &[
     std_route(ApiMethod::Post, "/agent/verify"),
     r(ApiMethod::Post, "/identity/revoke", OwnerAuth::DurableHandler, RiderAuth::Denied, QueryTokenRule::Forbidden, ResponseKind::Json, SideEffect::Denylisted),
     std_route(ApiMethod::Get, "/identity/revocations"),
+    dur_mw(ApiMethod::Post, "/identity/user-key/commitment"),
+    dur_mw(ApiMethod::Post, "/identity/user-key/rotate"),
+    dur_mw(ApiMethod::Post, "/identity/user-key/recover"),
+    dur_mw(ApiMethod::Post, "/identity/user-key/revoke"),
+    std_route(ApiMethod::Get, "/users/:user_id/lineage"),
+    dur_mw(ApiMethod::Post, "/owner/agents/:id/succeed"),
+    std_route(ApiMethod::Get, "/agents/:agent_id/lineage"),
 
     // ── ADR-0043 agent key-move ceremony + placement ledger ─────────────
     dur_h(ApiMethod::Post, "/agent/move"),

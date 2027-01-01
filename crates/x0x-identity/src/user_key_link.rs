@@ -1090,6 +1090,104 @@ impl SuccessionLedger {
     pub fn known_keys(&self) -> BTreeSet<[u8; 32]> {
         self.keys.keys().map(|k| k.0).collect()
     }
+
+    /// Whether the ledger holds a commitment from `id`.
+    #[must_use]
+    pub fn has_commitment(&self, id: &UserId) -> bool {
+        self.keys.get(id).is_some_and(|s| s.commitment.is_some())
+    }
+
+    /// Return the lineage summary for `id` without modifying the ledger.
+    #[must_use]
+    pub fn lineage(&self, id: &UserId) -> UserKeyLineage {
+        let mut ancestors: Vec<UserId> = Vec::new();
+        let mut conflicted = false;
+        let mut cursor = *id;
+        let mut seen: HashSet<UserId> = HashSet::from([*id]);
+        loop {
+            let preds = self.predecessors(&cursor);
+            if preds.len() > 1 {
+                conflicted = true;
+            }
+            let Some(prev) = preds.first().copied() else {
+                break;
+            };
+            if !seen.insert(prev) || ancestors.len() >= MAX_LINEAGE_DEPTH {
+                conflicted = true;
+                break;
+            }
+            ancestors.push(prev);
+            cursor = prev;
+        }
+        let root = cursor;
+
+        let mut descendants: Vec<UserId> = Vec::new();
+        let mut cursor = *id;
+        let mut seen_fwd: HashSet<UserId> = HashSet::from([*id]);
+        while let Some(next) = self.successor_of(&cursor) {
+            if !seen_fwd.insert(next) || descendants.len() >= MAX_LINEAGE_DEPTH {
+                conflicted = true;
+                break;
+            }
+            descendants.push(next);
+            cursor = next;
+        }
+
+        for member in ancestors
+            .iter()
+            .copied()
+            .chain(std::iter::once(*id))
+            .chain(descendants.iter().copied())
+        {
+            if self
+                .keys
+                .get(&member)
+                .is_some_and(|s| s.conflicting_commitment)
+            {
+                conflicted = true;
+            }
+        }
+        for member in &descendants {
+            if self.predecessors(member).len() > 1 {
+                conflicted = true;
+            }
+        }
+
+        let state = self.keys.get(id);
+        let successor = self.successor_of(id);
+        let has_commitment = state.is_some_and(|s| s.commitment.is_some());
+        let revoked_by_self = state.is_some_and(|s| s.revoked_by_self);
+        let revoked_by_next = state.is_some_and(|s| s.revoked_by_next);
+        UserKeyLineage {
+            user_id: *id,
+            root,
+            ancestors,
+            descendants,
+            successor,
+            has_commitment,
+            retired: successor.is_some(),
+            revoked: (revoked_by_self || revoked_by_next) && successor.is_none(),
+            revoked_by_self,
+            revoked_by_next,
+            conflicted,
+        }
+    }
+}
+
+/// Snapshot of a user key's verified lineage in a [`SuccessionLedger`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserKeyLineage {
+    pub user_id: UserId,
+    pub root: UserId,
+    pub ancestors: Vec<UserId>,
+    pub descendants: Vec<UserId>,
+    pub successor: Option<UserId>,
+    pub has_commitment: bool,
+    pub retired: bool,
+    pub revoked: bool,
+    pub revoked_by_self: bool,
+    pub revoked_by_next: bool,
+    pub conflicted: bool,
 }
 
 #[cfg(test)]

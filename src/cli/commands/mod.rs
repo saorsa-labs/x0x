@@ -48,6 +48,7 @@ pub mod service;
 pub mod setup;
 pub mod show;
 pub mod store;
+pub mod succession;
 pub mod tasks;
 pub mod upgrade;
 pub mod user_id;

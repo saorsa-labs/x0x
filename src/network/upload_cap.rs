@@ -247,7 +247,10 @@ pub fn mbps_to_bytes_per_sec(mbps: f64) -> u64 {
 pub fn is_never_wait_gossip_topic(topic_name: &str) -> bool {
     matches!(
         topic_name,
-        crate::REVOCATION_TOPIC | crate::REVOCATION_V2_TOPIC | crate::REVOCATION_V3_TOPIC
+        crate::REVOCATION_TOPIC
+            | crate::REVOCATION_V2_TOPIC
+            | crate::REVOCATION_V3_TOPIC
+            | crate::REVOCATION_V4_TOPIC
     ) || (topic_name.starts_with("x0x.group.") && topic_name.ends_with(".meta"))
 }
 

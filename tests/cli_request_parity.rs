@@ -906,6 +906,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/routes/sidecar_quarantine.rs",
     "src/server/routes/status.rs",
     "src/server/routes/stores.rs",
+    "src/server/routes/succession.rs",
     "src/server/routes/sync.rs",
     "src/server/routes/tasks.rs",
     "src/server/routes/trust.rs",

@@ -105,6 +105,9 @@ pub mod revocation;
 /// backstop.
 pub mod revocation_push;
 
+/// Persistent user-key and agent-key succession store (`user-succession.bin`, #2478 / #2750).
+pub mod succession;
+
 /// ADR-0043 agent key-move protocol: the per-agent signed move log, the
 /// total fold (custodian / retired bindings / placement / phase), the
 /// participant CAS and mesh verification rules, the ML-KEM export
@@ -1651,6 +1654,11 @@ pub const REVOCATION_V2_TOPIC: &str = "x0x.revocation.v2";
 /// `Vec<RevocationRecord>` and drop the batch on an unknown variant, so
 /// share-grant revocations ride only this topic (and `revocations-v3.bin`).
 pub const REVOCATION_V3_TOPIC: &str = "x0x.revocation.v3";
+
+/// Exact-match gossip topic for user-key and agent-key succession records
+/// (#2478 / #2750). Kept off v1–v3 so older daemons never drop batches on an
+/// unknown variant.
+pub const REVOCATION_V4_TOPIC: &str = "x0x.revocation.v4";
 
 /// Reserved gossip topic for ADR-0043 move activation bundles.
 ///

@@ -43,6 +43,7 @@ pub(in crate::server) mod rider_info;
 mod sidecar_quarantine;
 pub(super) mod status;
 pub(super) mod stores;
+pub(in crate::server) mod succession;
 mod sync;
 pub(in crate::server) mod tasks;
 mod trust;
@@ -186,6 +187,10 @@ pub(super) use stores::{
     apply_direct_kv_store_delta, create_group_kv_store, create_kv_store, delete_kv_store,
     delete_kv_value, get_kv_value, join_kv_store, list_kv_keys, list_kv_stores, put_kv_value,
     restore_bound_gss_store, retire_group_kv_stores, KvStoreDirectDelta, KV_STORE_DELTA_DM_PREFIX,
+};
+pub(super) use succession::{
+    agent_lineage, owner_agent_succeed, user_key_commitment, user_key_recover, user_key_revoke,
+    user_key_rotate, user_lineage,
 };
 pub(super) use sync::{enroll_device, get_sync_devices, unenroll_device, DaemonView};
 pub(super) use tasks::{

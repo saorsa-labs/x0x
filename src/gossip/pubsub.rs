@@ -6108,6 +6108,7 @@ const CRITICAL_EXACT_TOPICS: &[&str] = &[
     crate::REVOCATION_TOPIC,
     crate::REVOCATION_V2_TOPIC,
     crate::REVOCATION_V3_TOPIC,
+    crate::REVOCATION_V4_TOPIC,
 ];
 
 const BULK_TOPIC_PREFIXES: &[&str] = &[

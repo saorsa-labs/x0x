@@ -579,6 +579,133 @@
     },
     {
       "category": "identity",
+      "cli_name": "identity user-key commit",
+      "description": "Commit this daemon's user key to a next-key digest for pre-rotation",
+      "effect": "write",
+      "method": "POST",
+      "path": "/identity/user-key/commitment",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "next_public_key_b64",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "seq",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "issued_at",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-key rotate",
+      "description": "Record a dual-signed planned user-key rotation link",
+      "effect": "write",
+      "method": "POST",
+      "path": "/identity/user-key/rotate",
+      "request": {
+        "kind": "passthrough"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-key recover",
+      "description": "Record a commitment-backed user-key recovery statement",
+      "effect": "write",
+      "method": "POST",
+      "path": "/identity/user-key/recover",
+      "request": {
+        "kind": "passthrough"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-key revoke",
+      "description": "Record a user-level key revocation",
+      "effect": "destructive",
+      "method": "POST",
+      "path": "/identity/user-key/revoke",
+      "request": {
+        "kind": "passthrough"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity user-lineage",
+      "description": "Inspect a user key's verified succession lineage",
+      "effect": "read",
+      "method": "GET",
+      "path": "/users/:user_id/lineage",
+      "request": {
+        "fields": [
+          {
+            "cli": "USER_ID",
+            "in": "path",
+            "name": "user_id",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "owner agents succeed",
+      "description": "Record an owner-signed agent key succession",
+      "effect": "write",
+      "method": "POST",
+      "path": "/owner/agents/:id/succeed",
+      "request": {
+        "kind": "passthrough"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
+      "cli_name": "identity agent-lineage",
+      "description": "Inspect an agent key's verified succession lineage",
+      "effect": "read",
+      "method": "GET",
+      "path": "/agents/:agent_id/lineage",
+      "request": {
+        "fields": [
+          {
+            "cli": "AGENT_ID",
+            "in": "path",
+            "name": "agent_id",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
+      "category": "identity",
       "cli_name": "move authorize",
       "description": "Owner-authorize an agent move (chain MoveAuthorization; source seals)",
       "effect": "write",
