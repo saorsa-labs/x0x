@@ -5332,7 +5332,7 @@ dependencies = [
 
 [[package]]
 name = "x0x"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "ant-quic 0.37.6",
  "anyhow",
@@ -5421,7 +5421,7 @@ dependencies = [
 
 [[package]]
 name = "x0x-api"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "hex",
  "libc",
@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "x0x-client"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5457,7 +5457,7 @@ dependencies = [
 
 [[package]]
 name = "x0x-gui"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "serde_json",
  "sha2",
@@ -5467,7 +5467,7 @@ dependencies = [
 
 [[package]]
 name = "x0x-identity"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "ant-quic 0.37.6",
  "base64 0.22.1",
@@ -5491,7 +5491,7 @@ dependencies = [
 
 [[package]]
 name = "x0x-release"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "anyhow",
  "fips204",
