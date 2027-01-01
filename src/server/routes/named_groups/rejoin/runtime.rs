@@ -1289,29 +1289,63 @@ fn is_valid_removal(
         group_id,
         agent_id,
         actor,
+        treekem_commit_b64,
+        treekem_epoch,
+        secret_epoch,
         commit: Some(commit),
         ..
     } = event
     else {
         return false;
     };
-    let head = info
-        .map_or(0, |info| info.state_revision)
-        .max(entry.last_seat_revision);
-    let signed_by_admin = entry.phase == Phase::Joining
-        || info.is_some_and(|info| {
-            info.caller_role(&commit.committed_by)
-                .is_some_and(|role| role.at_least(GroupRole::Admin))
-        });
-    *group_id == entry.group_id
-        && commit.group_id == entry.group_id
-        && agent_id == local
-        && *actor == commit.committed_by
-        && commit.committed_by != local
-        && !commit.withdrawn
-        && commit.revision > head
-        && signed_by_admin
-        && commit.verify_structure().is_ok()
+    if treekem_epoch.is_some() || treekem_commit_b64.is_some() {
+        return false;
+    }
+    let Some(info) = info else {
+        return false;
+    };
+    if *group_id != entry.group_id
+        || commit.group_id != entry.group_id
+        || agent_id != local
+        || *actor != commit.committed_by
+        || commit.committed_by == local
+        || commit.withdrawn
+        || commit.revision <= entry.last_seat_revision
+    {
+        return false;
+    }
+    if !info
+        .members_v2
+        .get(local)
+        .is_some_and(crate::groups::GroupMember::is_active)
+    {
+        return false;
+    }
+    let ctx = crate::groups::state_commit::ApplyContext {
+        current_state_hash: &info.state_hash,
+        current_revision: info.state_revision,
+        current_withdrawn: info.withdrawn,
+        members_v2: &info.members_v2,
+        join_seat_marker_agents: info.join_seat_key_marker_agents(),
+        group_id: info.stable_group_id(),
+    };
+    // Behind-head members missing earlier commits fail closed here and receive genuine removals via normal chain catch-up.
+    if crate::groups::state_commit::validate_apply(
+        &ctx,
+        commit,
+        crate::groups::state_commit::ActionKind::AdminOrHigher,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut candidate = info.clone();
+    candidate.remove_member(local, Some(actor.clone()));
+    if let Some(epoch) = secret_epoch {
+        candidate.secret_epoch = *epoch;
+        candidate.security_binding = Some(format!("gss:epoch={epoch}"));
+    }
+    candidate.finalize_applied_commit(commit).is_ok()
 }
 
 /// Handle `stored`, `ended`, `refused` or `removed` sent to this node.
@@ -1785,5 +1819,276 @@ pub(in crate::server) async fn refuses_snapshot(
         Ok(Some(entry)) if entry.phase == Phase::Left => revision <= entry.last_seat_revision,
         Ok(_) => false,
         Err(Failed) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::{World, T0};
+    use super::*;
+    use crate::identity::AgentKeypair;
+
+    fn spoofed_removal_with_commit(
+        w: &World,
+        commit: crate::groups::GroupStateCommit,
+    ) -> NamedGroupMetadataEvent {
+        NamedGroupMetadataEvent::MemberRemoved {
+            group_id: w.group_id(),
+            revision: 1,
+            actor: w.admin_id(),
+            agent_id: w.member_id(),
+            treekem_commit_b64: None,
+            treekem_epoch: None,
+            secret_epoch: None,
+            commit: Some(commit),
+            target_key_package_b64: None,
+        }
+    }
+
+    #[test]
+    fn is_valid_removal_accepts_genuine_admin_removal_of_local() {
+        let w = World::new();
+        let entry = w.entry(Phase::Seated, true);
+        let removal = w.removal_event();
+        assert!(is_valid_removal(
+            &removal,
+            Some(&w.base),
+            &entry,
+            &w.member_id()
+        ));
+    }
+
+    #[test]
+    fn is_valid_removal_rejects_unrelated_admin_commits() {
+        let w = World::new();
+        let admin = AgentKeypair::generate().unwrap();
+        let other = AgentKeypair::generate().unwrap();
+        let mut base = GroupInfo::with_policy(
+            "g".into(),
+            String::new(),
+            admin.agent_id(),
+            "29".repeat(32),
+            crate::groups::GroupPolicyPreset::PublicOpen.to_policy(),
+        );
+        base.seal_commit(&admin, T0 - 3).unwrap();
+        let local = w.member_id();
+        let other_hex = hex::encode(other.agent_id().as_bytes());
+        let admin_hex = hex::encode(admin.agent_id().as_bytes());
+        base.add_member(local.clone(), GroupRole::Member, None, None);
+        base.seal_commit(&admin, T0 - 2).unwrap();
+        base.add_member(other_hex.clone(), GroupRole::Member, None, None);
+        base.seal_commit(&admin, T0 - 1).unwrap();
+
+        let mut entry = w.entry(Phase::Seated, true);
+        entry.group_id = base.stable_group_id().to_string();
+        entry.last_seat_revision = base.state_revision;
+
+        // Signed admin commit adding a third member.
+        let third = AgentKeypair::generate().unwrap();
+        let mut added = base.clone();
+        added.add_member(
+            hex::encode(third.agent_id().as_bytes()),
+            GroupRole::Member,
+            None,
+            None,
+        );
+        let add_commit = added.seal_commit(&admin, T0).unwrap();
+        let spoofed_add = NamedGroupMetadataEvent::MemberRemoved {
+            group_id: entry.group_id.clone(),
+            revision: 1,
+            actor: admin_hex.clone(),
+            agent_id: local.clone(),
+            treekem_commit_b64: None,
+            treekem_epoch: None,
+            secret_epoch: None,
+            commit: Some(add_commit),
+            target_key_package_b64: None,
+        };
+        assert!(!is_valid_removal(&spoofed_add, Some(&base), &entry, &local));
+
+        // Signed admin commit removing someone else.
+        let mut removed_other = base.clone();
+        removed_other.remove_member(&other_hex, Some(admin_hex.clone()));
+        let remove_other_commit = removed_other.seal_commit(&admin, T0 + 1).unwrap();
+        let spoofed_other = NamedGroupMetadataEvent::MemberRemoved {
+            group_id: entry.group_id.clone(),
+            revision: 1,
+            actor: admin_hex,
+            agent_id: local.clone(),
+            treekem_commit_b64: None,
+            treekem_epoch: None,
+            secret_epoch: None,
+            commit: Some(remove_other_commit),
+            target_key_package_b64: None,
+        };
+        assert!(!is_valid_removal(
+            &spoofed_other,
+            Some(&base),
+            &entry,
+            &local
+        ));
+    }
+
+    #[test]
+    fn is_valid_removal_rejects_joining_without_trusted_roster_proof() {
+        let w = World::new();
+        let entry = w.entry(Phase::Joining, false);
+        let removal = w.removal_event();
+
+        // No local GroupInfo during open join.
+        assert!(!is_valid_removal(&removal, None, &entry, &w.member_id()));
+
+        // Local stub without an active seat for local.
+        let mut stub = w.base.clone();
+        stub.members_v2.remove(&w.member_id());
+        assert!(!is_valid_removal(
+            &removal,
+            Some(&stub),
+            &entry,
+            &w.member_id()
+        ));
+
+        // Non-admin signer during Joining must not bypass admin verification.
+        let outsider = AgentKeypair::generate().unwrap();
+        let mut next = w.base.clone();
+        next.remove_member(
+            &w.member_id(),
+            Some(hex::encode(outsider.agent_id().as_bytes())),
+        );
+        let outsider_commit = next.seal_commit(&outsider, T0 + 1).unwrap();
+        let mut spoofed = spoofed_removal_with_commit(&w, outsider_commit);
+        if let NamedGroupMetadataEvent::MemberRemoved { actor, .. } = &mut spoofed {
+            *actor = hex::encode(outsider.agent_id().as_bytes());
+        }
+        assert!(!is_valid_removal(
+            &spoofed,
+            Some(&w.base),
+            &entry,
+            &w.member_id()
+        ));
+    }
+
+    fn make_gss_removal_fixture() -> (
+        GroupInfo,
+        DepartureEntry,
+        String,
+        crate::groups::GroupStateCommit,
+        u64,
+        String,
+    ) {
+        let w = World::new();
+        let admin = AgentKeypair::generate().unwrap();
+        let member = AgentKeypair::generate().unwrap();
+        let admin_hex = hex::encode(admin.agent_id().as_bytes());
+        let member_hex = hex::encode(member.agent_id().as_bytes());
+
+        let mut base = GroupInfo::with_policy(
+            "gss-g".into(),
+            String::new(),
+            admin.agent_id(),
+            "2a".repeat(32),
+            crate::groups::GroupPolicyPreset::PrivateSecure.to_policy(),
+        );
+        base.seal_commit(&admin, T0 - 2).unwrap();
+        base.add_member(member_hex.clone(), GroupRole::Member, None, None);
+        base.seal_commit(&admin, T0 - 1).unwrap();
+
+        let mut entry = w.entry(Phase::Seated, true);
+        entry.group_id = base.stable_group_id().to_string();
+        entry.last_seat_revision = base.state_revision;
+
+        let mut next = base.clone();
+        next.remove_member(&member_hex, Some(admin_hex.clone()));
+        let (_, ep) = next.rotate_shared_secret();
+        let commit = next.seal_commit(&admin, T0).unwrap();
+
+        (base, entry, member_hex, commit, ep, admin_hex)
+    }
+
+    #[test]
+    fn is_valid_removal_accepts_genuine_gss_removal_of_local() {
+        let (base, entry, local, commit, ep, admin_hex) = make_gss_removal_fixture();
+        let removal = NamedGroupMetadataEvent::MemberRemoved {
+            group_id: entry.group_id.clone(),
+            revision: 1,
+            actor: admin_hex,
+            agent_id: local.clone(),
+            treekem_commit_b64: None,
+            treekem_epoch: None,
+            secret_epoch: Some(ep),
+            commit: Some(commit),
+            target_key_package_b64: None,
+        };
+        assert!(is_valid_removal(&removal, Some(&base), &entry, &local));
+    }
+
+    #[test]
+    fn is_valid_removal_rejects_gss_removal_with_wrong_or_missing_secret_epoch() {
+        let (base, entry, local, commit, ep, admin_hex) = make_gss_removal_fixture();
+        let wrong_epoch = NamedGroupMetadataEvent::MemberRemoved {
+            group_id: entry.group_id.clone(),
+            revision: 1,
+            actor: admin_hex.clone(),
+            agent_id: local.clone(),
+            treekem_commit_b64: None,
+            treekem_epoch: None,
+            secret_epoch: Some(ep + 1),
+            commit: Some(commit.clone()),
+            target_key_package_b64: None,
+        };
+        assert!(!is_valid_removal(&wrong_epoch, Some(&base), &entry, &local));
+
+        let missing_epoch = NamedGroupMetadataEvent::MemberRemoved {
+            group_id: entry.group_id.clone(),
+            revision: 1,
+            actor: admin_hex,
+            agent_id: local.clone(),
+            treekem_commit_b64: None,
+            treekem_epoch: None,
+            secret_epoch: None,
+            commit: Some(commit),
+            target_key_package_b64: None,
+        };
+        assert!(!is_valid_removal(
+            &missing_epoch,
+            Some(&base),
+            &entry,
+            &local
+        ));
+    }
+
+    #[test]
+    fn is_valid_removal_rejects_treekem_removal_payload() {
+        let (base, entry, local, commit, ep, admin_hex) = make_gss_removal_fixture();
+        let with_epoch = NamedGroupMetadataEvent::MemberRemoved {
+            group_id: entry.group_id.clone(),
+            revision: 1,
+            actor: admin_hex.clone(),
+            agent_id: local.clone(),
+            treekem_commit_b64: None,
+            treekem_epoch: Some(ep),
+            secret_epoch: Some(ep),
+            commit: Some(commit.clone()),
+            target_key_package_b64: None,
+        };
+        assert!(!is_valid_removal(&with_epoch, Some(&base), &entry, &local));
+
+        let with_commit_b64 = NamedGroupMetadataEvent::MemberRemoved {
+            group_id: entry.group_id.clone(),
+            revision: 1,
+            actor: admin_hex,
+            agent_id: local.clone(),
+            treekem_commit_b64: Some("AAAA".into()),
+            treekem_epoch: None,
+            secret_epoch: Some(ep),
+            commit: Some(commit),
+            target_key_package_b64: None,
+        };
+        assert!(!is_valid_removal(
+            &with_commit_b64,
+            Some(&base),
+            &entry,
+            &local
+        ));
     }
 }

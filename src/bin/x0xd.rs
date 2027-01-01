@@ -891,6 +891,9 @@ async fn load_config_with_explicit_ports(
         .plugins
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid [plugins] configuration: {e}"))?;
+    let resolved_network_id = config.resolved_network_id();
+    x0x::server::validate_plane_admission_config(&config, resolved_network_id.as_deref())
+        .map_err(|e| anyhow::anyhow!("{e} (config file: {})", path.display()))?;
     Ok((config, findings.warning_lines(), explicit))
 }
 
@@ -1530,6 +1533,30 @@ mod tests {
         assert!(
             message.contains("loopback"),
             "refused for the wrong reason: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_config_refuses_invalid_plane_admission_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "network_id = \"\"\nrequire_plane_hello = true\n")
+            .expect("write config");
+        let error = super::load_config(&path)
+            .await
+            .expect_err("require_plane_hello with empty network_id must fail config load");
+        assert!(
+            error.to_string().contains("require_plane_hello"),
+            "unexpected error: {error}"
+        );
+
+        std::fs::write(&path, "inbound_allowlist = [\"not-hex\"]\n").expect("write config");
+        let error = super::load_config(&path)
+            .await
+            .expect_err("malformed inbound_allowlist must fail config load");
+        assert!(
+            error.to_string().contains("inbound_allowlist"),
+            "unexpected error: {error}"
         );
     }
 

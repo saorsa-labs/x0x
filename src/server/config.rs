@@ -47,6 +47,7 @@ const ROOT_OWNED_KEYS: &[&str] = &[
     "heartbeat_interval_secs",
     "identity_dir",
     "identity_ttl_secs",
+    "inbound_allowlist",
     "instance_name",
     "legacy_group_discovery_publish",
     "log_format",
@@ -54,6 +55,7 @@ const ROOT_OWNED_KEYS: &[&str] = &[
     "mdns_enabled",
     "network_id",
     "observed_prefix_enabled",
+    "pinned_bootstrap_peers",
     "port_mapping_enabled",
     "presence_beacon_interval_secs",
     "presence_event_poll_interval_secs",
@@ -61,6 +63,7 @@ const ROOT_OWNED_KEYS: &[&str] = &[
     "relay_service_enabled",
     "rendezvous_enabled",
     "rendezvous_validity_ms",
+    "require_plane_hello",
     "show_parked",
     "skip_legacy_dm_bus",
     "typing_indicators_enabled",
@@ -179,7 +182,13 @@ pub fn warn_ignored_keys(ignored: &[String]) {
 /// whose `network_id` sits under `[gossip]` silently joins prod. That is how
 /// the testnet ran on `x0x.prod`. A plane key anywhere but the top level is
 /// therefore fatal at startup and in `--check`, not warn-only.
-pub const PLANE_KEYS: &[&str] = &["network_id", "mdns_enabled"];
+pub const PLANE_KEYS: &[&str] = &[
+    "inbound_allowlist",
+    "mdns_enabled",
+    "network_id",
+    "pinned_bootstrap_peers",
+    "require_plane_hello",
+];
 
 /// Everything the loader found wrong with a daemon config (N7).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -208,15 +217,16 @@ impl ConfigFindings {
         if self.misplaced_plane_keys.is_empty() {
             return None;
         }
+        let keys = self
+            .misplaced_plane_keys
+            .iter()
+            .map(|k| format!("`{k}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
         Some(format!(
-            "refusing to start: plane-isolation key(s) {} are not at the top level of the \
+            "refusing to start: plane-isolation key(s) {keys} are not at the top level of the \
              config, so they would be ignored and this daemon would join the default plane \
-             `{}`. Move `network_id` / `mdns_enabled` above the first `[section]` header.",
-            self.misplaced_plane_keys
-                .iter()
-                .map(|k| format!("`{k}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
+             `{}`. Move {keys} above the first `[section]` header.",
             super::state::PROD_PLANE_ID
         ))
     }
@@ -827,5 +837,26 @@ enabled = false
             never_cfg.identity.disclosure_default,
             crate::disclosure::DisclosureDefault::Never
         );
+    }
+
+    #[test]
+    fn issue2528_misplaced_plane_admission_keys_are_fatal() {
+        for key in [
+            "inbound_allowlist = []",
+            "pinned_bootstrap_peers = []",
+            "require_plane_hello = true",
+        ] {
+            for section in ["gossip", "network"] {
+                let src = format!("[{section}]\n{key}\n");
+                let (_, findings) = analyze(&src).expect("analyze parses");
+                let err = findings
+                    .plane_error()
+                    .expect("misplaced plane admission key must be fatal");
+                assert!(
+                    err.contains(section),
+                    "expected section `{section}` in error: {err}"
+                );
+            }
+        }
     }
 }
