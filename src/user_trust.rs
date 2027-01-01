@@ -11,8 +11,9 @@
 //! Owner-sync carriage (#2472, David's ruling of 21 Dec 2026: owner-sync
 //! kind `0x08` and sync protocol `5 -> 6`): `SyncKind::UserTrust = 0x08` and
 //! `SyncValue::UserTrust` are carried only at protocol 6 and stored in
-//! `user_trust_records.json` (see `crate::owner_sync`). The DM gate, the
-//! `/trust/users` routes, the CLI and the web UI are not wired here.
+//! `user_trust_records.json` (see `crate::owner_sync`). Runtime enforcement
+//! runs through `OwnerTrust::evaluate_user_trust_dm`, the inbound DM and
+//! contact-request gates, and the `/trust/users` HTTP routes.
 
 use std::collections::BTreeMap;
 

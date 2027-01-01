@@ -1399,6 +1399,87 @@ impl OwnerTrust {
         }
     }
 
+    /// Evaluate synced per-human trust (#2472) for an inbound DM sender.
+    ///
+    /// Calls [`crate::user_trust::evaluate`] over the winning records in the
+    /// installed [`OwnerSyncStore`] and freshly verified certificate evidence
+    /// from [`Self::try_verified_sender_owner`]. Absent `owner_sync` or an
+    /// index with no active `Allowed`/`Blocked` entries returns `FallThrough`
+    /// without touching evidence; `Trusted` contacts skip evidence when no
+    /// human is `Blocked`. `Accept` additionally requires a proven
+    /// `(agent_id, machine_id)` pair when `per_agent != PerAgentTrust::Allowed`.
+    pub(crate) async fn evaluate_user_trust_dm(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+        per_agent: crate::user_trust::PerAgentTrust,
+        origin_authenticated: bool,
+    ) -> NonblockingEval<crate::user_trust::UserTrustDecision> {
+        use crate::user_trust::{
+            evaluate as evaluate_user_trust, PerAgentTrust, UserTrustDecision, UserTrustIndex,
+            UserTrustState, VerifiedCertEvidence,
+        };
+
+        if per_agent == PerAgentTrust::Blocked {
+            return NonblockingEval::Done(evaluate_user_trust(
+                per_agent,
+                None,
+                &UserTrustIndex::new(),
+            ));
+        }
+        let Some(devices) = self.device_store() else {
+            return NonblockingEval::Done(UserTrustDecision::FallThrough);
+        };
+        let index = devices.user_trust_index().await;
+        let has_blocked = index
+            .values()
+            .any(|state| matches!(state, UserTrustState::Blocked { .. }));
+        let has_allowed = index
+            .values()
+            .any(|state| matches!(state, UserTrustState::Allowed { .. }));
+        if !has_blocked && !has_allowed {
+            return NonblockingEval::Done(UserTrustDecision::FallThrough);
+        }
+        if per_agent == PerAgentTrust::Allowed && !has_blocked {
+            return NonblockingEval::Done(UserTrustDecision::FallThrough);
+        }
+        let verified_owner = match self
+            .try_verified_sender_owner(discovery_cache, revocation_set, agent_id, machine_id)
+            .await
+        {
+            NonblockingEval::Done(owner) => owner,
+            NonblockingEval::Busy => return NonblockingEval::Busy,
+        };
+        let evidence = verified_owner.map(|uid| VerifiedCertEvidence { user_id: uid.0 });
+        let decision = evaluate_user_trust(per_agent, evidence.as_ref(), &index);
+        if decision != UserTrustDecision::Accept || per_agent == PerAgentTrust::Allowed {
+            return NonblockingEval::Done(decision);
+        }
+        if !origin_authenticated {
+            match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
+                Some(bound) if bound == *machine_id => {}
+                Some(_) => return NonblockingEval::Done(UserTrustDecision::FallThrough),
+                None => {
+                    let Some(runtime) = self.evidence() else {
+                        return NonblockingEval::Done(UserTrustDecision::FallThrough);
+                    };
+                    if !runtime.ready_now() {
+                        return NonblockingEval::Busy;
+                    }
+                    let now_ms = self.now_unix_secs().saturating_mul(1000);
+                    match runtime.try_usable(*agent_id, *machine_id, now_ms) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return NonblockingEval::Done(UserTrustDecision::FallThrough),
+                        Err(()) => return NonblockingEval::Busy,
+                    }
+                }
+            }
+        }
+        NonblockingEval::Done(UserTrustDecision::Accept)
+    }
+
     /// Whether a local DM-allow record admits direct messages from
     /// `(agent_id, machine_id)`.
     ///
