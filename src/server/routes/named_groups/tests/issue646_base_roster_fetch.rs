@@ -1829,6 +1829,7 @@ async fn open_join_authority_commits_member_added_and_rejects_banned() -> Result
         joiner_id,
         gid.clone(),
         Some("Alice".to_string()),
+        None,
     )
     .await;
     let info = authority
@@ -1860,7 +1861,7 @@ async fn open_join_authority_commits_member_added_and_rejects_banned() -> Result
         );
         g.ban_member(&banned_hex, None);
     }
-    handle_open_join_request(Arc::clone(&authority), banned_id, gid.clone(), None).await;
+    handle_open_join_request(Arc::clone(&authority), banned_id, gid.clone(), None, None).await;
     let after = authority
         .named_groups
         .read()
@@ -2291,6 +2292,7 @@ async fn open_join_joiner_stub_replace_and_non_clobber_removed_seat() -> Result<
         joiner_id,
         stable.clone(),
         Some("Bob".to_string()),
+        None,
     )
     .await;
     let committed = authority

@@ -1896,6 +1896,9 @@ pub(super) struct AppState {
     /// authority's snapshot only for an open-join this daemon initiated.
     pub(super) pending_open_joins:
         StdMutex<HashMap<(String, x0x::identity::AgentId), std::time::Instant>>,
+    /// Signed rejoin (#2986): this node's saved departures, and the questions
+    /// it has asked as an admin.
+    pub(super) rejoin: crate::server::routes::named_groups::RejoinRuntime,
     /// Expected inviter for a pending TreeKEM join-result response, keyed by
     /// stable group id + joining member id. Transient process-local state.
     pub(super) expected_join_result_inviters: StdMutex<HashMap<String, ExpectedJoinResultInviter>>,

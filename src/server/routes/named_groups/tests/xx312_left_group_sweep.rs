@@ -395,6 +395,7 @@ async fn xx312_m3_a_cached_add_peer_is_served_until_the_grace_ends() -> Result<(
         missing_prev_state_hash: None,
         target_member_id: None,
         limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+        rejoin_query: None,
     };
     sweep_after(&state, left, minutes(9)).await;
     handle_treekem_catchup_request(&state, &peer, &MachineId([0x55; 32]), true, request()).await;

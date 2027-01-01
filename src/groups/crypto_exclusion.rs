@@ -585,7 +585,7 @@ pub fn removal_proof_for(info: &GroupInfo, target_hex: &str) -> Option<[u8; 32]>
 /// [`GroupInfo::rotate_shared_secret`] writes it).
 pub use crate::groups::owner_recovery::gss_binding;
 
-fn gss_epoch_of(binding: Option<&str>) -> Option<u64> {
+pub(crate) fn gss_epoch_of(binding: Option<&str>) -> Option<u64> {
     binding?.strip_prefix("gss:epoch=")?.parse().ok()
 }
 

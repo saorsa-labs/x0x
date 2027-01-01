@@ -5360,6 +5360,7 @@ mod tests {
             recovery_authority_signature_b64: None,
             recovery_authority_commit: None,
             signature_b64: String::new(),
+            rejoin: None,
         };
         info.security_binding = ng::treekem_recovery_security_binding(0, &original);
         let creator_commit = info.seal_commit(&creator, 1).unwrap();
@@ -7419,6 +7420,7 @@ mod restart_tests {
                 missing_prev_state_hash: None,
                 target_member_id: None,
                 limit: super::super::super::TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+                rejoin_query: None,
             },
         )
         .await;
@@ -7502,6 +7504,7 @@ mod restart_tests {
                 missing_prev_state_hash: None,
                 target_member_id: None,
                 limit: super::super::super::TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+                rejoin_query: None,
             },
         )
         .await;

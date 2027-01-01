@@ -102,6 +102,7 @@ fn head_page(state_hash: &str, group_id: &str) -> TreeKemCatchupResponse {
         truncated: false,
         responder_state_hash: Some(state_hash.to_string()),
         responder_state_revision: None,
+        rejoin_answer: None,
     }
 }
 

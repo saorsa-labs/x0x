@@ -39,6 +39,7 @@ fn catchup_request(group_id: &str, requester: &AgentId) -> TreeKemCatchupRequest
         missing_prev_state_hash: None,
         target_member_id: None,
         limit: TREEKEM_CATCHUP_RESPONSE_EVENT_CAP,
+        rejoin_query: None,
     }
 }
 
