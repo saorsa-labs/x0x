@@ -22,6 +22,7 @@ mod data_read;
 mod data_watch;
 mod delegations;
 mod delivery_gate;
+mod disclosure;
 mod group_access;
 #[cfg(test)]
 mod gui_show_pair;
@@ -1731,6 +1732,8 @@ async fn serve_with_options_inner(
         mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(64);
     let (connect_accept_dm_tx, connect_accept_dm_rx) =
         mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(64);
+    let (cert_disclosure_dm_tx, cert_disclosure_dm_rx) =
+        mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(64);
     connect_requests::install(&agent, &config)?;
     let exec_service = x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
     let mut startup_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
@@ -2028,6 +2031,18 @@ async fn serve_with_options_inner(
 
     let (delegation_floors_path, delegation_floors) =
         load_delegation_floors_for_data_dir(&config.data_dir).await;
+    let disclosure_store = Arc::new(
+        x0x::disclosure::DisclosureStore::open(
+            config
+                .data_dir
+                .join(x0x::disclosure::DISCLOSURE_POLICY_FILE),
+        )
+        .map_err(|e| anyhow::anyhow!("failed to open disclosure store: {e}"))?,
+    );
+    let disclosure_runtime = Arc::new(x0x::disclosure::DisclosureRuntime::new(
+        Arc::clone(&disclosure_store),
+        config.identity.disclosure_default,
+    ));
     let state = Arc::new(AppState {
         agent: Arc::clone(&agent),
         instance_name,
@@ -2294,14 +2309,8 @@ async fn serve_with_options_inner(
             ));
             store
         },
-        disclosure_store: Arc::new(
-            x0x::disclosure::DisclosureStore::open(
-                config
-                    .data_dir
-                    .join(x0x::disclosure::DISCLOSURE_POLICY_FILE),
-            )
-            .map_err(|e| anyhow::anyhow!("failed to open disclosure store: {e}"))?,
-        ),
+        disclosure_store,
+        disclosure_runtime,
         rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         rider_wake_tx: tokio::sync::broadcast::channel(256).0,
         harness_registry: Arc::new(tokio::sync::Mutex::new(harness_registry)),
@@ -3068,6 +3077,9 @@ async fn serve_with_options_inner(
     let dm_inbox_wire_v4_route_tx = wire_v4_dm_tx.clone();
     let dm_inbox_leaf_protocol_route_tx = leaf_protocol_dm_tx.clone();
     let dm_inbox_leaf_protocol_handle = Arc::clone(&state.leaf_protocol);
+    let advertise_cert_disclosure = state.disclosure_runtime.should_advertise_capability();
+    let dm_inbox_cert_disclosure_route_tx =
+        advertise_cert_disclosure.then_some(cert_disclosure_dm_tx);
     bg_tasks.push((
         "dm_inbox_starter",
         tokio::spawn(start_dm_inbox_when_gossip_ready(
@@ -3087,6 +3099,7 @@ async fn serve_with_options_inner(
             dm_inbox_leaf_protocol_handle,
             connect_request_dm_tx,
             connect_accept_dm_tx,
+            dm_inbox_cert_disclosure_route_tx,
             state.shutdown_started.clone(),
         )),
     ));
@@ -4488,6 +4501,10 @@ async fn serve_with_options_inner(
         connect_request_dm_rx,
         connect_accept_dm_rx,
     ));
+
+    if advertise_cert_disclosure {
+        bg_tasks.push(disclosure::spawn(&state, cert_disclosure_dm_rx));
+    }
 
     bg_tasks.push((
         "data_read_consumer",
@@ -6772,6 +6789,7 @@ async fn start_dm_inbox_when_gossip_ready(
     leaf_protocol_handle: Arc<x0x::leaf_protocol::LeafProtocolHandle>,
     connect_request_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     connect_accept_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
+    cert_disclosure_route_tx: Option<mpsc::Sender<x0x::dm_inbox::DmTypedPayload>>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     for attempt in 1..=DM_INBOX_START_MAX_ATTEMPTS {
@@ -6904,6 +6922,17 @@ async fn start_dm_inbox_when_gossip_ready(
                 x0x::connect_requests::CONNECT_ACCEPT_DM_PREFIX,
                 connect_accept_route_tx.clone(),
             );
+        // #2477 Slice 2: route-gated behind config/policy readiness; adding
+        // this durable route causes `CapabilityRegistry::advertised` to set
+        // bit 29 once `start_dm_inbox` succeeds.
+        let dm_inbox_config = if let Some(ref tx) = cert_disclosure_route_tx {
+            dm_inbox_config.with_durable_typed_payload_route(
+                x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX,
+                tx.clone(),
+            )
+        } else {
+            dm_inbox_config
+        };
         match agent
             .start_dm_inbox(Arc::clone(&kem_keypair), dm_inbox_config)
             .await

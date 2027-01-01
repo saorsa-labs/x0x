@@ -2448,6 +2448,9 @@ pub(super) struct AppState {
     /// Persisted certificate disclosure policies and pending prompts
     /// (`disclosure_policy_v1.json`, #2477).
     pub(super) disclosure_store: Arc<x0x::disclosure::DisclosureStore>,
+    /// Runtime state for inbound `CERT_DISCLOSURE_V1_PREFIX` dispatch and
+    /// fail-closed outbound certificate disclosure gating (#2477 Slice 2).
+    pub(super) disclosure_runtime: Arc<x0x::disclosure::DisclosureRuntime>,
     /// Active `/rider/events` SSE stream counts per `token_id`.
     pub(super) rider_sse_counts: Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>,
     /// Lightweight internal wakeup channel for `/rider/events` SSE subscribers.
