@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 277,
+  "endpoint_count": 285,
   "endpoints": [
     {
       "category": "status",
@@ -2871,6 +2871,67 @@
       "since": "0.50.0"
     },
     {
+      "category": "trust",
+      "cli_name": "trust users list",
+      "description": "List synced per-human allow/block decisions",
+      "effect": "read",
+      "method": "GET",
+      "path": "/trust/users",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "include_removed",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
+      "category": "trust",
+      "cli_name": "trust users set",
+      "description": "Allow or block a human across the owner's machines",
+      "effect": "write",
+      "method": "PUT",
+      "path": "/trust/users/:user_id",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "state",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "label",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
+      "category": "trust",
+      "cli_name": "trust users remove",
+      "description": "Remove a per-human allow/block decision (tombstone)",
+      "effect": "write",
+      "method": "DELETE",
+      "path": "/trust/users/:user_id",
+      "request": {
+        "kind": "none"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
       "category": "direct",
       "cli_name": "direct connect",
       "description": "Connect to agent",
@@ -3191,6 +3252,12 @@
             "in": "body",
             "name": "accept_all_from_sender",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "scope",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -3218,6 +3285,141 @@
       },
       "reversible": false,
       "since": "0.64.0"
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure prompts list",
+      "description": "List pending or all private certificate disclosure prompts",
+      "effect": "read",
+      "method": "GET",
+      "path": "/disclosure/prompts",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "status",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "peer_agent_id",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure prompts decide",
+      "description": "Answer a pending certificate disclosure prompt with CAS semantics",
+      "effect": "send",
+      "method": "POST",
+      "path": "/disclosure/prompts/:id/decide",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "decision",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "scope",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": false,
+      "since": "unreleased"
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure policies list",
+      "description": "List persisted certificate disclosure policies",
+      "effect": "read",
+      "method": "GET",
+      "path": "/disclosure/policies",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "target_kind",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "decision",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure policies set",
+      "description": "Create or update a persisted certificate disclosure policy",
+      "effect": "write",
+      "method": "PUT",
+      "path": "/disclosure/policies/:target",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "target_kind",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "decision",
+            "required": true
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": true,
+      "since": "unreleased"
+    },
+    {
+      "category": "disclosure",
+      "cli_name": "disclosure policies delete",
+      "description": "Delete a persisted certificate disclosure policy",
+      "effect": "write",
+      "method": "DELETE",
+      "path": "/disclosure/policies/:target",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "target_kind",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      },
+      "reversible": true,
+      "since": "unreleased"
     },
     {
       "category": "exec",
