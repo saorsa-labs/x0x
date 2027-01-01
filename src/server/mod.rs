@@ -6919,13 +6919,15 @@ fn parse_machine_id_set(
     Ok(set)
 }
 
+pub type PlaneAdmissionSets = (
+    std::collections::HashSet<[u8; 32]>,
+    std::collections::HashSet<[u8; 32]>,
+);
+
 pub fn validate_plane_admission_config(
     config: &DaemonConfig,
     network_id: Option<&str>,
-) -> anyhow::Result<(
-    std::collections::HashSet<[u8; 32]>,
-    std::collections::HashSet<[u8; 32]>,
-)> {
+) -> anyhow::Result<PlaneAdmissionSets> {
     if config.require_plane_hello && network_id.is_none() {
         return Err(anyhow::anyhow!(
             "invalid configuration: `require_plane_hello = true` requires a non-empty `network_id`"
