@@ -395,7 +395,6 @@ pub(in crate::server) async fn agent_lineage(
 mod tests {
     use super::*;
     use axum::http::StatusCode;
-    use http_body_util::BodyExt;
     use x0x_identity::identity::{AgentKeypair, UserKeypair};
 
     async fn test_state() -> (Arc<AppState>, tempfile::TempDir) {
@@ -407,7 +406,9 @@ mod tests {
     async fn response_json(resp: impl IntoResponse) -> (StatusCode, serde_json::Value) {
         let resp = resp.into_response();
         let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
     }
