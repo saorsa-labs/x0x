@@ -1146,6 +1146,9 @@ fn adr0066_exhaustiveness_fixture_fails_on_an_unclassified_route() {
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: crate::api::RouteEffect::Write,
+        reversible: false,
+        since: "unreleased",
     };
     assert!(
         is_candidate(newcomer.path),

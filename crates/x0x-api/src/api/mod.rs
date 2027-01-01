@@ -244,6 +244,57 @@ pub enum RequestSpec {
     Passthrough,
 }
 
+/// Side-effect classification of an HTTP route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteEffect {
+    /// No state change (reads, computations, verifications).
+    Read,
+    /// Changes local or group state in a way that can be updated or superseded.
+    Write,
+    /// Transmits a message, file, invite, or other payload to another party.
+    Send,
+    /// Deletes, revokes, leaves, purges, shuts down, or removes state or access.
+    Destructive,
+}
+
+impl RouteEffect {
+    /// Wire label used in the API manifest and `GET /routes`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RouteEffect::Read => "read",
+            RouteEffect::Write => "write",
+            RouteEffect::Send => "send",
+            RouteEffect::Destructive => "destructive",
+        }
+    }
+}
+
+impl std::fmt::Display for RouteEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Returns `true` when `since` is either `"unreleased"` or a canonical
+/// `MAJOR.MINOR.PATCH` release string (for example `"0.50.0"`).
+pub fn is_valid_since(since: &str) -> bool {
+    if since == "unreleased" {
+        return true;
+    }
+    let mut parts = since.split('.');
+    let valid_part = |part: Option<&str>| {
+        part.is_some_and(|p| {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+        })
+    };
+    valid_part(parts.next())
+        && valid_part(parts.next())
+        && valid_part(parts.next())
+        && parts.next().is_none()
+}
+
 /// A single API endpoint definition.
 #[derive(Debug, Clone)]
 pub struct EndpointDef {
@@ -268,7 +319,93 @@ pub struct EndpointDef {
     /// on retry, though a retry after an ambiguous failure can publish a
     /// duplicate signed state commit.
     pub retry_safe: bool,
+    /// Side-effect class (`"read"`, `"write"`, `"send"`, or `"destructive"`).
+    pub effect: RouteEffect,
+    /// Whether the caller can restore the prior state through the API.
+    pub reversible: bool,
+    /// Earliest x0x release containing this route (`"0.50.0"` means 0.50.0 or
+    /// earlier; `"unreleased"` before first release).
+    pub since: &'static str,
 }
+
+/// A route served by `x0xd` outside the CLI-mapped [`ENDPOINTS`] registry.
+#[derive(Debug, Clone, Copy)]
+pub struct NonRegistryRoute {
+    /// HTTP method.
+    pub method: Method,
+    /// URL path pattern.
+    pub path: &'static str,
+    /// Human-readable description.
+    pub description: &'static str,
+    /// Grouping category.
+    pub category: &'static str,
+    /// Side-effect class.
+    pub effect: RouteEffect,
+    /// Whether the caller can restore the prior state through the API.
+    pub reversible: bool,
+    /// Earliest x0x release containing this route.
+    pub since: &'static str,
+}
+
+/// Routes served by `x0xd` that intentionally sit outside [`ENDPOINTS`]
+/// because they are trailing-slash static aliases, standards-mandated
+/// discovery paths, or external-client inference APIs.
+pub const NON_REGISTRY_ROUTES: &[NonRegistryRoute] = &[
+    NonRegistryRoute {
+        method: Method::Get,
+        path: "/gui/",
+        description: "Open the embedded GUI (trailing-slash alias)",
+        category: "websocket",
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
+    },
+    NonRegistryRoute {
+        method: Method::Get,
+        path: "/.well-known/agent-card.json",
+        description: "A2A well-known agent card discovery document (ADR-0017)",
+        category: "identity",
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
+    },
+    NonRegistryRoute {
+        method: Method::Get,
+        path: "/v1/models",
+        description: "List models served by the loopback /v1 inference gateway",
+        category: "inference",
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.63.0",
+    },
+    NonRegistryRoute {
+        method: Method::Post,
+        path: "/v1/chat/completions",
+        description: "OpenAI-compatible chat completions on the loopback /v1 inference gateway",
+        category: "inference",
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.63.0",
+    },
+    NonRegistryRoute {
+        method: Method::Post,
+        path: "/v1/messages",
+        description: "Anthropic-compatible messages on the loopback /v1 inference gateway",
+        category: "inference",
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.63.0",
+    },
+    NonRegistryRoute {
+        method: Method::Post,
+        path: "/v1/embeddings",
+        description: "OpenAI-compatible embeddings on the loopback /v1 inference gateway",
+        category: "inference",
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.63.0",
+    },
+];
 /// Complete registry of all x0x API endpoints.
 pub const ENDPOINTS: &[EndpointDef] = &[
     // ── Status ──────────────────────────────────────────────────────────
@@ -280,6 +417,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -289,6 +429,21 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
+    },
+    EndpointDef {
+        method: Method::Get,
+        path: "/routes",
+        cli_name: "diagnostics routes",
+        description: "List every HTTP route served by this running daemon with version and metadata",
+        category: "status",
+        request: RequestSpec::None,
+        retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "unreleased",
     },
     EndpointDef {
         method: Method::Get,
@@ -301,6 +456,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             false,
         )]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -310,6 +468,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -322,6 +483,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("deliver_to_maintainer", false),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -331,6 +495,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.53.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -340,6 +507,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.53.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -349,6 +519,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -358,6 +531,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::Fields(&[RequestField::body("idle_ms", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -367,6 +543,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -376,6 +555,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.68.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -385,6 +567,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::Fields(&[RequestField::body("pairing_id", true)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.68.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -394,6 +579,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::Fields(&[RequestField::body("code", true)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.68.0",
     },
     // ── Identity ────────────────────────────────────────────────────────
     EndpointDef {
@@ -404,6 +592,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -413,6 +604,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("include_user_identity", false, "--include-user"), RequestField::body_as("human_consent", false, "--consent"), RequestField::body_as("withdraw_consent", false, "--withdraw-consent")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -422,6 +616,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -448,6 +645,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             },
         ]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.68.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -464,6 +664,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("compact", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -473,6 +676,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::query("peer", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -488,6 +694,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("compact", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -497,6 +706,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("card", true, "CARD"), RequestField::body_as("trust_level", false, "--trust")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -506,6 +718,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("context", true), RequestField::body_as("payload_b64", true, "--payload-b64")]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -515,6 +730,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("payload_b64", true, "--payload-b64"), RequestField::body("signature_b64", true), RequestField::body("public_key_b64", true), RequestField::body("context", true), RequestField::body("algorithm", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -524,6 +742,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("agent_id", false), RequestField::body("machine_id", false), RequestField::body("move_epoch", false), RequestField::body("reason", false)]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -533,6 +754,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── ADR-0043 agent key-move ceremony + placement ledger ────────────
     EndpointDef {
@@ -543,6 +767,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("to_machine", true, "TO_MACHINE"), RequestField::body_as("placement", true, "PLACEMENT"), RequestField::body_derived("pin", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -552,6 +779,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Passthrough,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -561,6 +791,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Passthrough,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -570,6 +803,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("move_epoch", true, "EPOCH")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -579,6 +815,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("move_epoch", true, "EPOCH"), RequestField::body_as("reason", false, "--reason")]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -588,6 +827,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("move_epoch", true, "EPOCH")]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -597,6 +839,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -606,6 +851,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -615,6 +863,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -624,6 +875,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Put,
@@ -633,6 +887,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("human_name", false), RequestField::body("display_name", false), RequestField::body("machine_name", false)]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -642,6 +899,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -651,6 +911,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -660,6 +923,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -669,6 +935,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -678,6 +947,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -687,6 +959,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("reason", false), RequestField::body("force", false)]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -696,6 +971,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_public_key", true, "PUBLIC_KEY_HEX"), RequestField::body("mode", false), RequestField::body("label", false), RequestField::body("not_after", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -705,6 +983,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("reason", false)]),
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -714,6 +995,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("sub_agent_id", true, "AGENT_ID"), RequestField::body_as("groups", false, "--group"), RequestField::body_as("scopes", false, "--scope"), RequestField::body_as("stores", false, "--store"), RequestField::body("label", false), RequestField::body("ttl_secs", false), RequestField::body_as("delegation", true, "--delegation-payload-b64")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -723,6 +1007,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -732,6 +1019,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -741,6 +1031,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -750,6 +1043,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -759,6 +1055,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("label", true), RequestField::body_derived("sub_agent_id", true), RequestField::body_derived("group_id", true), RequestField::body_derived("bin", true), RequestField::body("adapter", false), RequestField::body("bin_path", false), RequestField::body("cwd", false), RequestField::body_as("auto_wake", false, "--no-auto-wake"), RequestField::body("allow_foreign_wake", false), RequestField::body("foreign_wake_profile", false), RequestField::body_api_only("wake_delay_secs"), RequestField::body("max_wakes_per_hour", false), RequestField::body("max_wakes_per_day", false), RequestField::body_api_only("max_foreign_wakes_per_sender_hour"), RequestField::body_api_only("max_foreign_wakes_per_sender_day"), RequestField::body_as("foreign_sender_overrides", false, "--sender-wake-budget")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -768,6 +1067,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -777,6 +1079,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -786,6 +1091,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::query("limit", false), RequestField::query_api_only("after_id"), RequestField::query_api_only("scope"), RequestField::query_api_only("include_acked")]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -795,6 +1103,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("up_to_id", false), RequestField::body_as("msg_ids", false, "--msg-id")]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -807,6 +1118,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query_api_only("cursor"),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -816,6 +1130,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("state", true)]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -825,6 +1142,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_derived("groups", false), RequestField::body_derived("scopes", false), RequestField::body_derived("stores", false), RequestField::body_derived("ttl_secs", false), RequestField::body_derived("delegation", true), RequestField::body_derived("store_proof", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -834,6 +1154,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body("target_sub_agent_id", true), RequestField::body("family_id", true), RequestField::body("reason", true)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -850,6 +1173,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -859,6 +1185,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.68.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -868,6 +1197,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.68.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -877,6 +1209,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("promoted_agent_id", true, "--promoted")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -886,6 +1221,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -895,6 +1233,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::Fields(&[RequestField::body_as("machine_id", false, "MACHINE_ID"), RequestField::body("ttl_secs", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -904,6 +1245,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Network ─────────────────────────────────────────────────────────
     EndpointDef {
@@ -914,6 +1258,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -923,6 +1270,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "presence",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Presence ────────────────────────────────────────────────────────
     EndpointDef {
@@ -933,6 +1283,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "presence",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -942,6 +1295,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "presence",
         request: RequestSpec::Fields(&[RequestField::query("ttl", false), RequestField::query("timeout_ms", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -951,6 +1307,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "presence",
         request: RequestSpec::Fields(&[RequestField::query("ttl", false), RequestField::query("timeout_ms", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -960,6 +1319,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "presence",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -969,6 +1331,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "presence",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -978,6 +1343,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -987,6 +1355,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -996,6 +1367,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1005,6 +1379,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1014,6 +1391,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::Fields(&[RequestField::query_api_only("limit"), RequestField::query_api_only("offset")]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1023,6 +1403,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1032,6 +1415,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1041,6 +1427,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1050,6 +1439,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::Fields(&[RequestField::query("agent", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1059,6 +1451,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1068,6 +1463,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1077,6 +1475,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── History (ADR-0023 durable local history) ────────────────────────
     EndpointDef {
@@ -1087,6 +1488,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query_as("scope", true, "SCOPE"), RequestField::query("since_ms", false), RequestField::query("until_ms", false), RequestField::query("limit", false), RequestField::query("before_id", false), RequestField::query_ignored("q")]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1096,6 +1500,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query("scope", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1105,6 +1512,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query("after_scope", false), RequestField::query("limit", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1114,6 +1524,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query_as("scope", false, "SCOPE_OR_QUERY"), RequestField::query_as("q", true, "QUERY"), RequestField::query("since_ms", false), RequestField::query("until_ms", false), RequestField::query("limit", false), RequestField::query("before_id", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1123,6 +1536,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "history",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1132,6 +1548,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "history",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1141,6 +1560,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "history",
         request: RequestSpec::Fields(&[RequestField::body("max_rows", false), RequestField::body("budget_ms", false)]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1150,6 +1572,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "history",
         request: RequestSpec::Fields(&[RequestField::query_as("scope", true, "SCOPE")]),
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1159,6 +1584,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "exec",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1168,6 +1596,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "connect",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1177,6 +1608,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1186,6 +1620,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1195,6 +1632,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.52.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1204,6 +1644,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::Fields(&[RequestField::query("timeout_ms", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1213,6 +1656,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1222,6 +1668,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "network",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Messaging ───────────────────────────────────────────────────────
     EndpointDef {
@@ -1232,6 +1681,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "messaging",
         request: RequestSpec::Fields(&[RequestField::body_as("topic", true, "TOPIC"), RequestField::body_as("payload", true, "PAYLOAD")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1245,6 +1697,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("publishers", false),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1254,6 +1709,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "messaging",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1263,6 +1721,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "messaging",
         request: RequestSpec::Fields(&[RequestField::query("backfill", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Discovery ───────────────────────────────────────────────────────
     EndpointDef {
@@ -1273,6 +1734,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "discovery",
         request: RequestSpec::Fields(&[RequestField::query("unfiltered", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1285,6 +1749,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("wait_secs", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1294,6 +1761,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "discovery",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1303,6 +1773,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "machines",
         request: RequestSpec::Fields(&[RequestField::query("unfiltered", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1312,6 +1785,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "machines",
         request: RequestSpec::Fields(&[RequestField::query("wait", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1321,6 +1797,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "discovery",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1330,6 +1809,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "discovery",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1339,6 +1821,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "discovery",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1348,6 +1833,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "machines",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Contacts ────────────────────────────────────────────────────────
     EndpointDef {
@@ -1358,6 +1846,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1367,6 +1858,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("trust_level", false, "--trust"), RequestField::body_as("label", false, "--label")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1376,6 +1870,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("level", true, "LEVEL")]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1385,6 +1882,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_bool_default_true("dry_run"), RequestField::body("older_than_secs", false)]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.64.0",
     },
     EndpointDef {
         method: Method::Patch,
@@ -1398,6 +1898,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("label", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1407,6 +1910,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1416,6 +1922,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_as("reason", true, "--reason")]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1425,6 +1934,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1434,6 +1946,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.69.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1443,6 +1958,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.69.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1452,6 +1970,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.69.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1466,6 +1987,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("card_link", false),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.69.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1475,6 +1999,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.69.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1484,6 +2011,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::Fields(&[RequestField::body_as("request_id", true, "REQUEST_ID")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.69.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1493,6 +2023,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "contacts",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.69.0",
     },
     // ── Machines ────────────────────────────────────────────────────────
     EndpointDef {
@@ -1503,6 +2036,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "machines",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1512,6 +2048,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "machines",
         request: RequestSpec::Fields(&[RequestField::body_as("machine_id", true, "MACHINE_ID"), RequestField::body("label", false), RequestField::body_as("pinned", false, "--pin")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1521,6 +2060,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "machines",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1530,6 +2072,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "machines",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1539,6 +2084,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "machines",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Trust ───────────────────────────────────────────────────────────
     EndpointDef {
@@ -1549,6 +2097,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "trust",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("machine_id", true, "MACHINE_ID")]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Direct messaging ────────────────────────────────────────────────
     EndpointDef {
@@ -1562,6 +2113,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("wait_secs", false, "--wait"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1571,6 +2125,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::body_as("machine_id", true, "MACHINE_ID")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1580,6 +2137,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("payload", true, "MESSAGE"), RequestField::body_bool_default_true("prefer_raw_quic_if_connected"), RequestField::body("raw_quic_receive_ack_ms", false), RequestField::body("stop_fallback_on_raw_error", false), RequestField::body("require_gossip", false), RequestField::body_ignored("require_gossip_ack"), RequestField::body_as("require_ack_ms", false, "--require-ack-ms"), RequestField::body_as("require_durable_app_ack", false, "--no-durable-ack"), RequestField::body("logical_id", false), RequestField::body("deliver_until_ms", false), RequestField::body("ack_timeout_ms", false), RequestField::body_as("queue_on_ack_timeout_ms", false, "--queue-on-timeout"), RequestField::body_as("target_sub_agent_id", false, "--to-rider")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1589,6 +2149,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_bool_default_true("active")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.69.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1598,6 +2161,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1610,6 +2176,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("wait", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1619,6 +2188,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::query_as("agent_id", true, "AGENT_ID")]),
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1631,6 +2203,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("include_protocol", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1644,6 +2219,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("limit", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.64.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1657,6 +2235,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("accept_all_from_sender", false),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.64.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1666,6 +2247,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::body("block_sender", false)]),
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.64.0",
     },
     // ── Exec ───────────────────────────────────────────────────────────
     EndpointDef {
@@ -1676,6 +2260,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "exec",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_derived("argv", true), RequestField::body_as("stdin_b64", false, "--stdin-file"), RequestField::body_as("timeout_ms", false, "--timeout"), RequestField::body("cwd", false), RequestField::body_as("async", false, "--async")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1685,6 +2272,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "exec",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.68.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1694,6 +2284,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "exec",
         request: RequestSpec::Fields(&[RequestField::body_as("request_id", true, "REQUEST_ID"), RequestField::body("agent_id", false)]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1703,6 +2296,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "exec",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Calls (ADR-0073 slice 1: lifecycle only, no media) ─────────────
     EndpointDef {
@@ -1713,6 +2309,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "calls",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body("video", false), RequestField::body_as("video_codecs", false, "--video-codec")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1722,6 +2321,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "calls",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1731,6 +2333,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "calls",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1740,6 +2345,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "calls",
         request: RequestSpec::Fields(&[RequestField::body_as("video_codecs", false, "--video-codec")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1749,6 +2357,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "calls",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1758,6 +2369,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "calls",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1767,6 +2381,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "calls",
         request: RequestSpec::Fields(&[RequestField::query("type", false)]),
         retry_safe: true,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.71.0",
     },
     // ── MLS groups ──────────────────────────────────────────────────────
     EndpointDef {
@@ -1777,6 +2394,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("group_id", false, "--id")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1786,6 +2406,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1795,6 +2418,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1804,6 +2430,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1813,6 +2442,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1822,6 +2454,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("payload", true, "PAYLOAD")]),
         retry_safe: false,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1831,6 +2466,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("ciphertext", true, "CIPHERTEXT"), RequestField::body("epoch", true)]),
         retry_safe: false,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1840,6 +2478,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "groups",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID")]),
         retry_safe: false,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Named groups (high-level) ─────────────────────────────────────
     EndpointDef {
@@ -1850,6 +2491,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME"), RequestField::body("description", false), RequestField::body("display_name", false), RequestField::body("preset", false), RequestField::body_as("policy", false, "--policy"), RequestField::body_as("tags", false, "--tag")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1859,6 +2503,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1868,6 +2515,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1877,6 +2527,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1886,6 +2539,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body("display_name", false), RequestField::body_as("treekem_key_package_b64", false, "--key-package")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -1895,6 +2551,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Phase E: public-group messaging ──────────────────────────────────
     EndpointDef {
@@ -1905,6 +2564,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("body", true, "BODY"), RequestField::body("kind", false), RequestField::body("thread_root", false), RequestField::body_as("thread_parent", false, "--reply-to"), RequestField::body_as("mentions", false, "--mentions"), RequestField::body_as("delegation_digest", false, "--delegation-digest")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1914,6 +2576,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::query("thread_root", false), RequestField::query("limit", false), RequestField::query("before", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1923,6 +2588,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("to_agent", true, "--to-agent"), RequestField::body_as("scope", true, "--scope"), RequestField::body_as("verbs", false, "--verb"), RequestField::body_as("expiry_ms", true, "--expiry-ms"), RequestField::body("task", false), RequestField::body("parent", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1932,6 +2600,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1941,6 +2612,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("expiry_secs", false, "--expiry")]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1953,6 +2627,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("reason", false, "--reason"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1974,6 +2651,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::derived_body("expected_owner_user_id"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -1986,6 +2666,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("allow_unproven_legacy", false),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.51.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -1995,6 +2678,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Put,
@@ -2004,6 +2690,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME")]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2013,6 +2702,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Phase D.3: state-commit chain ────────────────────────────────────
     EndpointDef {
@@ -2023,6 +2715,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2032,6 +2727,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::query("from_revision", false), RequestField::query("limit", false)]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2041,6 +2739,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2050,6 +2751,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Named groups: policy, roles, join requests, discovery ───────────
     EndpointDef {
@@ -2060,6 +2764,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("name", false, "--new-name"), RequestField::body("description", false)]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Patch,
@@ -2069,6 +2776,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body("preset", false), RequestField::body("discoverability", false), RequestField::body("admission", false), RequestField::body("confidentiality", false), RequestField::body("read_access", false), RequestField::body("write_access", false)]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Patch,
@@ -2078,6 +2788,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("role", true, "ROLE")]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2087,6 +2800,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("reason", true, "--reason"), RequestField::body_as("basis", true, "--basis")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2096,6 +2812,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2105,6 +2824,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body("certificate", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2114,6 +2836,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2123,6 +2848,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2132,6 +2860,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2141,6 +2872,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body("message", false)]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2150,6 +2884,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2159,6 +2896,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2168,6 +2908,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2182,6 +2925,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("after", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Phase C.2: shard-based distributed discovery ─────────────────────
     EndpointDef {
@@ -2192,6 +2938,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2201,6 +2950,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2210,6 +2962,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("kind", true, "KIND"), RequestField::body("key", false), RequestField::body("shard", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2219,6 +2974,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2228,6 +2986,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2237,6 +2998,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Passthrough,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Phase D.2: cross-daemon group shared-secret encryption ──────────
     EndpointDef {
@@ -2247,6 +3011,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("payload_b64", true, "PAYLOAD")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2256,6 +3023,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_derived("body", true), RequestField::body_derived("mentions", false)]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.62.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2266,6 +3036,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("ciphertext_b64", true, "CIPHERTEXT_B64"), RequestField::body_as("nonce_b64", false, "NONCE_B64"), RequestField::body_as("secret_epoch", false, "SECRET_EPOCH")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2276,6 +3049,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_as("recipient", true, "RECIPIENT")]),
         retry_safe: false,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2286,6 +3062,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "named-groups",
         request: RequestSpec::Fields(&[RequestField::body_json_doc("group_id", true), RequestField::body_json_doc("recipient", true), RequestField::body_json_doc("secret_epoch", true), RequestField::body_json_doc("kem_ciphertext_b64", true), RequestField::body_json_doc("aead_nonce_b64", true), RequestField::body_json_doc("aead_ciphertext_b64", true)]),
         retry_safe: false,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Task lists ──────────────────────────────────────────────────────
     EndpointDef {
@@ -2296,6 +3075,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "tasks",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2305,6 +3087,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "tasks",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME"), RequestField::body_as("topic", true, "TOPIC")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2314,6 +3099,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "tasks",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "unreleased",
     },
     EndpointDef {
         method: Method::Get,
@@ -2323,6 +3111,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "tasks",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2332,6 +3123,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "tasks",
         request: RequestSpec::Fields(&[RequestField::body_as("title", true, "TITLE"), RequestField::body("description", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Patch,
@@ -2341,6 +3135,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "tasks",
         request: RequestSpec::Fields(&[RequestField::body_derived("action", true), RequestField::body("fence_token", false), RequestField::body("delegation", false), RequestField::body_api_only("to_agent")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Key-value stores ────────────────────────────────────────────────
     EndpointDef {
@@ -2351,6 +3148,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2360,6 +3160,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME"), RequestField::body_as("topic", true, "TOPIC"), RequestField::body("policy", false)]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2369,6 +3172,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "unreleased",
     },
     EndpointDef {
         method: Method::Post,
@@ -2382,6 +3188,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body("wait_ms", false),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2391,6 +3200,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2400,6 +3212,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2409,6 +3224,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body("source_digest", true), RequestField::body("idempotency_key", true)]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2418,6 +3236,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Put,
@@ -2427,6 +3248,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::body_as("value", true, "VALUE"), RequestField::body_as("content_type", false, "--content-type")]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2436,6 +3260,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2445,6 +3272,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "stores",
         request: RequestSpec::Fields(&[RequestField::query("absent", false)]),
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Files ──────────────────────────────────────────────────────────
     EndpointDef {
@@ -2455,6 +3285,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::Passthrough,
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2464,6 +3297,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2473,6 +3309,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2482,6 +3321,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::Fields(&[RequestField::query("delete_file", false)]),
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "unreleased",
     },
     EndpointDef {
         method: Method::Post,
@@ -2491,6 +3333,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2500,6 +3345,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::Fields(&[RequestField::body_as("reason", false, "--reason")]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2509,6 +3357,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.65.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2518,6 +3369,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.65.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2527,6 +3381,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "files",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.65.0",
     },
     // ── Constitution ──────────────────────────────────────────────────
     EndpointDef {
@@ -2537,6 +3394,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2546,6 +3406,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "status",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Upgrade ─────────────────────────────────────────────────────────
     EndpointDef {
@@ -2556,6 +3419,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "upgrade",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2565,6 +3431,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "upgrade",
         request: RequestSpec::Fields(&[RequestField::query("now", false)]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2577,6 +3446,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("signature_b64", false, "--signature-file"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2586,6 +3458,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "upgrade",
         request: RequestSpec::Fields(&[RequestField::query("version", false)]),
         retry_safe: false,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── WebSocket ───────────────────────────────────────────────────────
     EndpointDef {
@@ -2596,6 +3471,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "websocket",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2609,6 +3487,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("include_typing", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2621,6 +3502,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("type", false),
         ]),
         retry_safe: true,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "unreleased",
     },
     EndpointDef {
         method: Method::Get,
@@ -2630,6 +3514,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "websocket",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2639,6 +3526,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "websocket",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2651,6 +3541,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("target_machine", false, "--on"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Tailnet forwarding (#132 T6) ────────────────────────────────────
     EndpointDef {
@@ -2661,6 +3554,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "connect",
         request: RequestSpec::Fields(&[RequestField::body_as("local_addr", true, "--local"), RequestField::body_as("peer_agent", true, "--peer"), RequestField::body_as("target_host", true, "--target"), RequestField::body_as("target_port", true, "--target-port"), RequestField::body_as("ephemeral", false, "--ephemeral")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2670,6 +3566,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "connect",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2679,6 +3578,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "connect",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2688,6 +3590,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "connect",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── ACL management (ADR-0070 §3; durable owner token only) ─────────
     EndpointDef {
@@ -2698,6 +3603,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "acl",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2707,6 +3615,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "acl",
         request: RequestSpec::Passthrough,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2716,6 +3627,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "acl",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2725,6 +3639,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "acl",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2734,6 +3651,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "acl",
         request: RequestSpec::Passthrough,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2743,6 +3663,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "acl",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2752,6 +3675,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "acl",
         request: RequestSpec::None,
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     // ── Share grants (ADR-0070 §2; durable owner token only) ────────────
     EndpointDef {
@@ -2762,6 +3688,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "grants",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2783,6 +3712,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_json_doc("supersedes", false),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2792,6 +3724,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "grants",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2805,6 +3740,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("include_names", false, "--no-names"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Send,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2814,6 +3752,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "grants",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2823,6 +3764,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "grants",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Get,
@@ -2832,6 +3776,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "grants",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Put,
@@ -2841,6 +3788,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "grants",
         request: RequestSpec::Fields(&[RequestField::body_as("value", true, "VALUE"), RequestField::body_as("content_type", false, "--content-type")]),
         retry_safe: true,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2850,6 +3800,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "grants",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     // ── Names (ADR-0074 §1; durable owner token only) ───────────────────
     EndpointDef {
@@ -2860,6 +3813,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "names",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Read,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2871,6 +3827,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         // (collides with the global instance `--name` flag).
         request: RequestSpec::Fields(&[RequestField::body_as("name", true, "NAME")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2883,6 +3842,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("user_id", true, "USER_ID"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2892,6 +3854,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "names",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2905,6 +3870,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::body_as("machine_id", true, "MACHINE_ID"),
         ]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: true,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2914,6 +3882,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "names",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Post,
@@ -2923,6 +3894,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "names",
         request: RequestSpec::Fields(&[RequestField::body_as("label", true, "LABEL")]),
         retry_safe: false,
+        effect: RouteEffect::Write,
+        reversible: false,
+        since: "0.50.0",
     },
     EndpointDef {
         method: Method::Delete,
@@ -2932,6 +3906,9 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "names",
         request: RequestSpec::None,
         retry_safe: true,
+        effect: RouteEffect::Destructive,
+        reversible: false,
+        since: "0.50.0",
     },
 ];
 
@@ -3147,6 +4124,12 @@ mod tests {
         let health = find_endpoint(Method::Get, "/health").expect("GET /health");
         assert!(health.retry_safe);
 
+        let routes = find_endpoint(Method::Get, "/routes").expect("GET /routes");
+        assert_eq!(routes.cli_name, "diagnostics routes");
+        assert!(routes.retry_safe);
+        assert_eq!(routes.effect, RouteEffect::Read);
+        assert!(routes.reversible);
+
         let discover =
             find_endpoint(Method::Get, "/groups/discover").expect("GET /groups/discover");
         assert_eq!(discover.path, "/groups/discover");
@@ -3228,6 +4211,104 @@ mod tests {
 
         assert!(find_endpoint(Method::Get, "/health/").is_none());
         assert!(find_endpoint(Method::Get, "/no/such/route").is_none());
+    }
+
+    #[test]
+    fn every_endpoint_has_valid_effect_reversible_and_since() {
+        for ep in ENDPOINTS {
+            assert!(
+                matches!(
+                    ep.effect.as_str(),
+                    "read" | "write" | "send" | "destructive"
+                ),
+                "unexpected effect for {} {}",
+                ep.method,
+                ep.path
+            );
+            match ep.effect {
+                RouteEffect::Read => assert!(
+                    ep.reversible,
+                    "read endpoint {} {} must be reversible",
+                    ep.method, ep.path
+                ),
+                RouteEffect::Send | RouteEffect::Destructive => assert!(
+                    !ep.reversible,
+                    "{} endpoint {} {} must not be reversible",
+                    ep.effect, ep.method, ep.path
+                ),
+                RouteEffect::Write => {}
+            }
+            assert!(
+                is_valid_since(ep.since),
+                "invalid since {:?} for {} {}",
+                ep.since,
+                ep.method,
+                ep.path
+            );
+        }
+
+        for nr in NON_REGISTRY_ROUTES {
+            assert!(!nr.path.is_empty() && nr.path.starts_with('/'));
+            assert!(!nr.description.is_empty());
+            assert!(!nr.category.is_empty());
+            assert!(
+                is_valid_since(nr.since),
+                "invalid since {:?} for non-registry {} {}",
+                nr.since,
+                nr.method,
+                nr.path
+            );
+            match nr.effect {
+                RouteEffect::Read => assert!(nr.reversible),
+                RouteEffect::Send | RouteEffect::Destructive => assert!(!nr.reversible),
+                RouteEffect::Write => {}
+            }
+        }
+    }
+
+    #[test]
+    fn non_registry_routes_are_unique_disjoint_and_cover_v1() {
+        let mut seen = std::collections::HashSet::new();
+        for nr in NON_REGISTRY_ROUTES {
+            assert!(
+                seen.insert((nr.method as u8, nr.path)),
+                "duplicate non-registry route {} {}",
+                nr.method,
+                nr.path
+            );
+        }
+        for ep in ENDPOINTS {
+            assert!(
+                !seen.contains(&(ep.method as u8, ep.path)),
+                "route {} {} appears in both ENDPOINTS and NON_REGISTRY_ROUTES",
+                ep.method,
+                ep.path
+            );
+        }
+        let v1_in_nr: std::collections::BTreeSet<(String, &str)> = NON_REGISTRY_ROUTES
+            .iter()
+            .filter(|nr| nr.path.starts_with("/v1/"))
+            .map(|nr| (nr.method.to_string(), nr.path))
+            .collect();
+        let v1_expected: std::collections::BTreeSet<(String, &str)> = crate::ai_openai::V1_ROUTES
+            .iter()
+            .map(|(m, p)| ((*m).to_string(), *p))
+            .collect();
+        assert_eq!(v1_in_nr, v1_expected);
+    }
+
+    #[test]
+    fn is_valid_since_accepts_semver_and_unreleased() {
+        assert!(is_valid_since("0.50.0"));
+        assert!(is_valid_since("0.73.0"));
+        assert!(is_valid_since("1.0.0"));
+        assert!(is_valid_since("unreleased"));
+        assert!(!is_valid_since(""));
+        assert!(!is_valid_since("v0.50.0"));
+        assert!(!is_valid_since("0.50"));
+        assert!(!is_valid_since("0.50.0.1"));
+        assert!(!is_valid_since("0.05.0"));
+        assert!(!is_valid_since("0.50.0-rc.1"));
     }
 
     #[test]

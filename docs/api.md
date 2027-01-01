@@ -8,7 +8,7 @@ the `x0x` CLI consume it so routes and CLI commands stay in lockstep
 (`x0x routes` prints them at runtime). For request/response examples and
 the WebSocket protocol details, see [api-reference.md](api-reference.md).
 
-The daemon currently exposes **221 endpoints**; the tables below are an
+The daemon currently exposes **277 endpoints**; the tables below are an
 at-a-glance subset ([api-reference.md](api-reference.md) covers the full
 set). Authentication is by bearer
 token (`Authorization: Bearer …`). The token is auto-discovered from
@@ -21,6 +21,7 @@ token (`Authorization: Bearer …`). The token is auto-discovered from
 |---|---|---|---|
 | GET | `/health` | `x0x health` | Health probe |
 | GET | `/status` | `x0x status` | Runtime status with uptime |
+| GET | `/routes` | `x0x diagnostics routes` | Running daemon's served route table, version, auth, effect, reversibility, and `since` metadata |
 | POST | `/shutdown` | `x0x stop` | Request graceful shutdown (returns before `x0xd` exits; wait for it to exit before starting or replacing the binary) |
 | GET | `/constitution` | `x0x constitution` | x0x Constitution (Markdown) |
 | GET | `/constitution/json` | `x0x constitution --json` | Constitution + version metadata (JSON) |

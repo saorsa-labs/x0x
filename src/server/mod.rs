@@ -5164,6 +5164,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
+        .route("/routes", get(routes::list_routes))
         .route("/agent", get(agent_info))
         .route("/introduction", get(introduction))
         .route("/agent/card", get(get_agent_card))

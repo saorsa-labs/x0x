@@ -28,7 +28,7 @@ use super::state::AppState;
 /// Semantics (must stay byte-identical to the pre-extraction `auth_middleware`):
 ///
 /// 1. `OPTIONS` (CORS preflight) → `Ok`
-/// 2. [`is_auth_exempt_path`] (`/health`, `/constitution*`) → `Ok`
+/// 2. [`is_exempt_from_bearer`] (`/health`, `/constitution*`, loopback `POST /auth/pair`, `POST /auth/pair/claim`) → `Ok`
 /// 3. Bearer header: durable token via [`ct_eq`] **or** session token via
 ///    [`SessionStore::is_valid`] → `Ok`
 /// 4. [`accepts_query_token`] paths: **session** token in `?token=` only —
@@ -49,14 +49,9 @@ pub(super) fn authorize(
     if method == Method::OPTIONS {
         return Ok(Grant::Open);
     }
-    // (2) Exempt: health check + public constitution resources.
-    if is_auth_exempt_path(path) {
-        return Ok(Grant::Open);
-    }
-    // (2b) Browser pairing (#2438): a tab with no session starts a pairing
-    // and claims it once the owner approves the code. The handlers refuse
-    // clients that are not on this machine.
-    if method == Method::POST && matches!(path, "/auth/pair" | "/auth/pair/claim") {
+    // (2) Exempt: health check, public constitution resources, and loopback
+    // browser pairing start/claim (#2438 — handlers refuse non-local callers).
+    if is_exempt_from_bearer(method, path) {
         return Ok(Grant::Open);
     }
     // (3) Authorization: Bearer header (works everywhere).
@@ -629,8 +624,71 @@ fn is_auth_exempt_path(path: &str) -> bool {
     path == "/health" || path.starts_with("/constitution")
 }
 
+pub(in crate::server) fn is_exempt_from_bearer(method: &Method, path: &str) -> bool {
+    is_auth_exempt_path(path)
+        || (*method == Method::POST && matches!(path, "/auth/pair" | "/auth/pair/claim"))
+}
+
 fn is_gui_shell_path(path: &str) -> bool {
     matches!(path, "/gui" | "/gui/")
+}
+
+pub(in crate::server) fn materialize_template_path(template: &str) -> String {
+    template
+        .split('/')
+        .map(|seg| if seg.starts_with(':') { "x" } else { seg })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn is_handler_durable_owner(method: &Method, path_template: &str) -> bool {
+    matches!(
+        (method.as_str(), path_template),
+        ("POST", "/auth/session")
+            | ("POST", "/auth/pair/approve")
+            | ("POST", "/identity/revoke")
+            | ("POST", "/agent/move")
+            | ("POST", "/agent/move/export")
+            | ("POST", "/agent/move/import")
+            | ("POST", "/agent/move/activate")
+            | ("POST", "/agent/move/abort")
+            | ("POST", "/agent/move/retire")
+            | ("GET", "/owner/placement")
+            | ("GET", "/owner/agents/:id/placement")
+            | ("POST", "/owner/devices/:machine_id/lose")
+            | ("POST", "/owner/agents/issue")
+            | ("DELETE", "/owner/agents/:id")
+            | ("POST", "/owner/riders")
+            | ("GET", "/owner/riders")
+            | ("DELETE", "/owner/riders/:id")
+            | ("POST", "/owner/groups/:id/recovery-mandate")
+            | ("POST", "/grants/:id/renew")
+    )
+}
+
+pub(in crate::server) fn route_auth_requirement(
+    method: &Method,
+    path_template: &str,
+) -> &'static str {
+    let concrete = materialize_template_path(path_template);
+    if is_exempt_from_bearer(method, &concrete)
+        || (*method == Method::GET && is_gui_shell_path(&concrete))
+    {
+        return "none";
+    }
+    if *method == Method::POST
+        && matches!(
+            concrete.as_str(),
+            SESSION_REFRESH_PATH | SESSION_REVOKE_PATH
+        )
+    {
+        return "session_only";
+    }
+    if requires_durable_owner(method, &concrete) || is_handler_durable_owner(method, path_template)
+    {
+        return "durable_owner";
+    }
+    "bearer"
 }
 
 fn accepts_query_token(path: &str) -> bool {

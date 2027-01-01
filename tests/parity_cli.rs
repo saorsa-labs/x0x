@@ -1360,3 +1360,32 @@ fn parked_command_reports_daemon_unreachable_cleanly() {
         "expected clean daemon-not-running message, got:\n{tasks_stderr}"
     );
 }
+
+#[test]
+fn diagnostics_routes_dispatches_get_routes_and_offline_routes_stays_local() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+
+    let out = run_cli_hermetic(scratch.path(), &["diagnostics", "routes"]);
+    assert!(
+        out.status.success(),
+        "x0x diagnostics routes --dump-request failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let req = dumped(&out);
+    assert_eq!(req["method"], "GET");
+    assert_eq!(req["path"], "/routes");
+
+    let offline = run_cli_with_scratch_env(scratch.path(), &["routes", "--json"], &[]);
+    assert!(
+        offline.status.success(),
+        "x0x routes --json must succeed without a running daemon: {}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let arr: serde_json::Value =
+        serde_json::from_slice(&offline.stdout).expect("x0x routes --json outputs JSON");
+    assert_eq!(
+        arr.as_array().map(Vec::len),
+        Some(ENDPOINTS.len()),
+        "offline x0x routes --json must emit the compiled ENDPOINTS registry"
+    );
+}

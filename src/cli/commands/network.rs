@@ -199,6 +199,11 @@ pub async fn diagnostics_connectivity(client: &DaemonClient) -> Result<()> {
     client.run_get("/diagnostics/connectivity").await
 }
 
+/// `x0x diagnostics routes` — GET /routes
+pub async fn diagnostics_routes(client: &DaemonClient) -> Result<()> {
+    client.run_get("/routes").await
+}
+
 /// `x0x diagnostics ack` — GET /diagnostics/ack
 ///
 /// Prints ACK-v2 per-stage latency buckets and outcome counters. This splits

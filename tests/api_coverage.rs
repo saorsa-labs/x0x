@@ -46,6 +46,11 @@ const COVERED: &[CoveredEndpoint] = &[
     // ── Status ──────────────────────────────────────────────────────────
     covered!(Get, "/health", daemon_api_health),
     covered!(Get, "/status", daemon_api_status),
+    covered!(
+        Get,
+        "/routes",
+        routes_endpoint_requires_bearer_and_returns_served_routes
+    ),
     covered!(Post, "/shutdown", daemon_api_shutdown_with_sse_client),
     covered!(
         Post,
@@ -998,6 +1003,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
         include_str!("../src/server/routes/sidecar_quarantine.rs"),
     ),
     (
+        "src/server/routes/status.rs",
+        include_str!("../src/server/routes/status.rs"),
+    ),
+    (
         "src/server/webhook_tests.rs",
         include_str!("../src/server/webhook_tests.rs"),
     ),
@@ -1497,41 +1506,41 @@ fn route_set_matches_registry() {
     // `/gui/` (static UI), the A2A well-known discovery URI (ADR-0017),
     // which is a standards-mandated discovery path, and the `/v1`
     // inference gateway, whose shapes follow external client APIs.
-    let known_extras: HashSet<(String, String)> = [
-        (String::from("GET"), String::from("/gui/")),
-        (
-            String::from("GET"),
-            String::from("/.well-known/agent-card.json"),
-        ),
-    ]
-    .into_iter()
-    .chain(
-        x0x_api::ai_openai::V1_ROUTES
-            .iter()
-            .map(|(method, path)| (method.to_string(), path.to_string())),
-    )
-    .collect();
+    let known_extras: HashSet<(String, String)> = x0x::api::NON_REGISTRY_ROUTES
+        .iter()
+        .map(|nr| (nr.method.to_string(), nr.path.to_string()))
+        .collect();
 
-    let missing_from_registry: Vec<String> = routes
-        .difference(&endpoints)
-        .filter(|route| !known_extras.contains(*route))
+    let v1_routes: HashSet<(String, String)> = x0x_api::ai_openai::V1_ROUTES
+        .iter()
+        .map(|(method, path)| (method.to_string(), path.to_string()))
+        .collect();
+    assert!(
+        v1_routes.is_subset(&known_extras),
+        "NON_REGISTRY_ROUTES must contain every route in V1_ROUTES"
+    );
+
+    let all_listed: HashSet<(String, String)> = endpoints.union(&known_extras).cloned().collect();
+
+    let missing_from_listed: Vec<String> = routes
+        .difference(&all_listed)
         .map(|(method, path)| format!("  {} {}", method, path))
         .collect();
 
-    let missing_from_router: Vec<String> = endpoints
+    let missing_from_router: Vec<String> = all_listed
         .difference(&routes)
         .map(|(method, path)| format!("  {} {}", method, path))
         .collect();
 
     assert!(
-        missing_from_registry.is_empty() && missing_from_router.is_empty(),
+        missing_from_listed.is_empty() && missing_from_router.is_empty(),
         "\n\nRegistry/router drift detected.\n\
-         Routes in server::mod missing from ENDPOINTS:\n{}\n\n\
-         ENDPOINTS entries missing from server::mod:\n{}\n",
-        if missing_from_registry.is_empty() {
+         Routes in server::mod missing from ENDPOINTS + NON_REGISTRY_ROUTES:\n{}\n\n\
+         ENDPOINTS + NON_REGISTRY_ROUTES entries missing from server::mod:\n{}\n",
+        if missing_from_listed.is_empty() {
             String::from("  <none>")
         } else {
-            missing_from_registry.join("\n")
+            missing_from_listed.join("\n")
         },
         if missing_from_router.is_empty() {
             String::from("  <none>")

@@ -21,9 +21,10 @@ use x0x::api::ENDPOINTS;
 
 /// Relative path (from crate root) of the committed manifest.
 const MANIFEST_PATH: &str = "docs/design/api-manifest.json";
-/// Pretty-printed JSON projection of `ENDPOINTS`. Stable field order
-/// (`method`, `path`, `cli_name`, `category`, `description`, `request`) so
-/// diffs are review-friendly and consumers can rely on the shape.
+/// Pretty-printed JSON projection of `ENDPOINTS`. Stable alphabetical field
+/// order (`category`, `cli_name`, `description`, `effect`, `method`, `path`,
+/// `request`, `reversible`, `since`) so diffs are review-friendly and
+/// consumers can rely on the shape.
 fn render_request(ep: &x0x::api::EndpointDef) -> serde_json::Value {
     use x0x::api::{CliExpose, RequestSpec};
     match &ep.request {
@@ -65,6 +66,9 @@ fn render_manifest() -> String {
                 "cli_name": ep.cli_name,
                 "category": ep.category,
                 "description": ep.description,
+                "effect": ep.effect.as_str(),
+                "reversible": ep.reversible,
+                "since": ep.since,
                 "request": render_request(ep),
             })
         })
@@ -179,4 +183,85 @@ fn cli_names_are_unique() {
         "duplicate cli_name values — each endpoint must map to a unique CLI command:\n{}",
         dupes.join("\n")
     );
+}
+
+#[test]
+fn every_endpoint_manifest_metadata_is_valid() {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&render_manifest()).expect("rendered manifest is valid JSON");
+    let endpoints = parsed["endpoints"]
+        .as_array()
+        .expect("endpoints is an array");
+    assert_eq!(endpoints.len(), ENDPOINTS.len());
+
+    for (ep, entry) in ENDPOINTS.iter().zip(endpoints.iter()) {
+        let effect = entry["effect"].as_str().expect("effect must be a string");
+        assert!(
+            matches!(effect, "read" | "write" | "send" | "destructive"),
+            "invalid effect {effect:?} for {} {}",
+            ep.method,
+            ep.path
+        );
+        let reversible = entry["reversible"]
+            .as_bool()
+            .expect("reversible must be a bool");
+        if effect == "read" {
+            assert!(
+                reversible,
+                "read endpoint {} {} must be reversible",
+                ep.method, ep.path
+            );
+        }
+        if matches!(effect, "send" | "destructive") {
+            assert!(
+                !reversible,
+                "{effect} endpoint {} {} must not be reversible",
+                ep.method, ep.path
+            );
+        }
+        let since = entry["since"].as_str().expect("since must be a string");
+        assert!(
+            x0x::api::is_valid_since(since),
+            "invalid since {since:?} for {} {}",
+            ep.method,
+            ep.path
+        );
+    }
+}
+
+#[test]
+fn non_read_and_irreversible_route_effects_are_pinned() {
+    use x0x::api::{Method, RouteEffect};
+
+    let expected: &[(Method, &str, RouteEffect, bool)] = &[
+        (Method::Get, "/ws", RouteEffect::Send, false),
+        (Method::Get, "/ws/direct", RouteEffect::Send, false),
+        (Method::Get, "/ws/webrtc", RouteEffect::Send, false),
+        (Method::Get, "/calls/:id/media", RouteEffect::Send, false),
+        (Method::Post, "/mls/groups", RouteEffect::Write, false),
+        (
+            Method::Post,
+            "/groups/cards/import",
+            RouteEffect::Write,
+            false,
+        ),
+        (Method::Get, "/owner/placement", RouteEffect::Write, false),
+    ];
+
+    for &(method, path, effect, reversible) in expected {
+        let ep = ENDPOINTS
+            .iter()
+            .find(|ep| ep.method == method && ep.path == path)
+            .unwrap_or_else(|| panic!("missing endpoint {method} {path}"));
+        assert_eq!(
+            ep.effect, effect,
+            "unexpected effect for {} {}",
+            ep.method, ep.path
+        );
+        assert_eq!(
+            ep.reversible, reversible,
+            "unexpected reversible for {} {}",
+            ep.method, ep.path
+        );
+    }
 }
