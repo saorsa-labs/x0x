@@ -10433,12 +10433,44 @@ async fn evaluate_raw_direct_post_phase_a_trust(
             machine_id,
         })
     };
-    match base {
-        trust::TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
-        trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch => {
-            return DmAdmission::not_accepted(base);
+    if matches!(
+        base,
+        trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
+    ) {
+        return DmAdmission::not_accepted(base);
+    }
+    let per_agent = match base {
+        trust::TrustDecision::Accept => user_trust::PerAgentTrust::Allowed,
+        trust::TrustDecision::RejectBlocked => user_trust::PerAgentTrust::Blocked,
+        _ => user_trust::PerAgentTrust::Unknown,
+    };
+    let user_trust_allowed = match owner_trust
+        .evaluate_user_trust_dm(
+            discovery_cache,
+            revocation_set,
+            sender,
+            machine_id,
+            per_agent,
+            verified,
+        )
+        .await
+    {
+        owner_trust::NonblockingEval::Done(user_trust::UserTrustDecision::Reject) => {
+            return DmAdmission::not_accepted(trust::TrustDecision::RejectBlocked);
         }
-        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag => {}
+        owner_trust::NonblockingEval::Done(user_trust::UserTrustDecision::Accept) => true,
+        owner_trust::NonblockingEval::Done(user_trust::UserTrustDecision::FallThrough) => false,
+        owner_trust::NonblockingEval::Busy => {
+            let non_accept = if base == trust::TrustDecision::Accept {
+                trust::TrustDecision::Unknown
+            } else {
+                base
+            };
+            return DmAdmission::busy(non_accept);
+        }
+    };
+    if base == trust::TrustDecision::Accept {
+        return DmAdmission::accepted(DmAcceptReason::Trusted);
     }
     let decision = match owner_trust
         .evaluate_pair_with_origin_eval(
@@ -10500,6 +10532,22 @@ async fn evaluate_raw_direct_post_phase_a_trust(
         .await
     {
         return DmAdmission::accepted(DmAcceptReason::ShareGrant);
+    }
+    if user_trust_allowed {
+        let fresh = {
+            let contacts = contact_store.read().await;
+            trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                agent_id: sender,
+                machine_id,
+            })
+        };
+        if matches!(
+            fresh,
+            trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return DmAdmission::not_accepted(fresh);
+        }
+        return DmAdmission::allowed_human(decision);
     }
     match owner_trust
         .local_dm_allow_eval(
@@ -10595,12 +10643,45 @@ impl Agent {
                 machine_id: machine,
             })
         };
-        match base {
-            trust::TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
-            trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch => {
-                return DmAdmission::not_accepted(base);
+        if matches!(
+            base,
+            trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return DmAdmission::not_accepted(base);
+        }
+        let per_agent = match base {
+            trust::TrustDecision::Accept => user_trust::PerAgentTrust::Allowed,
+            trust::TrustDecision::RejectBlocked => user_trust::PerAgentTrust::Blocked,
+            _ => user_trust::PerAgentTrust::Unknown,
+        };
+        let user_trust_allowed = match self
+            .owner_trust
+            .evaluate_user_trust_dm(
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+                per_agent,
+                false,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(user_trust::UserTrustDecision::Reject) => {
+                return DmAdmission::not_accepted(trust::TrustDecision::RejectBlocked);
             }
-            trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag => {}
+            owner_trust::NonblockingEval::Done(user_trust::UserTrustDecision::Accept) => true,
+            owner_trust::NonblockingEval::Done(user_trust::UserTrustDecision::FallThrough) => false,
+            owner_trust::NonblockingEval::Busy => {
+                let non_accept = if base == trust::TrustDecision::Accept {
+                    trust::TrustDecision::Unknown
+                } else {
+                    base
+                };
+                return DmAdmission::busy(non_accept);
+            }
+        };
+        if base == trust::TrustDecision::Accept {
+            return DmAdmission::accepted(DmAcceptReason::Trusted);
         }
         let decision = match self
             .owner_trust
@@ -10676,6 +10757,22 @@ impl Agent {
             }
             owner_trust::NonblockingEval::Done(_) => {}
             owner_trust::NonblockingEval::Busy => return DmAdmission::busy(decision),
+        }
+        if user_trust_allowed {
+            let fresh = {
+                let contacts = self.contact_store.read().await;
+                trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                    agent_id: agent,
+                    machine_id: machine,
+                })
+            };
+            if matches!(
+                fresh,
+                trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
+            ) {
+                return DmAdmission::not_accepted(fresh);
+            }
+            return DmAdmission::allowed_human(decision);
         }
         match self
             .owner_trust
@@ -27947,8 +28044,11 @@ impl Agent {
                     plumbing_validator: plumbing_validator_snapshot.as_ref(),
                     file_continuation: file_continuation_snapshot.as_ref(),
                     evidence_busy,
-                    typed_route_decision: (admission.reason == Some(DmAcceptReason::LocalDmAllow))
-                        .then(|| admission.beyond_dm()),
+                    typed_route_decision: matches!(
+                        admission.reason,
+                        Some(DmAcceptReason::LocalDmAllow | DmAcceptReason::AllowedHuman)
+                    )
+                    .then(|| admission.beyond_dm()),
                 };
                 dispatch_raw_direct_after_gates_with_policy(
                     &dm,

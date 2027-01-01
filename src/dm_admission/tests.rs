@@ -300,3 +300,330 @@ async fn typed_route_does_not_see_a_local_dm_allow() {
     assert_eq!(message.payload, b"hello");
     assert_eq!(message.trust_decision, Some(TrustDecision::Accept));
 }
+
+async fn owned_daemon_with_sync_and_peer() -> (
+    tempfile::TempDir,
+    Agent,
+    UserKeypair,
+    std::sync::Arc<crate::owner_sync::OwnerSyncStore>,
+    Peer,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = UserKeypair::generate().unwrap();
+    let (owner_pk, owner_sk) = owner.to_bytes();
+    let owner_copy = UserKeypair::from_bytes(&owner_pk, &owner_sk).unwrap();
+    let agent = Agent::builder()
+        .with_machine_key(dir.path().join("m.key"))
+        .with_agent_key_path(dir.path().join("a.key"))
+        .with_agent_cert_path(dir.path().join("a.cert"))
+        .with_user_key(owner_copy)
+        .with_contact_store_path(dir.path().join("contacts.json"))
+        .build()
+        .await
+        .unwrap();
+    let devices = std::sync::Arc::new(
+        crate::owner_sync::OwnerSyncStore::load(&dir.path().join("sync"))
+            .await
+            .unwrap(),
+    );
+    agent.install_owner_device_store(std::sync::Arc::clone(&devices));
+    let peer = Peer::new();
+    agent
+        .record_authenticated_machine_binding_for_testing(peer.agent.agent_id(), peer.machine_id())
+        .await;
+    (dir, agent, owner, devices, peer)
+}
+
+#[tokio::test]
+async fn user_trust_allowed_human_with_verified_cert_admits_dm_only() {
+    let (_dir, agent, owner, devices, peer) = owned_daemon_with_sync_and_peer().await;
+    let human = UserKeypair::generate().unwrap();
+    announce(&agent, &peer, Some(&human)).await;
+
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), false).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Allowed {
+                user_id: human.user_id().0,
+                label: Some("Ben".into()),
+                allowed_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+
+    let allowed = admission(&agent, &peer, &peer.machine_id(), false).await;
+    assert_eq!(allowed.decision, TrustDecision::Accept);
+    assert_eq!(allowed.reason, Some(DmAcceptReason::AllowedHuman));
+    assert_eq!(allowed.beyond_dm(), TrustDecision::Unknown);
+
+    // Unproven machine must not ride an allowed human's cert; proven move does.
+    let other_machine = MachineId([0x6a; 32]);
+    assert_eq!(
+        admission(&agent, &peer, &other_machine, false).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+    let proven_move = admission(&agent, &peer, &other_machine, true).await;
+    assert_eq!(proven_move.reason, Some(DmAcceptReason::AllowedHuman));
+
+    // Known contact keeps its own beyond_dm standing.
+    agent
+        .contact_store
+        .write()
+        .await
+        .set_trust(&peer.agent.agent_id(), TrustLevel::Known);
+    let known = admission(&agent, &peer, &peer.machine_id(), false).await;
+    assert_eq!(known.decision, TrustDecision::Accept);
+    assert_eq!(known.reason, Some(DmAcceptReason::AllowedHuman));
+    assert_eq!(known.beyond_dm(), TrustDecision::AcceptWithFlag);
+
+    // Pinned-machine mismatch beats allowed human.
+    {
+        let mut contacts = agent.contact_store.write().await;
+        let pinned = MachineId([0x6b; 32]);
+        contacts.add_machine(&peer.agent.agent_id(), MachineRecord::new(pinned, None));
+        assert!(contacts.pin_machine(&peer.agent.agent_id(), &pinned));
+    }
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true)
+            .await
+            .decision,
+        TrustDecision::RejectMachineMismatch
+    );
+
+    // Per-agent block beats allowed human.
+    agent
+        .contact_store
+        .write()
+        .await
+        .set_trust(&peer.agent.agent_id(), TrustLevel::Blocked);
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true)
+            .await
+            .decision,
+        TrustDecision::RejectBlocked
+    );
+}
+
+#[tokio::test]
+async fn user_trust_blocked_human_beats_unknown_trusted_and_local_dm_allow() {
+    let (_dir, agent, owner, devices, peer) = owned_daemon_with_sync_and_peer().await;
+    let human = UserKeypair::generate().unwrap();
+    announce(&agent, &peer, Some(&human)).await;
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Blocked {
+                user_id: human.user_id().0,
+                label: Some("Spam".into()),
+                blocked_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+
+    // Unknown peer rejected as blocked (including on unproven machine).
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::RejectBlocked)
+    );
+    assert_eq!(
+        admission(&agent, &peer, &MachineId([0x6c; 32]), false).await,
+        DmAdmission::not_accepted(TrustDecision::RejectBlocked)
+    );
+
+    // Per-agent Trusted contact is still beaten by a blocked human.
+    agent
+        .contact_store
+        .write()
+        .await
+        .set_trust(&peer.agent.agent_id(), TrustLevel::Trusted);
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::RejectBlocked)
+    );
+
+    // LocalDmAllow is also beaten by a blocked human.
+    {
+        let mut contacts = agent.contact_store.write().await;
+        contacts.remove(&peer.agent.agent_id());
+        contacts.allow_dm(&peer.agent.agent_id(), None).unwrap();
+    }
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::RejectBlocked)
+    );
+}
+
+#[tokio::test]
+async fn user_trust_removed_tombstone_falls_through_to_agent_trust() {
+    let (_dir, agent, owner, devices, peer) = owned_daemon_with_sync_and_peer().await;
+    let human = UserKeypair::generate().unwrap();
+    announce(&agent, &peer, Some(&human)).await;
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Allowed {
+                user_id: human.user_id().0,
+                label: None,
+                allowed_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), false)
+            .await
+            .reason,
+        Some(DmAcceptReason::AllowedHuman)
+    );
+
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Removed {
+                user_id: human.user_id().0,
+                deleted_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+
+    // Unknown peer falls through to Unknown.
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+
+    // LocalDmAllow takes over when present.
+    agent
+        .contact_store
+        .write()
+        .await
+        .allow_dm(&peer.agent.agent_id(), None)
+        .unwrap();
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), false)
+            .await
+            .reason,
+        Some(DmAcceptReason::LocalDmAllow)
+    );
+
+    // Trusted contact takes over when present.
+    agent
+        .contact_store
+        .write()
+        .await
+        .set_trust(&peer.agent.agent_id(), TrustLevel::Trusted);
+    let trusted = admission(&agent, &peer, &peer.machine_id(), false).await;
+    assert_eq!(trusted.reason, Some(DmAcceptReason::Trusted));
+    assert_eq!(trusted.beyond_dm(), TrustDecision::Accept);
+}
+
+#[tokio::test]
+async fn user_trust_missing_or_unverified_owner_cert_does_not_bypass() {
+    let (_dir, agent, owner, devices, peer) = owned_daemon_with_sync_and_peer().await;
+    let human = UserKeypair::generate().unwrap();
+    devices
+        .mint_user_trust(
+            &crate::user_trust::UserTrustState::Allowed {
+                user_id: human.user_id().0,
+                label: None,
+                allowed_at_ms: 0,
+            },
+            &owner,
+            agent.machine_id(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Missing certificate.
+    announce(&agent, &peer, None).await;
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+
+    // 2. Expired certificate.
+    let expired = AgentCertificate::issue_with_expiry(&human, &peer.agent, Some(1)).unwrap();
+    {
+        let mut seen = crate::discovered_agent_fixture(0, 1, &[], Some(human.user_id()));
+        seen.agent_id = peer.agent.agent_id();
+        seen.machine_id = peer.machine_id();
+        seen.agent_certificate = Some(expired);
+        agent
+            .identity_discovery_cache
+            .write()
+            .await
+            .insert(peer.agent.agent_id(), seen);
+    }
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+
+    // 3. Valid cert belonging to a different agent (does not bind sender).
+    let other_agent = AgentKeypair::generate().unwrap();
+    let wrong_agent_cert = AgentCertificate::issue(&human, &other_agent).unwrap();
+    {
+        let mut seen = crate::discovered_agent_fixture(0, 1, &[], Some(human.user_id()));
+        seen.agent_id = peer.agent.agent_id();
+        seen.machine_id = peer.machine_id();
+        seen.agent_certificate = Some(wrong_agent_cert);
+        agent
+            .identity_discovery_cache
+            .write()
+            .await
+            .insert(peer.agent.agent_id(), seen);
+    }
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+
+    // 4. Valid cert but machine is revoked.
+    announce(&agent, &peer, Some(&human)).await;
+    let revocation = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Machine(peer.machine_id()),
+        peer.machine.public_key(),
+        peer.machine.secret_key(),
+        crate::dm::now_unix_ms() / 1_000,
+        None,
+    )
+    .unwrap();
+    agent
+        .revocation_set
+        .write()
+        .await
+        .verify_and_insert(revocation, None)
+        .unwrap();
+    assert_eq!(
+        admission(&agent, &peer, &peer.machine_id(), true).await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+
+    // 5. Absent owner_sync preserves existing behavior.
+    let (_dir2, no_sync_agent, no_sync_peer) = ownerless_daemon_and_peer().await;
+    announce(&no_sync_agent, &no_sync_peer, Some(&human)).await;
+    assert_eq!(
+        admission(
+            &no_sync_agent,
+            &no_sync_peer,
+            &no_sync_peer.machine_id(),
+            true
+        )
+        .await,
+        DmAdmission::not_accepted(TrustDecision::Unknown)
+    );
+}

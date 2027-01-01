@@ -4692,9 +4692,10 @@ impl InboxPipeline {
     }
 
     /// Post-decrypt allowlist evaluation: same-owner, `Trusted` / pinned-match,
-    /// current issued `Dm` `ShareGrant`, or a local DM-allow record. When the
-    /// result is `evidence_busy`, its decision is the fresh non-`Accept`
-    /// contact-store base decision (never a stale Phase-A `Accept`).
+    /// current issued `Dm` `ShareGrant`, synced per-human trust, or a local
+    /// DM-allow record. When the result is `evidence_busy`, its decision is
+    /// the fresh non-`Accept` contact-store base decision (never a stale
+    /// Phase-A `Accept`).
     async fn evaluate_post_decrypt_trust(
         &self,
         sender_agent_id: &AgentId,
@@ -4708,12 +4709,56 @@ impl InboxPipeline {
                 machine_id: sender_machine_id,
             })
         };
-        match base {
-            TrustDecision::Accept => return DmAdmission::accepted(DmAcceptReason::Trusted),
-            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch => {
-                return DmAdmission::not_accepted(base);
+        if matches!(
+            base,
+            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
+        ) {
+            return DmAdmission::not_accepted(base);
+        }
+        let user_trust_allowed = if let (Some(owner_trust), Some(discovery_cache)) =
+            (&self.owner_trust, &self.discovery_cache)
+        {
+            let per_agent = match base {
+                TrustDecision::Accept => crate::user_trust::PerAgentTrust::Allowed,
+                TrustDecision::RejectBlocked => crate::user_trust::PerAgentTrust::Blocked,
+                _ => crate::user_trust::PerAgentTrust::Unknown,
+            };
+            match owner_trust
+                .evaluate_user_trust_dm(
+                    discovery_cache,
+                    &self.revocation_set,
+                    sender_agent_id,
+                    sender_machine_id,
+                    per_agent,
+                    origin_authenticated,
+                )
+                .await
+            {
+                crate::owner_trust::NonblockingEval::Done(
+                    crate::user_trust::UserTrustDecision::Reject,
+                ) => {
+                    return DmAdmission::not_accepted(TrustDecision::RejectBlocked);
+                }
+                crate::owner_trust::NonblockingEval::Done(
+                    crate::user_trust::UserTrustDecision::Accept,
+                ) => true,
+                crate::owner_trust::NonblockingEval::Done(
+                    crate::user_trust::UserTrustDecision::FallThrough,
+                ) => false,
+                crate::owner_trust::NonblockingEval::Busy => {
+                    let non_accept = if base == TrustDecision::Accept {
+                        TrustDecision::Unknown
+                    } else {
+                        base
+                    };
+                    return DmAdmission::busy(non_accept);
+                }
             }
-            TrustDecision::Unknown | TrustDecision::AcceptWithFlag => {}
+        } else {
+            false
+        };
+        if base == TrustDecision::Accept {
+            return DmAdmission::accepted(DmAcceptReason::Trusted);
         }
         let decision = if let (Some(owner_trust), Some(discovery_cache)) =
             (&self.owner_trust, &self.discovery_cache)
@@ -4796,6 +4841,22 @@ impl InboxPipeline {
             {
                 return DmAdmission::accepted(DmAcceptReason::ShareGrant);
             }
+        }
+        if user_trust_allowed {
+            let fresh = {
+                let store = self.contacts.read().await;
+                TrustEvaluator::new(&store).evaluate(&TrustContext {
+                    agent_id: sender_agent_id,
+                    machine_id: sender_machine_id,
+                })
+            };
+            if matches!(
+                fresh,
+                TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
+            ) {
+                return DmAdmission::not_accepted(fresh);
+            }
+            return DmAdmission::allowed_human(decision);
         }
         if let (Some(owner_trust), Some(discovery_cache)) =
             (&self.owner_trust, &self.discovery_cache)
@@ -19339,5 +19400,243 @@ pub(crate) mod tests {
         assert_eq!(after.payload_copies_bus, 0, "{after:?}");
         assert_eq!(after.completed_on_inbox, 1, "{after:?}");
         assert_eq!(after.bus_and_inbox, 0, "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn issue2472_user_trust_dm_gate_allowed_blocked_removed_and_unverified() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let writer_machine = MachineKeypair::generate().expect("writer").machine_id();
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let valid_cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &sender).expect("cert");
+
+        // 1. Allowed human + verified owner cert -> delivered directly (skips requests queue).
+        let (mut h_allow, cache_a, dev_a, reqs_a, _hist_a) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        cache_a.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(valid_cert.clone()),
+            ),
+        );
+        dev_a
+            .mint_user_trust(
+                &crate::user_trust::UserTrustState::Allowed {
+                    user_id: foreign_owner.user_id().0,
+                    label: Some("Allowed".into()),
+                    allowed_at_ms: 0,
+                },
+                &local_owner,
+                writer_machine,
+            )
+            .await
+            .expect("mint allow");
+        let mut acks_a = watch_acks_to(&h_allow, &sender).await;
+        send_payload(
+            &h_allow,
+            &sender,
+            &sender_machine,
+            0xC1,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"allowed human dm".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks_a).await, DmAckOutcome::Accepted);
+        let delivered = tokio::time::timeout(Duration::from_secs(2), h_allow.receiver.recv())
+            .await
+            .expect("allowed human DM must be delivered")
+            .expect("delivery stream open");
+        assert_eq!(delivered.payload, b"allowed human dm");
+        assert_eq!(delivered.trust_decision, Some(TrustDecision::Accept));
+        assert_eq!(reqs_a.count(now_unix_ms()).expect("count"), 0);
+
+        // 2. Blocked human beats a Trusted contact -> reject_blocked, not delivered, not queued.
+        let (mut h_block, cache_b, dev_b, reqs_b, _hist_b) = setup_2470_harness(
+            &local_owner,
+            &sender,
+            &sender_machine,
+            Some(TrustLevel::Trusted),
+            true,
+        )
+        .await;
+        cache_b.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(valid_cert.clone()),
+            ),
+        );
+        dev_b
+            .mint_user_trust(
+                &crate::user_trust::UserTrustState::Blocked {
+                    user_id: foreign_owner.user_id().0,
+                    label: Some("Blocked".into()),
+                    blocked_at_ms: 0,
+                },
+                &local_owner,
+                writer_machine,
+            )
+            .await
+            .expect("mint block");
+        let mut acks_b = watch_acks_to(&h_block, &sender).await;
+        send_payload(
+            &h_block,
+            &sender,
+            &sender_machine,
+            0xC2,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"blocked human dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_b).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: TrustDecision::RejectBlocked.to_string(),
+            }
+        );
+        assert!(h_block.receiver.try_recv().is_none());
+        assert_eq!(reqs_b.count(now_unix_ms()).expect("count"), 0);
+
+        // 3. Removed tombstone falls through to per-agent trust (unknown -> queued_pending_approval,
+        //    Trusted -> delivered).
+        let (mut h_rem, cache_r, dev_r, reqs_r, _hist_r) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        cache_r.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(
+                &sender,
+                sender_machine.machine_id(),
+                Some(valid_cert.clone()),
+            ),
+        );
+        dev_r
+            .mint_user_trust(
+                &crate::user_trust::UserTrustState::Allowed {
+                    user_id: foreign_owner.user_id().0,
+                    label: None,
+                    allowed_at_ms: 0,
+                },
+                &local_owner,
+                writer_machine,
+            )
+            .await
+            .expect("mint allow");
+        dev_r
+            .mint_user_trust(
+                &crate::user_trust::UserTrustState::Removed {
+                    user_id: foreign_owner.user_id().0,
+                    deleted_at_ms: 0,
+                },
+                &local_owner,
+                writer_machine,
+            )
+            .await
+            .expect("mint removed");
+        let mut acks_r = watch_acks_to(&h_rem, &sender).await;
+        send_payload(
+            &h_rem,
+            &sender,
+            &sender_machine,
+            0xC3,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"removed human unknown agent".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_r).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert!(h_rem.receiver.try_recv().is_none());
+        assert_eq!(reqs_r.count(now_unix_ms()).expect("count"), 1);
+
+        // Promote to Trusted contact under Removed tombstone -> falls through to Trusted accept.
+        h_rem
+            .pipeline
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), TrustLevel::Trusted);
+        send_payload(
+            &h_rem,
+            &sender,
+            &sender_machine,
+            0xC4,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"removed human trusted agent".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks_r).await, DmAckOutcome::Accepted);
+        let delivered = tokio::time::timeout(Duration::from_secs(2), h_rem.receiver.recv())
+            .await
+            .expect("trusted agent under removed tombstone delivered")
+            .expect("delivery stream open");
+        assert_eq!(delivered.payload, b"removed human trusted agent");
+
+        // 4. Unverified / missing owner cert must not bypass even when human is Allowed.
+        let (mut h_unv, cache_u, dev_u, reqs_u, _hist_u) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        dev_u
+            .mint_user_trust(
+                &crate::user_trust::UserTrustState::Allowed {
+                    user_id: foreign_owner.user_id().0,
+                    label: None,
+                    allowed_at_ms: 0,
+                },
+                &local_owner,
+                writer_machine,
+            )
+            .await
+            .expect("mint allow");
+        let mut acks_u = watch_acks_to(&h_unv, &sender).await;
+        send_payload(
+            &h_unv,
+            &sender,
+            &sender_machine,
+            0xC5,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"missing cert dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_u).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+            }
+        );
+        assert!(h_unv.receiver.try_recv().is_none());
+        assert_eq!(reqs_u.count(now_unix_ms()).expect("count"), 0);
+
+        // Wrong-agent cert also must not bypass.
+        let other_agent = test_keypair();
+        let wrong_cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &other_agent).expect("cert");
+        cache_u.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(wrong_cert)),
+        );
+        send_payload(
+            &h_unv,
+            &sender,
+            &sender_machine,
+            0xC6,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"wrong cert dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_u).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+            }
+        );
+        assert!(h_unv.receiver.try_recv().is_none());
+        assert_eq!(reqs_u.count(now_unix_ms()).expect("count"), 0);
     }
 }

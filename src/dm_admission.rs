@@ -12,6 +12,8 @@ pub(crate) enum DmAcceptReason {
     Trusted,
     /// The holder of a current `Dm` ShareGrant.
     ShareGrant,
+    /// A synced per-human allow decision ([`crate::user_trust::UserTrustState::Allowed`]).
+    AllowedHuman,
     /// A local DM-allow record ([`crate::contacts::DmAllowRecord`]).
     LocalDmAllow,
 }
@@ -36,6 +38,17 @@ impl DmAdmission {
             reason: Some(reason),
             evidence_busy: false,
             without_local_allow: TrustDecision::Accept,
+        }
+    }
+
+    /// Accepted for direct messages only via synced per-human trust (#2472);
+    /// `standing` is what the sender has without human-level allow.
+    pub(crate) fn allowed_human(standing: TrustDecision) -> Self {
+        Self {
+            decision: TrustDecision::Accept,
+            reason: Some(DmAcceptReason::AllowedHuman),
+            evidence_busy: false,
+            without_local_allow: standing,
         }
     }
 
