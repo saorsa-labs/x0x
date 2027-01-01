@@ -90,6 +90,7 @@ pub(crate) fn recognized_production_typed_prefix(payload: &[u8]) -> bool {
 fn is_never_generic(payload: &[u8]) -> bool {
     payload.starts_with(crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX)
         || crate::connect_requests::is_connect_dm_payload(payload)
+        || payload.starts_with(x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX)
 }
 
 /// Largest signed V2 envelope accepted in a predecessor relay frame
@@ -7720,6 +7721,106 @@ pub(crate) mod tests {
             committed_rows(&history, &sender, 0x83).is_empty(),
             "no DM-history row for an unrouted production typed frame"
         );
+    }
+
+    /// #2477 Slice 2: an unrouted `CERT_DISCLOSURE_V1_PREFIX` durable gossip DM
+    /// is withheld before DM history and generic subscribers; registering the
+    /// durable typed route advertises bit 29 and delivers the payload to the
+    /// handler without touching DM history or generic subscribers.
+    #[tokio::test]
+    async fn gossip_v2_cert_disclosure_without_route_is_withheld_and_with_route_dispatches() {
+        let sender = test_keypair();
+        let machine = MachineId([0xE4; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history(&mut harness);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        assert!(harness.pipeline.typed_payload_routes.is_empty());
+
+        let mut payload = x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX.to_vec();
+        payload.extend_from_slice(b"cert-disclosure-wire-bytes");
+        let mut env_unrouted = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            machine,
+            0x84,
+            DM_PROTOCOL_DURABLE_ACK,
+            payload.clone(),
+        );
+        sign_envelope_with_agent(&mut env_unrouted, &sender);
+        let decision = harness
+            .pipeline
+            .handle_payload_durable(
+                env_unrouted,
+                payload.clone(),
+                TrustDecision::Unknown,
+                machine,
+                true,
+                sender.public_key().as_bytes().to_vec(),
+                false,
+            )
+            .await;
+        assert_eq!(
+            decision,
+            DurableAckDecision::Withheld("push_prefix_unrouted")
+        );
+        assert_no_delivery(&mut harness.receiver).await;
+        assert!(committed_rows(&history, &sender, 0x84).is_empty());
+
+        // Now register the durable typed route and confirm dispatch + bit 29.
+        let (tx, mut rx) = mpsc::channel::<DmTypedPayload>(4);
+        let cfg = DmInboxConfig::default().with_durable_typed_payload_route(
+            x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX,
+            tx,
+        );
+        let advertised = crate::dm::CapabilityRegistry::advertised(
+            cfg.typed_payload_routes.iter().map(|r| r.prefix.as_slice()),
+        );
+        assert!(advertised.supports(crate::dm::CapabilityRegistry::CERT_DISCLOSURE_V1));
+        harness.pipeline.typed_payload_routes = cfg.typed_payload_routes;
+
+        let expected_sender = sender.agent_id();
+        let consumer = tokio::spawn(async move {
+            let typed = rx.recv().await.expect("routed disclosure");
+            assert_eq!(typed.sender, expected_sender);
+            assert!(typed.verified);
+            typed
+                .completion
+                .expect("durable completion")
+                .send(Ok(DmTypedPayloadCompletion::Inserted))
+                .expect("send completion");
+        });
+
+        let mut env_routed = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            machine,
+            0x85,
+            DM_PROTOCOL_DURABLE_ACK,
+            payload.clone(),
+        );
+        sign_envelope_with_agent(&mut env_routed, &sender);
+        let routed_decision = harness
+            .pipeline
+            .handle_payload_durable(
+                env_routed,
+                payload,
+                TrustDecision::Unknown,
+                machine,
+                true,
+                sender.public_key().as_bytes().to_vec(),
+                false,
+            )
+            .await;
+        consumer.await.expect("consumer task");
+        assert_eq!(
+            routed_decision,
+            DurableAckDecision::Acked {
+                protocol_version: DM_PROTOCOL_DURABLE_ACK,
+                accepted: true,
+            }
+        );
+        assert_no_delivery(&mut harness.receiver).await;
+        assert!(committed_rows(&history, &sender, 0x85).is_empty());
     }
 
     /// Round 6 (David: "Fold into #1829"): the gossip drop owns ONLY the

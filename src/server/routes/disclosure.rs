@@ -133,15 +133,38 @@ pub(in crate::server) async fn disclosure_prompt_decide(
         .disclosure_store
         .decide_prompt(&prompt_id, decision, scope, now_ms)
     {
-        Ok((prompt, policy)) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "prompt": prompt,
-                "policy": policy,
-            })),
-        )
-            .into_response(),
+        Ok((prompt, policy)) => {
+            if decision == DisclosureDecision::Allow {
+                if let Ok(peer_bytes) = hex::decode(&prompt.peer_agent_id) {
+                    if let Ok(peer_arr) = <[u8; 32]>::try_from(peer_bytes.as_slice()) {
+                        let peer_user = prompt
+                            .peer_user_id
+                            .as_deref()
+                            .and_then(|raw| hex::decode(raw).ok())
+                            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                            .map(x0x::identity::UserId);
+                        let send_state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            crate::server::disclosure::try_send_authorized_disclosure(
+                                &send_state,
+                                x0x::identity::AgentId(peer_arr),
+                                peer_user,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "prompt": prompt,
+                    "policy": policy,
+                })),
+            )
+                .into_response()
+        }
         Err(DecidePromptError::AlreadyDecided) => json_err(
             StatusCode::CONFLICT,
             "prompt_already_decided",
