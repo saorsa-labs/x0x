@@ -67305,6 +67305,16 @@ pub(in crate::server) mod tests {
 
         let (delegation_floors_path, delegation_floors) =
             crate::server::load_delegation_floors_for_data_dir(data_dir).await;
+        let disclosure_store = Arc::new(
+            x0x::disclosure::DisclosureStore::open(
+                data_dir.join(x0x::disclosure::DISCLOSURE_POLICY_FILE),
+            )
+            .expect("open test disclosure_policy_v1.json"),
+        );
+        let disclosure_runtime = Arc::new(x0x::disclosure::DisclosureRuntime::new(
+            Arc::clone(&disclosure_store),
+            x0x::disclosure::DisclosureDefault::Ask,
+        ));
         let state = Arc::new(AppState {
             inference: std::sync::RwLock::new(None),
             // ADR-0043 r4: the shared test state runs the ceremony ENABLED so
@@ -67551,12 +67561,8 @@ pub(in crate::server) mod tests {
                 .expect("open test rider_inbox.db"),
             ),
             dm_requests,
-            disclosure_store: Arc::new(
-                x0x::disclosure::DisclosureStore::open(
-                    data_dir.join(x0x::disclosure::DISCLOSURE_POLICY_FILE),
-                )
-                .expect("open test disclosure_policy_v1.json"),
-            ),
+            disclosure_store,
+            disclosure_runtime,
             rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             rider_wake_tx: tokio::sync::broadcast::channel(64).0,
             harness_registry: Arc::new(tokio::sync::Mutex::new(

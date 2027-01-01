@@ -567,6 +567,43 @@ fn issue_2382_omp_cross_owner_argv_and_env_are_hardened() {
 }
 
 #[test]
+fn issue_2382_unverified_and_unsafe_clis_stay_fail_closed() {
+    let auth = AuthorizedForeignSender::new_unchecked_for_supervisor();
+    for (name, bin, explicit_adapter) in [
+        ("codex", "codex", None),
+        ("grok", "grok", None),
+        ("gemini", "gemini", None),
+        ("agy", "agy", None),
+        ("droid", "droid", None),
+        ("amp", "amp", Some("amp")),
+        ("legacy", "cursor", None),
+    ] {
+        let profile = find_builtin(name).unwrap_or_else(|| panic!("missing builtin {name}"));
+        assert!(
+            profile.foreign_text_only.is_none(),
+            "{name} must stay fail-closed without verified tool-free cross-owner flags (#2382)"
+        );
+        assert_eq!(
+            crate::harness_adapter::builtin::foreign_text_only_spec_for_bin(bin),
+            None,
+            "{bin} must not expose a foreign text-only spec (#2382)"
+        );
+        let err = cross_owner_gate(
+            &entry(
+                name,
+                bin,
+                explicit_adapter,
+                true,
+                ForeignWakeProfile::TextOnly,
+            ),
+            &auth,
+        )
+        .expect_err("unsafe/unverified CLI must be refused by cross_owner_gate");
+        assert_eq!(err, CrossOwnerRefusal::UnsupportedCli, "adapter={name}");
+    }
+}
+
+#[test]
 fn codex_plan_is_exec_stdin_dash_with_output_last_message_never_dash_p() {
     let resolved = resolve_profile(
         &entry("codex", "codex", None, false, ForeignWakeProfile::Off),

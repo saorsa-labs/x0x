@@ -78,6 +78,13 @@ does, with the owner key, on any of the owner's devices:
 3. **On the wire**, the record travels with its evidence on a new topic
    `x0x.revocation.v4`: `Vec<{ record, acceptance }>`. New store file
    `revocations-v4.bin` (same pattern as v2 and v3).
+
+   *(Naming note: `x0x.revocation.v4` has since been claimed by
+   `REVOCATION_V4_TOPIC` in `src/lib.rs` / `src/gossip/pubsub.rs` for
+   #2478 / #2750 user-key and agent-key succession records, persisted in
+   `user-succession.bin` by `src/succession.rs`. When Option B (#1858) is
+   implemented, it must allocate a distinct topic name rather than reusing
+   `x0x.revocation.v4`.)*
 4. **`verify_authority`** gains one path for Machine subjects: the
    acceptance signature verifies under a key that hashes to the subject
    machine id, and it names the user id of the record's issuer.
@@ -88,7 +95,8 @@ does, with the owner key, on any of the owner's devices:
   nothing new. Replaying an old acceptance lets the *former* owner revoke a
   machine that kept its key after it changed hands. That is accepted: a
   machine that changes owner must get a new key.
-- Released receivers: they do not subscribe to `x0x.revocation.v4`, so they
+- Released receivers: they do not subscribe to the Option B topic
+  (originally drafted as `x0x.revocation.v4`; see naming note above), so they
   never decode it. They do not crash and do not enforce it. If someone puts
   the bare record on v1, a released receiver rejects that one record
   ("issuer is neither the subject nor the certifying user") and keeps the

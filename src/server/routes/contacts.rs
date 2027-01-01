@@ -1795,7 +1795,9 @@ async fn dm_standing(state: &AppState, agent: &x0x::identity::AgentId) -> DmStan
         (Some(DmAcceptReason::SameOwner), _) => return DmStanding::SameOwner,
         (Some(DmAcceptReason::Trusted), _) => return DmStanding::Trusted,
         (Some(DmAcceptReason::ShareGrant), _) => return DmStanding::ShareGrant,
-        (Some(DmAcceptReason::LocalDmAllow), _) => return DmStanding::DmAllow,
+        (Some(DmAcceptReason::LocalDmAllow | DmAcceptReason::AllowedHuman), _) => {
+            return DmStanding::DmAllow;
+        }
         (None, TrustDecision::RejectBlocked) => return DmStanding::Blocked,
         (None, TrustDecision::RejectMachineMismatch) => return DmStanding::MachineMismatch,
         (None, _) => {}
