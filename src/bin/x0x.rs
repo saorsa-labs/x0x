@@ -7252,6 +7252,10 @@ const TREE_SECTIONS: &[TreeSection] = &[
                 surface: CommandSurface::Parked,
                 lines: &["names              Local petnames (<label>.<owner>)"],
             },
+            TreeNode {
+                surface: CommandSurface::Parked,
+                lines: &["disclosure         Certificate disclosure prompts & policies"],
+            },
         ],
     },
     TreeSection {

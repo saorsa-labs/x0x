@@ -816,6 +816,26 @@ mod tests {
         assert!(!store.is_in_deny_cooldown(&peer, now + DENY_COOLDOWN_MS));
         assert!(matches!(
             store.enqueue_prompt(&peer, None, now + 1_000),
+            Err(EnqueuePromptError::PolicyAlreadyExists {
+                decision: DisclosureDecision::Deny
+            })
+        ));
+        // A peer_user deny followed by an enqueue with no peer_user_id still hits cooldown.
+        let cd_peer = hex_id(0x77);
+        let cd_user = hex_id(0x88);
+        let cd_p = store
+            .enqueue_prompt(&cd_peer, Some(&cd_user), now)
+            .expect("enqueue cd_peer");
+        store
+            .decide_prompt(
+                &cd_p.prompt_id,
+                DisclosureDecision::Deny,
+                Some(DisclosureScope::PeerUser),
+                now,
+            )
+            .expect("deny peer_user");
+        assert!(matches!(
+            store.enqueue_prompt(&cd_peer, None, now + 1_000),
             Err(EnqueuePromptError::InDenyCooldown { .. })
         ));
 
