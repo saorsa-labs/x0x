@@ -851,8 +851,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "identity",
         request: RequestSpec::None,
         retry_safe: true,
-        effect: RouteEffect::Read,
-        reversible: true,
+        effect: RouteEffect::Write,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {
@@ -2381,8 +2381,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "calls",
         request: RequestSpec::Fields(&[RequestField::query("type", false)]),
         retry_safe: true,
-        effect: RouteEffect::Read,
-        reversible: true,
+        effect: RouteEffect::Send,
+        reversible: false,
         since: "0.71.0",
     },
     // ── MLS groups ──────────────────────────────────────────────────────
@@ -2395,7 +2395,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Fields(&[RequestField::body_as("group_id", false, "--id")]),
         retry_safe: false,
         effect: RouteEffect::Write,
-        reversible: true,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {
@@ -2999,7 +2999,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Passthrough,
         retry_safe: false,
         effect: RouteEffect::Write,
-        reversible: true,
+        reversible: false,
         since: "0.50.0",
     },
     // ── Phase D.2: cross-daemon group shared-secret encryption ──────────
@@ -3471,8 +3471,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "websocket",
         request: RequestSpec::None,
         retry_safe: true,
-        effect: RouteEffect::Read,
-        reversible: true,
+        effect: RouteEffect::Send,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {
@@ -3487,8 +3487,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("include_typing", false),
         ]),
         retry_safe: true,
-        effect: RouteEffect::Read,
-        reversible: true,
+        effect: RouteEffect::Send,
+        reversible: false,
         since: "0.50.0",
     },
     EndpointDef {
@@ -3502,8 +3502,8 @@ pub const ENDPOINTS: &[EndpointDef] = &[
             RequestField::query("type", false),
         ]),
         retry_safe: true,
-        effect: RouteEffect::Read,
-        reversible: true,
+        effect: RouteEffect::Send,
+        reversible: false,
         since: "unreleased",
     },
     EndpointDef {

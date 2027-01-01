@@ -746,13 +746,13 @@
       "category": "identity",
       "cli_name": "owner placement",
       "description": "Derived placement ledger (lazy mint + ≥1-Roaming Home invariant)",
-      "effect": "read",
+      "effect": "write",
       "method": "GET",
       "path": "/owner/placement",
       "request": {
         "kind": "none"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
@@ -3433,7 +3433,7 @@
       "category": "calls",
       "cli_name": "call media",
       "description": "WebSocket carrying one accepted call's audio, video, screen, data or rtcp frames; requires the durable owner token; 501 without the voice feature",
-      "effect": "read",
+      "effect": "send",
       "method": "GET",
       "path": "/calls/:id/media",
       "request": {
@@ -3447,7 +3447,7 @@
         ],
         "kind": "fields"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.71.0"
     },
     {
@@ -3468,7 +3468,7 @@
         ],
         "kind": "fields"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
@@ -4504,7 +4504,7 @@
       "request": {
         "kind": "passthrough"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
@@ -5264,20 +5264,20 @@
       "category": "websocket",
       "cli_name": "ws",
       "description": "General-purpose WebSocket session",
-      "effect": "read",
+      "effect": "send",
       "method": "GET",
       "path": "/ws",
       "request": {
         "kind": "none"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
       "category": "websocket",
       "cli_name": "ws direct",
       "description": "WebSocket session for direct messaging; include_protocol (protocol/* frames, including A2A) requires the durable owner token",
-      "effect": "read",
+      "effect": "send",
       "method": "GET",
       "path": "/ws/direct",
       "request": {
@@ -5303,14 +5303,14 @@
         ],
         "kind": "fields"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "0.50.0"
     },
     {
       "category": "websocket",
       "cli_name": "ws webrtc",
       "description": "Owner-only raw binary WebRtcV1 data lane to one peer (no call; not WebRTC signalling)",
-      "effect": "read",
+      "effect": "send",
       "method": "GET",
       "path": "/ws/webrtc",
       "request": {
@@ -5330,7 +5330,7 @@
         ],
         "kind": "fields"
       },
-      "reversible": true,
+      "reversible": false,
       "since": "unreleased"
     },
     {

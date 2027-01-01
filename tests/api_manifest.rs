@@ -228,3 +228,40 @@ fn every_endpoint_manifest_metadata_is_valid() {
         );
     }
 }
+
+#[test]
+fn non_read_and_irreversible_route_effects_are_pinned() {
+    use x0x::api::{Method, RouteEffect};
+
+    let expected: &[(Method, &str, RouteEffect, bool)] = &[
+        (Method::Get, "/ws", RouteEffect::Send, false),
+        (Method::Get, "/ws/direct", RouteEffect::Send, false),
+        (Method::Get, "/ws/webrtc", RouteEffect::Send, false),
+        (Method::Get, "/calls/:id/media", RouteEffect::Send, false),
+        (Method::Post, "/mls/groups", RouteEffect::Write, false),
+        (
+            Method::Post,
+            "/groups/cards/import",
+            RouteEffect::Write,
+            false,
+        ),
+        (Method::Get, "/owner/placement", RouteEffect::Write, false),
+    ];
+
+    for &(method, path, effect, reversible) in expected {
+        let ep = ENDPOINTS
+            .iter()
+            .find(|ep| ep.method == method && ep.path == path)
+            .unwrap_or_else(|| panic!("missing endpoint {method} {path}"));
+        assert_eq!(
+            ep.effect, effect,
+            "unexpected effect for {} {}",
+            ep.method, ep.path
+        );
+        assert_eq!(
+            ep.reversible, reversible,
+            "unexpected reversible for {} {}",
+            ep.method, ep.path
+        );
+    }
+}
