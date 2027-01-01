@@ -145,12 +145,18 @@ pub(in crate::server) async fn disclosure_prompt_decide(
                             .map(x0x::identity::UserId);
                         let send_state = Arc::clone(&state);
                         tokio::spawn(async move {
-                            crate::server::disclosure::try_send_authorized_disclosure(
-                                &send_state,
-                                x0x::identity::AgentId(peer_arr),
-                                peer_user,
-                            )
-                            .await;
+                            let attempt =
+                                crate::server::disclosure::try_send_authorized_disclosure(
+                                    &send_state,
+                                    x0x::identity::AgentId(peer_arr),
+                                    peer_user,
+                                )
+                                .await;
+                            tracing::debug!(
+                                peer = %hex::encode(peer_arr),
+                                ?attempt,
+                                "post-decision certificate disclosure finished"
+                            );
                         });
                     }
                 }

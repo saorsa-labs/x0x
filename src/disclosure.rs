@@ -1,10 +1,11 @@
 //! Persisted per-peer certificate disclosure policy, prompt store, and
 //! typed-DM dispatch runtime (#2477).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use x0x_identity::cert_disclosure::{
     sign_disclosure, verify_disclosure_with, DisclosedCertStore, DisclosureContext,
@@ -197,6 +198,16 @@ pub struct DisclosurePrompt {
     pub decision: Option<DisclosureDecision>,
 }
 
+/// Persisted verified peer certificate disclosure (`disclosure_policy_v1.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedVerifiedDisclosure {
+    sender: String,
+    user_id: String,
+    certificate_b64: String,
+    disclosed_at_ms: u64,
+    last_used: u64,
+}
+
 /// Persisted JSON document stored in `disclosure_policy_v1.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedDisclosureState {
@@ -208,6 +219,10 @@ struct PersistedDisclosureState {
     prompts: BTreeMap<String, DisclosurePrompt>,
     #[serde(default)]
     deny_cooldowns: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    received_certs: BTreeMap<String, PersistedVerifiedDisclosure>,
+    #[serde(default)]
+    received_certs_tick: u64,
 }
 
 fn default_version() -> u32 {
@@ -221,6 +236,8 @@ impl Default for PersistedDisclosureState {
             policies: BTreeMap::new(),
             prompts: BTreeMap::new(),
             deny_cooldowns: BTreeMap::new(),
+            received_certs: BTreeMap::new(),
+            received_certs_tick: 0,
         }
     }
 }
@@ -638,6 +655,81 @@ impl DisclosureStore {
             .is_some_and(|&until_ms| now_ms < until_ms)
     }
 
+    /// Atomically persist a verified peer disclosure alongside any prompt state
+    /// transition under `default_action`, bounded to [`DISCLOSED_CERT_STORE_CAP`]
+    /// senders (LRU eviction, latest-wins by `disclosed_at_ms`).
+    pub fn ingest_verified_disclosure(
+        &self,
+        disclosure: &VerifiedDisclosure,
+        default_action: DisclosureDefault,
+        now_ms: u64,
+    ) -> Result<(bool, DisclosurePolicyAction), String> {
+        let sender_hex = hex::encode(disclosure.sender);
+        let user_hex = hex::encode(disclosure.user_id);
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "disclosure store lock poisoned".to_string())?;
+        let mut next = guard.clone();
+        let swept = sweep_expired_locked(&mut next, now_ms);
+
+        let (policy_action, prompt_changed) = evaluate_policy_on_state(
+            &mut next,
+            &sender_hex,
+            Some(&user_hex),
+            default_action,
+            now_ms,
+        );
+
+        let cert_inserted = insert_persisted_disclosure_locked(&mut next, disclosure, &sender_hex);
+
+        if cert_inserted || prompt_changed || swept {
+            persist_locked(self.path.as_deref(), &next)?;
+            *guard = next;
+        }
+        Ok((cert_inserted, policy_action))
+    }
+
+    /// Load all persisted verified peer disclosures ordered from least to most
+    /// recently used so an in-memory [`DisclosedCertStore`] preserves LRU order.
+    pub fn load_verified_disclosures(&self) -> Result<Vec<VerifiedDisclosure>, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "disclosure store lock poisoned".to_string())?;
+        let mut entries: Vec<&PersistedVerifiedDisclosure> =
+            guard.received_certs.values().collect();
+        entries.sort_by_key(|e| e.last_used);
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Ok(sender_bytes) = hex::decode(&entry.sender) else {
+                continue;
+            };
+            let Ok(user_bytes) = hex::decode(&entry.user_id) else {
+                continue;
+            };
+            let (Ok(sender), Ok(user_id)) = (
+                <[u8; 32]>::try_from(sender_bytes.as_slice()),
+                <[u8; 32]>::try_from(user_bytes.as_slice()),
+            ) else {
+                continue;
+            };
+            let Ok(certificate) =
+                base64::engine::general_purpose::STANDARD.decode(&entry.certificate_b64)
+            else {
+                continue;
+            };
+            out.push(VerifiedDisclosure {
+                sender,
+                user_id,
+                certificate,
+                disclosed_at_ms: entry.disclosed_at_ms,
+            });
+        }
+        Ok(out)
+    }
+
     /// Effective policy decision for a peer (peer_agent overrides peer_user if both exist).
     #[must_use]
     pub fn decision_for(
@@ -660,6 +752,19 @@ impl DisclosureStore {
         }
         None
     }
+}
+
+/// Signed outbound `CertDisclosureV1` payload ready to send over gossip DM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedDisclosure {
+    pub payload: Vec<u8>,
+    pub cert_digest: [u8; 32],
+}
+
+/// Signed outbound disclosure paired with its RAII in-flight reservation.
+pub struct ReservedDisclosure {
+    pub disclosure: AuthorizedDisclosure,
+    pub guard: OutboundDisclosureGuard,
 }
 
 /// Whether this daemon should register the `CERT_DISCLOSURE_V1_PREFIX` typed
@@ -738,41 +843,118 @@ pub enum InboundDisclosureOutcome {
     Rejected(InboundDisclosureReject),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct InFlightDisclosureKey {
+    peer: [u8; 32],
+    cert_digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SentDisclosureEntry {
+    cert_digest: [u8; 32],
+    last_used: u64,
+}
+
 #[derive(Debug, Default)]
 struct SentDisclosureCache {
-    entries: HashMap<[u8; 32], ([u8; 32], u64)>,
+    entries: HashMap<[u8; 32], SentDisclosureEntry>,
+    in_flight: HashSet<InFlightDisclosureKey>,
     tick: u64,
 }
 
 impl SentDisclosureCache {
-    fn has_sent(&mut self, peer: &[u8; 32], cert_digest: &[u8; 32]) -> bool {
+    fn has_sent_or_in_flight(&mut self, peer: &[u8; 32], cert_digest: &[u8; 32]) -> bool {
+        if self.in_flight.contains(&InFlightDisclosureKey {
+            peer: *peer,
+            cert_digest: *cert_digest,
+        }) {
+            return true;
+        }
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
-        let Some((digest, last_used)) = self.entries.get_mut(peer) else {
+        let Some(entry) = self.entries.get_mut(peer) else {
             return false;
         };
-        *last_used = tick;
-        digest == cert_digest
+        entry.last_used = tick;
+        &entry.cert_digest == cert_digest
+    }
+
+    fn try_reserve(&mut self, peer: [u8; 32], cert_digest: [u8; 32]) -> bool {
+        if self.has_sent_or_in_flight(&peer, &cert_digest) {
+            return false;
+        }
+        if self.in_flight.len() >= DISCLOSED_CERT_STORE_CAP {
+            return false;
+        }
+        self.in_flight
+            .insert(InFlightDisclosureKey { peer, cert_digest })
+    }
+
+    fn release_in_flight(&mut self, peer: [u8; 32], cert_digest: [u8; 32]) {
+        self.in_flight
+            .remove(&InFlightDisclosureKey { peer, cert_digest });
     }
 
     fn record(&mut self, peer: [u8; 32], cert_digest: [u8; 32]) {
+        self.in_flight
+            .remove(&InFlightDisclosureKey { peer, cert_digest });
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
         if let Some(entry) = self.entries.get_mut(&peer) {
-            *entry = (cert_digest, tick);
+            *entry = SentDisclosureEntry {
+                cert_digest,
+                last_used: tick,
+            };
             return;
         }
         if self.entries.len() >= DISCLOSED_CERT_STORE_CAP {
             if let Some(victim) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
+                .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(k, _)| *k)
             {
                 self.entries.remove(&victim);
             }
         }
-        self.entries.insert(peer, (cert_digest, tick));
+        self.entries.insert(
+            peer,
+            SentDisclosureEntry {
+                cert_digest,
+                last_used: tick,
+            },
+        );
+    }
+}
+
+/// RAII in-flight reservation preventing duplicate concurrent outbound
+/// disclosures for the same `(peer, cert_digest)`. Automatically releases on
+/// error, cancellation, or drop unless [`Self::commit`] is called after a
+/// successful durable gossip send.
+pub struct OutboundDisclosureGuard {
+    runtime: Arc<DisclosureRuntime>,
+    peer: [u8; 32],
+    cert_digest: [u8; 32],
+    committed: bool,
+}
+
+impl OutboundDisclosureGuard {
+    /// Promote the reservation into the completed-send dedupe set.
+    pub fn commit(mut self) {
+        self.committed = true;
+        if let Ok(mut guard) = self.runtime.sent_to_peers.lock() {
+            guard.record(self.peer, self.cert_digest);
+        }
+    }
+}
+
+impl Drop for OutboundDisclosureGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Ok(mut guard) = self.runtime.sent_to_peers.lock() {
+                guard.release_in_flight(self.peer, self.cert_digest);
+            }
+        }
     }
 }
 
@@ -786,13 +968,20 @@ pub struct DisclosureRuntime {
 }
 
 impl DisclosureRuntime {
-    /// Construct a disclosure runtime backed by `store` and `default_action`.
+    /// Construct a disclosure runtime backed by `store` and `default_action`,
+    /// reloading any verified peer certificates persisted in `store`.
     #[must_use]
     pub fn new(store: Arc<DisclosureStore>, default_action: DisclosureDefault) -> Self {
+        let mut received = DisclosedCertStore::new();
+        if let Ok(persisted) = store.load_verified_disclosures() {
+            for item in persisted {
+                let _ = received.insert(item);
+            }
+        }
         Self {
             store,
             default_action,
-            received_certs: Mutex::new(DisclosedCertStore::new()),
+            received_certs: Mutex::new(received),
             sent_to_peers: Mutex::new(SentDisclosureCache::default()),
         }
     }
@@ -873,14 +1062,15 @@ impl DisclosureRuntime {
         }
     }
 
-    /// Whether we already disclosed the certificate with `cert_digest` to `peer`
-    /// in this session (prevents reciprocal ping-pong loops).
+    /// Whether we already disclosed (or currently have an in-flight send for)
+    /// `cert_digest` to `peer` in this session. Fails closed (`true`) if the
+    /// internal mutex is poisoned.
     #[must_use]
     pub fn has_already_disclosed_cert(&self, peer: &AgentId, cert_digest: &[u8; 32]) -> bool {
         self.sent_to_peers
             .lock()
-            .map(|mut guard| guard.has_sent(&peer.0, cert_digest))
-            .unwrap_or(false)
+            .map(|mut guard| guard.has_sent_or_in_flight(&peer.0, cert_digest))
+            .unwrap_or(true)
     }
 
     /// Record that we sent our certificate with `cert_digest` to `peer`.
@@ -890,16 +1080,41 @@ impl DisclosureRuntime {
         }
     }
 
+    /// Acquire a bounded in-flight reservation for `(peer, cert_digest)` so
+    /// concurrent triggers cannot both sign and send a duplicate disclosure.
+    #[must_use]
+    pub fn reserve_outbound_disclosure(
+        self: &Arc<Self>,
+        peer: AgentId,
+        cert_digest: [u8; 32],
+    ) -> Option<OutboundDisclosureGuard> {
+        let reserved = self
+            .sent_to_peers
+            .lock()
+            .map(|mut guard| guard.try_reserve(peer.0, cert_digest))
+            .unwrap_or(false);
+        reserved.then(|| OutboundDisclosureGuard {
+            runtime: Arc::clone(self),
+            peer: peer.0,
+            cert_digest,
+            committed: false,
+        })
+    }
+
     /// Build and sign a `CertDisclosureV1` payload for `audience` only when an
     /// explicit `Allow` policy matches, a local user certificate is bound, and
-    /// the same certificate has not already been disclosed to `audience`.
+    /// the same certificate has not already been disclosed (or reserved in
+    /// flight) for `audience`.
     pub fn build_authorized_disclosure(
         &self,
         identity: &Identity,
         audience: &AgentId,
         peer_user_id: Option<&UserId>,
         now_ms: u64,
-    ) -> Result<Option<(Vec<u8>, [u8; 32])>, String> {
+    ) -> Result<Option<AuthorizedDisclosure>, String> {
+        if *audience == identity.agent_id() {
+            return Ok(None);
+        }
         let peer_agent_hex = hex::encode(audience.0);
         let peer_user_hex = peer_user_id.map(|u| hex::encode(u.0));
         if self
@@ -927,7 +1142,60 @@ impl DisclosureRuntime {
             now_ms,
         )
         .map_err(|e| format!("sign certificate disclosure: {e}"))?;
-        Ok(Some((payload, cert_digest)))
+        Ok(Some(AuthorizedDisclosure {
+            payload,
+            cert_digest,
+        }))
+    }
+
+    /// Atomically reserve an in-flight slot for `(audience, cert_digest)` and
+    /// then sign an authorized `CertDisclosureV1` payload. If signing fails or
+    /// the caller drops the guard without calling [`OutboundDisclosureGuard::commit`],
+    /// the in-flight reservation is automatically released.
+    pub fn reserve_and_build_authorized_disclosure(
+        self: &Arc<Self>,
+        identity: &Identity,
+        audience: &AgentId,
+        peer_user_id: Option<&UserId>,
+        now_ms: u64,
+    ) -> Result<Option<ReservedDisclosure>, String> {
+        if *audience == identity.agent_id() {
+            return Ok(None);
+        }
+        let peer_agent_hex = hex::encode(audience.0);
+        let peer_user_hex = peer_user_id.map(|u| hex::encode(u.0));
+        if self
+            .store
+            .decision_for(&peer_agent_hex, peer_user_hex.as_deref())
+            != Some(DisclosureDecision::Allow)
+        {
+            return Ok(None);
+        }
+        let (Some(user_id), Some(cert)) = (identity.user_id(), identity.agent_certificate()) else {
+            return Ok(None);
+        };
+        let cert_bytes = cert
+            .to_storage_bytes()
+            .map_err(|e| format!("serialize agent certificate: {e}"))?;
+        let cert_digest = *blake3::hash(&cert_bytes).as_bytes();
+        let Some(guard) = self.reserve_outbound_disclosure(*audience, cert_digest) else {
+            return Ok(None);
+        };
+        let payload = sign_disclosure(
+            identity.agent_keypair(),
+            user_id.0,
+            cert_bytes,
+            audience.0,
+            now_ms,
+        )
+        .map_err(|e| format!("sign certificate disclosure: {e}"))?;
+        Ok(Some(ReservedDisclosure {
+            disclosure: AuthorizedDisclosure {
+                payload,
+                cert_digest,
+            },
+            guard,
+        }))
     }
 
     /// Handle an inbound `CERT_DISCLOSURE_V1_PREFIX` typed DM payload using
@@ -990,11 +1258,19 @@ impl DisclosureRuntime {
             return InboundDisclosureOutcome::Rejected(InboundDisclosureReject::Blocked);
         }
 
+        if sender_revoked {
+            let err = DisclosureError::Revoked;
+            if let Some(tx) = completion {
+                let _ = tx.send(Err(err.to_string()));
+            }
+            return InboundDisclosureOutcome::Rejected(InboundDisclosureReject::VerifyFailed(err));
+        }
+
         let ctx = DisclosureContext {
             local_agent_id: local_agent_id.0,
             attested_sender: sender.0,
             now_ms,
-            sender_revoked,
+            sender_revoked: false,
         };
         let verified_disclosure = match verify_disclosure_with(&payload, &ctx, crypto) {
             Ok(v) => v,
@@ -1008,12 +1284,14 @@ impl DisclosureRuntime {
             }
         };
 
-        // Evaluate and persist policy/prompt state before mutating the in-memory
-        // cert store so a storage error withholds the ACK cleanly without
-        // suppressing a retry's `Inserted` status.
-        let peer_user = UserId(verified_disclosure.user_id);
-        let policy_action = match self.evaluate_outbound_policy(&sender, Some(&peer_user), now_ms) {
-            Ok(action) => action,
+        // Persist the verified disclosure and any prompt transition atomically
+        // (`0600` via `write_secret_file`) before resolving the durable v2 ACK.
+        let (inserted, policy_action) = match self.store.ingest_verified_disclosure(
+            &verified_disclosure,
+            self.default_action,
+            now_ms,
+        ) {
+            Ok(result) => result,
             Err(err) => {
                 if let Some(tx) = completion {
                     let _ = tx.send(Err(err.clone()));
@@ -1024,18 +1302,15 @@ impl DisclosureRuntime {
             }
         };
 
-        let inserted = match self.received_certs.lock() {
-            Ok(mut guard) => guard.insert(verified_disclosure.clone()),
-            Err(_) => {
-                let msg = "disclosed cert store lock poisoned".to_string();
-                if let Some(tx) = completion {
-                    let _ = tx.send(Err(msg.clone()));
-                }
-                return InboundDisclosureOutcome::Rejected(InboundDisclosureReject::StorageError(
-                    msg,
-                ));
+        if let Ok(mut guard) = self.received_certs.lock() {
+            let _ = guard.insert(verified_disclosure.clone());
+        } else {
+            let msg = "disclosed cert store lock poisoned".to_string();
+            if let Some(tx) = completion {
+                let _ = tx.send(Err(msg.clone()));
             }
-        };
+            return InboundDisclosureOutcome::Rejected(InboundDisclosureReject::StorageError(msg));
+        }
 
         if let Some(tx) = completion {
             let status = if inserted {
@@ -1052,6 +1327,130 @@ impl DisclosureRuntime {
             policy_action,
         }
     }
+}
+
+fn evaluate_policy_on_state(
+    state: &mut PersistedDisclosureState,
+    peer_agent_id: &str,
+    peer_user_id: Option<&str>,
+    default_action: DisclosureDefault,
+    now_ms: u64,
+) -> (DisclosurePolicyAction, bool) {
+    if let Some(decision) = decision_for_state(state, peer_agent_id, peer_user_id) {
+        return (
+            match decision {
+                DisclosureDecision::Allow => DisclosurePolicyAction::Allow,
+                DisclosureDecision::Deny => DisclosurePolicyAction::Deny,
+            },
+            false,
+        );
+    }
+
+    match default_action {
+        DisclosureDefault::Never => (DisclosurePolicyAction::NeverDefault, false),
+        DisclosureDefault::Ask => {
+            if let Some(&until_ms) = state.deny_cooldowns.get(peer_agent_id) {
+                if now_ms < until_ms {
+                    return (
+                        DisclosurePolicyAction::SuppressedCooldown { until_ms },
+                        false,
+                    );
+                }
+                state.deny_cooldowns.remove(peer_agent_id);
+            }
+
+            if let Some(existing_id) = state
+                .prompts
+                .values()
+                .find(|p| {
+                    p.status == DisclosurePromptStatus::Pending && p.peer_agent_id == peer_agent_id
+                })
+                .map(|p| p.prompt_id.clone())
+            {
+                let mut changed = false;
+                if let Some(existing) = state.prompts.get_mut(&existing_id) {
+                    if existing.peer_user_id.is_none() && peer_user_id.is_some() {
+                        existing.peer_user_id = peer_user_id.map(str::to_string);
+                        changed = true;
+                    }
+                }
+                return (
+                    DisclosurePolicyAction::PromptQueued {
+                        prompt_id: existing_id,
+                    },
+                    changed,
+                );
+            }
+
+            let pending_count = state
+                .prompts
+                .values()
+                .filter(|p| p.status == DisclosurePromptStatus::Pending)
+                .count();
+            if pending_count >= MAX_PENDING_PROMPTS {
+                return (DisclosurePolicyAction::SuppressedPendingCap, false);
+            }
+
+            let prompt_id = uuid::Uuid::new_v4().to_string();
+            let prompt = DisclosurePrompt {
+                prompt_id: prompt_id.clone(),
+                peer_agent_id: peer_agent_id.to_string(),
+                peer_user_id: peer_user_id.map(str::to_string),
+                status: DisclosurePromptStatus::Pending,
+                created_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(PROMPT_TTL_MS),
+                decided_at_ms: None,
+                decided_scope: None,
+                decision: None,
+            };
+            state.prompts.insert(prompt_id.clone(), prompt);
+            (DisclosurePolicyAction::PromptQueued { prompt_id }, true)
+        }
+    }
+}
+
+fn insert_persisted_disclosure_locked(
+    state: &mut PersistedDisclosureState,
+    disclosure: &VerifiedDisclosure,
+    sender_hex: &str,
+) -> bool {
+    state.received_certs_tick = state.received_certs_tick.saturating_add(1);
+    let tick = state.received_certs_tick;
+    if let Some(existing) = state.received_certs.get_mut(sender_hex) {
+        existing.last_used = tick;
+        if disclosure.disclosed_at_ms > existing.disclosed_at_ms {
+            existing.user_id = hex::encode(disclosure.user_id);
+            existing.certificate_b64 =
+                base64::engine::general_purpose::STANDARD.encode(&disclosure.certificate);
+            existing.disclosed_at_ms = disclosure.disclosed_at_ms;
+            return true;
+        }
+        return false;
+    }
+
+    if state.received_certs.len() >= DISCLOSED_CERT_STORE_CAP {
+        if let Some(victim) = state
+            .received_certs
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            state.received_certs.remove(&victim);
+        }
+    }
+
+    state.received_certs.insert(
+        sender_hex.to_string(),
+        PersistedVerifiedDisclosure {
+            sender: sender_hex.to_string(),
+            user_id: hex::encode(disclosure.user_id),
+            certificate_b64: base64::engine::general_purpose::STANDARD
+                .encode(&disclosure.certificate),
+            disclosed_at_ms: disclosure.disclosed_at_ms,
+            last_used: tick,
+        },
+    );
+    true
 }
 
 fn decision_for_state(
@@ -1726,7 +2125,10 @@ mod tests {
             Ok(DmTypedPayloadCompletion::Inserted)
         );
 
-        let (outbound, digest) = runtime
+        let AuthorizedDisclosure {
+            payload: outbound,
+            cert_digest: digest,
+        } = runtime
             .build_authorized_disclosure(
                 &local,
                 &peer_agent.agent_id(),
@@ -1971,5 +2373,178 @@ mod tests {
         assert_eq!(decided.status, DisclosurePromptStatus::Allowed);
         assert_eq!(policy.target_kind, DisclosureScope::PeerUser);
         assert_eq!(policy.target_id, hex::encode(peer_user.user_id().0));
+    }
+
+    #[test]
+    fn verified_disclosures_persist_across_restart_and_storage_failure_withholds_ack() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(DISCLOSURE_POLICY_FILE);
+        let local = make_local_identity_with_cert();
+        let now = 1_800_000_000_000u64;
+        let (peer_agent, peer_user, payload) = make_signed_peer_disclosure(local.agent_id(), now);
+
+        {
+            let store = Arc::new(DisclosureStore::open(path.clone()).expect("open"));
+            let runtime = DisclosureRuntime::new(Arc::clone(&store), DisclosureDefault::Ask);
+            let (typed, mut rx) = make_typed_payload(
+                peer_agent.agent_id(),
+                payload.clone(),
+                true,
+                Some(TrustDecision::Unknown),
+                now,
+            );
+            let outcome =
+                runtime.handle_inbound_payload(local.agent_id(), typed, false, false, now);
+            assert!(matches!(
+                outcome,
+                InboundDisclosureOutcome::Accepted { inserted: true, .. }
+            ));
+            assert_eq!(
+                rx.try_recv().expect("completion"),
+                Ok(DmTypedPayloadCompletion::Inserted)
+            );
+        }
+
+        // Reopen on restart: verified peer disclosure survives and replay is Duplicate.
+        let reopened_store = Arc::new(DisclosureStore::open(path).expect("reopen"));
+        let reopened_runtime =
+            DisclosureRuntime::new(Arc::clone(&reopened_store), DisclosureDefault::Ask);
+        let recovered = reopened_runtime
+            .verified_disclosure_for(&peer_agent.agent_id())
+            .expect("persisted disclosure reloaded on restart");
+        assert_eq!(recovered.user_id, peer_user.user_id().0);
+        assert_eq!(recovered.disclosed_at_ms, now);
+
+        let (replay, mut replay_rx) = make_typed_payload(
+            peer_agent.agent_id(),
+            payload.clone(),
+            true,
+            Some(TrustDecision::Unknown),
+            now + 100,
+        );
+        let replay_outcome = reopened_runtime.handle_inbound_payload(
+            local.agent_id(),
+            replay,
+            false,
+            false,
+            now + 100,
+        );
+        assert!(matches!(
+            replay_outcome,
+            InboundDisclosureOutcome::Accepted {
+                inserted: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            replay_rx.try_recv().expect("replay completion"),
+            Ok(DmTypedPayloadCompletion::Duplicate)
+        );
+
+        // Unwritable backing file: durable ACK is withheld and live state is untouched.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("blocker");
+        let bad_store = Arc::new(DisclosureStore {
+            path: Some(blocker.join(DISCLOSURE_POLICY_FILE)),
+            inner: Mutex::new(PersistedDisclosureState::default()),
+        });
+        let bad_runtime = DisclosureRuntime::new(Arc::clone(&bad_store), DisclosureDefault::Ask);
+        let (typed_fail, mut rx_fail) = make_typed_payload(
+            peer_agent.agent_id(),
+            payload,
+            true,
+            Some(TrustDecision::Unknown),
+            now,
+        );
+        let fail_outcome =
+            bad_runtime.handle_inbound_payload(local.agent_id(), typed_fail, false, false, now);
+        assert!(matches!(
+            fail_outcome,
+            InboundDisclosureOutcome::Rejected(InboundDisclosureReject::StorageError(_))
+        ));
+        assert!(rx_fail.try_recv().expect("fail completion").is_err());
+        assert!(bad_runtime
+            .verified_disclosure_for(&peer_agent.agent_id())
+            .is_none());
+        assert!(bad_store
+            .list_prompts(true, None, 64, now)
+            .expect("prompts")
+            .is_empty());
+    }
+
+    #[test]
+    fn outbound_in_flight_reservation_blocks_concurrent_duplicates_and_releases_on_drop() {
+        let store = Arc::new(DisclosureStore::in_memory());
+        let runtime = Arc::new(DisclosureRuntime::new(
+            Arc::clone(&store),
+            DisclosureDefault::Ask,
+        ));
+        let local = make_local_identity_with_cert();
+        let peer = AgentId([0x61; 32]);
+        let now = 1_800_000_000_000u64;
+
+        store
+            .upsert_policy(
+                DisclosureTarget::PeerAgent(hex::encode(peer.0)),
+                DisclosureDecision::Allow,
+                now,
+            )
+            .expect("allow");
+
+        // Self-loopback is never authorized.
+        store
+            .upsert_policy(
+                DisclosureTarget::PeerAgent(hex::encode(local.agent_id().0)),
+                DisclosureDecision::Allow,
+                now,
+            )
+            .expect("allow self");
+        assert!(runtime
+            .reserve_and_build_authorized_disclosure(&local, &local.agent_id(), None, now)
+            .expect("self")
+            .is_none());
+
+        // First reservation succeeds; second concurrent trigger is suppressed while in flight.
+        let ReservedDisclosure {
+            disclosure: built,
+            guard,
+        } = runtime
+            .reserve_and_build_authorized_disclosure(&local, &peer, None, now)
+            .expect("first reserve")
+            .expect("authorized");
+        assert!(runtime.has_already_disclosed_cert(&peer, &built.cert_digest));
+        assert!(runtime
+            .reserve_and_build_authorized_disclosure(&local, &peer, None, now + 1)
+            .expect("concurrent reserve")
+            .is_none());
+
+        // Dropping without commit (error/cancel) releases the slot so retry succeeds.
+        drop(guard);
+        assert!(!runtime.has_already_disclosed_cert(&peer, &built.cert_digest));
+        let ReservedDisclosure {
+            disclosure: retry_built,
+            guard: retry_guard,
+        } = runtime
+            .reserve_and_build_authorized_disclosure(&local, &peer, None, now + 2)
+            .expect("retry reserve")
+            .expect("retry authorized");
+        retry_guard.commit();
+
+        // After commit, further sends for the same cert digest are suppressed.
+        assert!(runtime.has_already_disclosed_cert(&peer, &retry_built.cert_digest));
+        assert!(runtime
+            .reserve_and_build_authorized_disclosure(&local, &peer, None, now + 3)
+            .expect("post-commit reserve")
+            .is_none());
+
+        // Poisoned sent_to_peers mutex fails closed (`true`).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = runtime.sent_to_peers.lock().expect("lock");
+            panic!("poison sent_to_peers");
+        }));
+        assert!(runtime.has_already_disclosed_cert(&AgentId([0x62; 32]), &[0u8; 32]));
+        assert!(runtime
+            .reserve_outbound_disclosure(AgentId([0x62; 32]), [0u8; 32])
+            .is_none());
     }
 }

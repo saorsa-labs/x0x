@@ -5352,7 +5352,7 @@ impl InboxPipeline {
                 reason = "not_ready",
                 request_id = %hex::encode(envelope.request_id),
                 sender = %crate::logging::LogAgentId::from(&sender_agent_id),
-                "gossip DM carries a grant-revocation push or a connect frame no route claims; dropped"
+                "gossip DM carries a grant-revocation push, connect, or certificate-disclosure frame no route claims; dropped"
             );
             return;
         }
@@ -5752,7 +5752,7 @@ impl InboxPipeline {
                 reason = "not_ready",
                 request_id = %hex::encode(request_id),
                 sender = %hex::encode(sender_agent_id.as_bytes()),
-                "durable gossip DM carries a grant-revocation push or a connect frame no route claims; dropped"
+                "durable gossip DM carries a grant-revocation push, connect, or certificate-disclosure frame no route claims; dropped"
             );
             return DurableAckDecision::Withheld("push_prefix_unrouted");
         }

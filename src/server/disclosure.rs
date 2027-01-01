@@ -7,11 +7,37 @@ use tokio::task::JoinHandle;
 use x0x_identity::cert_disclosure::CERT_DISCLOSURE_V1_PREFIX;
 
 use crate as x0x;
-use x0x::disclosure::{DisclosurePolicyAction, DisclosureStore, InboundDisclosureOutcome};
+use x0x::disclosure::{
+    AuthorizedDisclosure, DisclosurePolicyAction, DisclosureStore, InboundDisclosureOutcome,
+    ReservedDisclosure,
+};
 use x0x::dm_inbox::DmTypedPayload;
 use x0x::identity::{AgentId, UserId};
 
 use super::state::AppState;
+
+/// Outcome of an outbound [`try_send_authorized_disclosure`] attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutboundDisclosureAttempt {
+    Sent,
+    SkippedSelf,
+    SkippedBlocked,
+    SkippedRevoked,
+    SkippedCapability,
+    SkippedUnauthorizedOrInFlight,
+    Cancelled,
+    Failed,
+}
+
+fn disclosure_send_config() -> x0x::dm::DmSendConfig {
+    x0x::dm::DmSendConfig {
+        require_gossip: true,
+        prefer_raw_quic_if_connected: false,
+        dial_for_raw_quic: false,
+        raw_quic_receive_ack_timeout: None,
+        ..x0x::dm::DmSendConfig::default()
+    }
+}
 
 /// Spawn the background listener that consumes inbound
 /// `CERT_DISCLOSURE_V1_PREFIX` typed DMs until daemon shutdown.
@@ -87,7 +113,13 @@ pub(super) async fn handle_typed_disclosure(
                 let peer = AgentId(disclosure.sender);
                 let peer_user = Some(UserId(disclosure.user_id));
                 tokio::spawn(async move {
-                    try_send_authorized_disclosure(&send_state, peer, peer_user).await;
+                    let attempt =
+                        try_send_authorized_disclosure(&send_state, peer, peer_user).await;
+                    tracing::debug!(
+                        peer = %hex::encode(peer.0),
+                        ?attempt,
+                        "reciprocal certificate disclosure finished"
+                    );
                 });
             }
         }
@@ -103,17 +135,58 @@ pub(super) async fn handle_typed_disclosure(
     outcome
 }
 
-/// Send our signed `CertDisclosureV1` to `peer` only when:
-/// 1. `peer` advertises capability bit 29 (`CERT_DISCLOSURE_V1`), preserving
+/// Send our signed `CertDisclosureV1` to `peer` over durable gossip DM only
+/// when:
+/// 1. `peer` is not self, not blocked, and neither `peer` nor its capability
+///    binding is revoked (nor is revocation resync required);
+/// 2. `peer` advertises capability bit 29 (`CERT_DISCLOSURE_V1`), preserving
 ///    backward compatibility with older peers;
-/// 2. an explicit `Allow` policy matches in `disclosure_store`;
-/// 3. a local user certificate is bound and has not already been disclosed to
-///    `peer` in this session.
+/// 3. an explicit `Allow` policy matches in `disclosure_store`;
+/// 4. a local user certificate is bound and an in-flight reservation for
+///    `(peer, cert_digest)` is acquired (promoted only on `Ok(_)`).
 pub(super) async fn try_send_authorized_disclosure(
     state: &Arc<AppState>,
     peer: AgentId,
     peer_user: Option<UserId>,
-) {
+) -> OutboundDisclosureAttempt {
+    if peer == state.agent.agent_id() {
+        return OutboundDisclosureAttempt::SkippedSelf;
+    }
+
+    let peer_blocked = {
+        let contacts = state.agent.contact_store();
+        let guard = contacts.read().await;
+        guard.is_blocked(&peer)
+    };
+    if peer_blocked {
+        tracing::debug!(
+            peer = %hex::encode(peer.0),
+            "skipping outbound certificate disclosure: recipient is blocked"
+        );
+        return OutboundDisclosureAttempt::SkippedBlocked;
+    }
+
+    let bound_machine = state
+        .agent
+        .capability_store()
+        .lookup_binding(&peer)
+        .map(|binding| binding.machine_id);
+    let peer_revoked = {
+        let rev_arc = state.agent.revocation_set();
+        let rev = rev_arc.read().await;
+        rev.revocation_resync_required()
+            || rev.is_agent_revoked(&peer)
+            || bound_machine
+                .is_some_and(|m| rev.is_machine_revoked(&m) || rev.is_binding_revoked(&peer, &m))
+    };
+    if peer_revoked {
+        tracing::debug!(
+            peer = %hex::encode(peer.0),
+            "skipping outbound certificate disclosure: recipient or binding is revoked"
+        );
+        return OutboundDisclosureAttempt::SkippedRevoked;
+    }
+
     if let Err(err) = state
         .agent
         .capability_store()
@@ -124,51 +197,60 @@ pub(super) async fn try_send_authorized_disclosure(
             %err,
             "skipping outbound certificate disclosure: recipient lacks capability bit 29"
         );
-        return;
+        return OutboundDisclosureAttempt::SkippedCapability;
     }
 
-    let (payload, cert_digest) = match state.disclosure_runtime.build_authorized_disclosure(
-        state.agent.identity(),
-        &peer,
-        peer_user.as_ref(),
-        DisclosureStore::now_ms(),
-    ) {
-        Ok(Some(built)) => built,
-        Ok(None) => return,
+    let ReservedDisclosure {
+        disclosure: AuthorizedDisclosure { payload, .. },
+        guard,
+    } = match state
+        .disclosure_runtime
+        .reserve_and_build_authorized_disclosure(
+            state.agent.identity(),
+            &peer,
+            peer_user.as_ref(),
+            DisclosureStore::now_ms(),
+        ) {
+        Ok(Some(reserved)) => reserved,
+        Ok(None) => return OutboundDisclosureAttempt::SkippedUnauthorizedOrInFlight,
         Err(err) => {
             tracing::warn!(
                 peer = %hex::encode(peer.0),
                 %err,
                 "failed to build outbound certificate disclosure"
             );
-            return;
+            return OutboundDisclosureAttempt::Failed;
         }
     };
 
     tokio::select! {
         biased;
-        () = state.shutdown_started.cancelled() => {}
+        () = state.shutdown_started.cancelled() => {
+            drop(guard);
+            OutboundDisclosureAttempt::Cancelled
+        }
         res = state.agent.send_direct_with_config(
             &peer,
             payload,
-            x0x::dm::DmSendConfig::default(),
+            disclosure_send_config(),
         ) => {
             match res {
                 Ok(_) => {
-                    state
-                        .disclosure_runtime
-                        .record_outbound_disclosure(&peer, cert_digest);
+                    guard.commit();
                     tracing::debug!(
                         peer = %hex::encode(peer.0),
                         "outbound certificate disclosure sent"
                     );
+                    OutboundDisclosureAttempt::Sent
                 }
                 Err(err) => {
+                    drop(guard);
                     tracing::debug!(
                         peer = %hex::encode(peer.0),
                         %err,
                         "outbound certificate disclosure not sent"
                     );
+                    OutboundDisclosureAttempt::Failed
                 }
             }
         }
@@ -222,6 +304,25 @@ mod tests {
         let payload = sign_disclosure(&agent, user.user_id().0, cert, audience.0, now_ms)
             .expect("sign disclosure");
         (agent, user, payload)
+    }
+
+    fn insert_bit29_advert(state: &AppState, peer: AgentId, machine: MachineId, now_ms: u64) {
+        let mut caps = x0x::dm::DmCapabilities::v2_durable_gossip_ready(vec![7; 1184]);
+        caps.application_registry =
+            x0x::dm::CapabilityRegistry::advertised([CERT_DISCLOSURE_V1_PREFIX]);
+        state
+            .agent
+            .capability_store()
+            .insert(peer, machine, caps, now_ms);
+    }
+
+    #[test]
+    fn disclosure_send_config_is_gossip_only_durable() {
+        let cfg = disclosure_send_config();
+        assert!(cfg.require_gossip);
+        assert!(!cfg.prefer_raw_quic_if_connected);
+        assert!(!cfg.dial_for_raw_quic);
+        assert!(cfg.raw_quic_receive_ack_timeout.is_none());
     }
 
     #[tokio::test]
@@ -369,7 +470,7 @@ mod tests {
         );
         assert!(rev_rx.await.expect("completion").is_err());
 
-        // Outbound send to an older peer lacking bit 29 is refused before signing.
+        // Outbound send to an older peer lacking bit 29 is refused before signing/sending.
         state
             .disclosure_store
             .upsert_policy(
@@ -385,7 +486,9 @@ mod tests {
             .agent
             .capability_store()
             .insert(older_peer, MachineId([0x98; 32]), legacy_caps, now);
-        try_send_authorized_disclosure(&state, older_peer, Some(peer_user.user_id())).await;
+        let attempt =
+            try_send_authorized_disclosure(&state, older_peer, Some(peer_user.user_id())).await;
+        assert_eq!(attempt, OutboundDisclosureAttempt::SkippedCapability);
         let cert_digest = *blake3::hash(
             &state
                 .agent
@@ -398,5 +501,110 @@ mod tests {
         assert!(!state
             .disclosure_runtime
             .has_already_disclosed_cert(&older_peer, &cert_digest));
+    }
+
+    #[tokio::test]
+    async fn outbound_disclosure_refuses_self_blocked_and_revoked_even_with_allow_policy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path()).await;
+        let now = DisclosureStore::now_ms();
+        let self_id = state.agent.agent_id();
+
+        // 1. Self-loopback with explicit Allow + bit 29 advert -> SkippedSelf.
+        state
+            .disclosure_store
+            .upsert_policy(
+                DisclosureTarget::PeerAgent(hex::encode(self_id.0)),
+                DisclosureDecision::Allow,
+                now,
+            )
+            .expect("allow self");
+        insert_bit29_advert(&state, self_id, MachineId([0x50; 32]), now);
+        assert_eq!(
+            try_send_authorized_disclosure(&state, self_id, None).await,
+            OutboundDisclosureAttempt::SkippedSelf
+        );
+
+        // 2. Blocked peer with explicit Allow + bit 29 advert -> SkippedBlocked.
+        let blocked_peer = AgentId([0x51; 32]);
+        state
+            .disclosure_store
+            .upsert_policy(
+                DisclosureTarget::PeerAgent(hex::encode(blocked_peer.0)),
+                DisclosureDecision::Allow,
+                now,
+            )
+            .expect("allow blocked");
+        insert_bit29_advert(&state, blocked_peer, MachineId([0x52; 32]), now);
+        {
+            let contacts = state.agent.contact_store();
+            let mut guard = contacts.write().await;
+            guard.set_trust(&blocked_peer, x0x::contacts::TrustLevel::Blocked);
+        }
+        assert_eq!(
+            try_send_authorized_disclosure(&state, blocked_peer, None).await,
+            OutboundDisclosureAttempt::SkippedBlocked
+        );
+
+        // 3. Revoked agent with explicit Allow + bit 29 advert -> SkippedRevoked.
+        let rev_agent = AgentKeypair::generate().expect("rev agent");
+        state
+            .disclosure_store
+            .upsert_policy(
+                DisclosureTarget::PeerAgent(hex::encode(rev_agent.agent_id().0)),
+                DisclosureDecision::Allow,
+                now,
+            )
+            .expect("allow rev agent");
+        insert_bit29_advert(&state, rev_agent.agent_id(), MachineId([0x53; 32]), now);
+        {
+            let record = x0x::revocation::RevocationRecord::sign(
+                x0x::revocation::RevokedSubject::Agent(rev_agent.agent_id()),
+                rev_agent.public_key(),
+                rev_agent.secret_key(),
+                now / 1_000,
+                None,
+            )
+            .expect("sign agent revocation");
+            let rev_arc = state.agent.revocation_set();
+            let mut rev = rev_arc.write().await;
+            rev.verify_and_insert(record, None)
+                .expect("insert agent revocation");
+        }
+        assert_eq!(
+            try_send_authorized_disclosure(&state, rev_agent.agent_id(), None).await,
+            OutboundDisclosureAttempt::SkippedRevoked
+        );
+
+        // 4. Peer whose capability-bound machine is revoked -> SkippedRevoked.
+        let peer_with_rev_machine = AgentId([0x54; 32]);
+        let rev_machine = x0x::identity::MachineKeypair::generate().expect("rev machine");
+        state
+            .disclosure_store
+            .upsert_policy(
+                DisclosureTarget::PeerAgent(hex::encode(peer_with_rev_machine.0)),
+                DisclosureDecision::Allow,
+                now,
+            )
+            .expect("allow peer with rev machine");
+        insert_bit29_advert(&state, peer_with_rev_machine, rev_machine.machine_id(), now);
+        {
+            let record = x0x::revocation::RevocationRecord::sign(
+                x0x::revocation::RevokedSubject::Machine(rev_machine.machine_id()),
+                rev_machine.public_key(),
+                rev_machine.secret_key(),
+                now / 1_000,
+                None,
+            )
+            .expect("sign machine revocation");
+            let rev_arc = state.agent.revocation_set();
+            let mut rev = rev_arc.write().await;
+            rev.verify_and_insert(record, None)
+                .expect("insert machine revocation");
+        }
+        assert_eq!(
+            try_send_authorized_disclosure(&state, peer_with_rev_machine, None).await,
+            OutboundDisclosureAttempt::SkippedRevoked
+        );
     }
 }
