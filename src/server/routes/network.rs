@@ -961,13 +961,8 @@ async fn bandwidth_diagnostics(
         .get("relay_passthrough_bytes_by_class")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    bandwidth["gossip_lane_bytes_and_frames"] = serde_json::json!(
-        state
-            .agent
-            .bandwidth_usage()
-            .unwrap_or_default()
-            .gossip_lane_bytes_and_frames
-    );
+    bandwidth["gossip_lane_bytes_and_frames"] =
+        serde_json::json!(state.agent.gossip_lane_snapshot().unwrap_or_default());
     bandwidth["spaces"] = super::named_groups::space_card_gauges(state).await;
     bandwidth["bootstrap_outbox"]["pending"] = state
         .public_group_bootstrap_outbox
@@ -1846,10 +1841,16 @@ mod participation_diagnostics_tests {
                 "dm_bus",
                 "group_store",
                 "group_card",
+                "group_meta",
+                "group_chat",
                 "identity_machine",
                 "caps",
                 "revocation",
                 "kv_crdt",
+                "rendezvous",
+                "key_move",
+                "presence",
+                "release",
                 "other",
             ] {
                 assert!(
@@ -1879,6 +1880,10 @@ mod participation_diagnostics_tests {
                     body["bandwidth"]["reconnect_would_skip_by_class"][class]["would_dial"]
                         .is_u64(),
                     "bandwidth.reconnect_would_skip_by_class.{class}.would_dial"
+                );
+                assert!(
+                    body["bandwidth"]["reconnect_would_skip_by_class"][class]["undecided"].is_u64(),
+                    "bandwidth.reconnect_would_skip_by_class.{class}.undecided"
                 );
             }
             for lane in ["pubsub", "membership", "bulk"] {

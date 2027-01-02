@@ -12244,6 +12244,15 @@ impl Agent {
         self.network.as_ref().map(|node| node.bandwidth_usage())
     }
 
+    /// Lock-free outbound gossip lane byte/frame snapshot for diagnostics;
+    /// does not mutate the `/status` rolling rate window.
+    #[must_use]
+    pub fn gossip_lane_snapshot(&self) -> Option<network::bandwidth::GossipLaneBytesAndFrames> {
+        self.network
+            .as_ref()
+            .map(|node| node.gossip_lane_snapshot())
+    }
+
     /// Get the gossip cache adapter for coordinator discovery.
     ///
     /// Returns `None` if this agent was built without a network config.
@@ -32132,7 +32141,11 @@ impl ReconnectOutcomeGuard {
             return;
         }
         self.logged = true;
-        bandwidth_stats::stats().record_reconnect_would_skip(self.class, self.would_skip);
+        // Record `would_skip` / `would_dial` only when the skip gate actually
+        // ran (`isolated.is_some()`); early exits (recovery during first wait,
+        // suppression, shutdown, R1 handoff) land in `undecided`.
+        let gate_decision = self.isolated.map(|_| self.would_skip);
+        bandwidth_stats::stats().record_reconnect_would_skip(self.class, gate_decision);
         let unknown_reason = self.unknown_reason.map(ReconnectUnknownReason::as_str);
         if self.class.log_at_info() {
             tracing::info!(
@@ -64560,6 +64573,11 @@ mod tests {
         await_quiesced_connection(&alice_net, &bob_peer, std::time::Duration::from_millis(200))
             .await;
 
+        let before_other = bandwidth_stats::stats()
+            .snapshot()
+            .reconnect_would_skip_by_class
+            .other;
+
         // Emit disconnect for Carol, then Carol reconnects within 100 ms (before first 1 s wait).
         alice_net.emit_event(network::NetworkEvent::PeerDisconnected {
             peer_id: carol_id,
@@ -64589,6 +64607,20 @@ mod tests {
         assert!(!records[0].would_skip);
         assert_eq!(records[0].isolated, None);
         assert_eq!(records[0].dials, 0);
+
+        let after_other = bandwidth_stats::stats()
+            .snapshot()
+            .reconnect_would_skip_by_class
+            .other;
+        assert_eq!(
+            after_other.would_dial, before_other.would_dial,
+            "undecided recovery during first wait must not inflate would_dial"
+        );
+        assert_eq!(after_other.would_skip, before_other.would_skip);
+        assert!(
+            after_other.undecided > before_other.undecided,
+            "undecided recovery during first wait must increment undecided"
+        );
 
         let _ = alice.shutdown().await;
         let _ = bob.shutdown().await;
@@ -65659,6 +65691,21 @@ mod tests {
         assert!(
             after_change.change > before_change.change,
             "reannounce_identity_lightweight must attribute publishes to change"
+        );
+
+        let before_owner = bandwidth_stats::stats().snapshot().identity_publishes;
+        alice
+            .reannounce_identity()
+            .await
+            .expect("owner_reconnect reannounce");
+        let after_owner = bandwidth_stats::stats().snapshot().identity_publishes;
+        assert!(
+            after_owner.owner_reconnect > before_owner.owner_reconnect,
+            "reannounce_identity must attribute publishes to owner_reconnect"
+        );
+        assert!(
+            after_owner.on_connect > before_owner.on_connect,
+            "owner_reconnect must roll up into on_connect"
         );
 
         let json = bandwidth_stats::stats().to_json();

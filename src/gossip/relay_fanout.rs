@@ -342,10 +342,16 @@ pub(crate) enum RelayPassthroughClass {
     DmBus,
     GroupStore,
     GroupCard,
+    GroupMeta,
+    GroupChat,
     IdentityMachine,
     Caps,
     Revocation,
     KvCrdt,
+    Rendezvous,
+    KeyMove,
+    Presence,
+    Release,
     Other,
 }
 
@@ -355,10 +361,16 @@ struct RelayPassthroughBytesCounters {
     dm_bus: AtomicU64,
     group_store: AtomicU64,
     group_card: AtomicU64,
+    group_meta: AtomicU64,
+    group_chat: AtomicU64,
     identity_machine: AtomicU64,
     caps: AtomicU64,
     revocation: AtomicU64,
     kv_crdt: AtomicU64,
+    rendezvous: AtomicU64,
+    key_move: AtomicU64,
+    presence: AtomicU64,
+    release: AtomicU64,
     other: AtomicU64,
 }
 
@@ -369,10 +381,16 @@ impl RelayPassthroughBytesCounters {
             RelayPassthroughClass::DmBus => &self.dm_bus,
             RelayPassthroughClass::GroupStore => &self.group_store,
             RelayPassthroughClass::GroupCard => &self.group_card,
+            RelayPassthroughClass::GroupMeta => &self.group_meta,
+            RelayPassthroughClass::GroupChat => &self.group_chat,
             RelayPassthroughClass::IdentityMachine => &self.identity_machine,
             RelayPassthroughClass::Caps => &self.caps,
             RelayPassthroughClass::Revocation => &self.revocation,
             RelayPassthroughClass::KvCrdt => &self.kv_crdt,
+            RelayPassthroughClass::Rendezvous => &self.rendezvous,
+            RelayPassthroughClass::KeyMove => &self.key_move,
+            RelayPassthroughClass::Presence => &self.presence,
+            RelayPassthroughClass::Release => &self.release,
             RelayPassthroughClass::Other => &self.other,
         };
         counter.fetch_add(bytes, Ordering::Relaxed);
@@ -384,26 +402,39 @@ impl RelayPassthroughBytesCounters {
             dm_bus: self.dm_bus.load(Ordering::Relaxed),
             group_store: self.group_store.load(Ordering::Relaxed),
             group_card: self.group_card.load(Ordering::Relaxed),
+            group_meta: self.group_meta.load(Ordering::Relaxed),
+            group_chat: self.group_chat.load(Ordering::Relaxed),
             identity_machine: self.identity_machine.load(Ordering::Relaxed),
             caps: self.caps.load(Ordering::Relaxed),
             revocation: self.revocation.load(Ordering::Relaxed),
             kv_crdt: self.kv_crdt.load(Ordering::Relaxed),
+            rendezvous: self.rendezvous.load(Ordering::Relaxed),
+            key_move: self.key_move.load(Ordering::Relaxed),
+            presence: self.presence.load(Ordering::Relaxed),
+            release: self.release.load(Ordering::Relaxed),
             other: self.other.load(Ordering::Relaxed),
         }
     }
 }
 
-/// Serialisable pass-through payload byte totals per traffic class.
+/// Serialisable pass-through payload byte totals per traffic class (counted once
+/// per received unsubscribed inner payload at `RelayFanout::verdict`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct RelayPassthroughBytesByClassSnapshot {
     pub(crate) dm_inbox: u64,
     pub(crate) dm_bus: u64,
     pub(crate) group_store: u64,
     pub(crate) group_card: u64,
+    pub(crate) group_meta: u64,
+    pub(crate) group_chat: u64,
     pub(crate) identity_machine: u64,
     pub(crate) caps: u64,
     pub(crate) revocation: u64,
     pub(crate) kv_crdt: u64,
+    pub(crate) rendezvous: u64,
+    pub(crate) key_move: u64,
+    pub(crate) presence: u64,
+    pub(crate) release: u64,
     pub(crate) other: u64,
 }
 
@@ -427,18 +458,11 @@ fn classify_passthrough_topic(
     } else if name.starts_with(b"x0x.discovery.groups")
         || name.starts_with(b"x0x.directory.")
         || name.starts_with(b"x0x.group.cards.")
+        || (name.starts_with(b"x0x.group.") && name.ends_with(b".card"))
     {
         RelayPassthroughClass::GroupCard
-    } else if name.starts_with(b"x0x.identity.")
-        || name.starts_with(b"x0x.machine.")
-        || name.starts_with(b"x0x.user.")
-        || name.starts_with(b"x0x/announce/")
-    {
-        RelayPassthroughClass::IdentityMachine
-    } else if name.starts_with(b"x0x/caps/") {
-        RelayPassthroughClass::Caps
-    } else if name.starts_with(b"x0x.revocation.") {
-        RelayPassthroughClass::Revocation
+    } else if name.starts_with(b"x0x.group.") && name.ends_with(b".meta") {
+        RelayPassthroughClass::GroupMeta
     } else if name.starts_with(b"x0x.kv.")
         || name.starts_with(b"x0x/kv/")
         || name.starts_with(b"x0x.crdt.")
@@ -454,6 +478,29 @@ fn classify_passthrough_topic(
         || name.ends_with(b"/state-sync")
     {
         RelayPassthroughClass::KvCrdt
+    } else if name.starts_with(b"x0x.group.") || name.starts_with(b"x0x.groups.") {
+        RelayPassthroughClass::GroupChat
+    } else if name.starts_with(b"x0x.identity.")
+        || name.starts_with(b"x0x.machine.")
+        || name.starts_with(b"x0x.user.")
+        || name.starts_with(b"x0x/announce/")
+    {
+        RelayPassthroughClass::IdentityMachine
+    } else if name.starts_with(b"x0x/caps/") {
+        RelayPassthroughClass::Caps
+    } else if name.starts_with(b"x0x.revocation.") {
+        RelayPassthroughClass::Revocation
+    } else if name.starts_with(b"x0x.rendezvous.") {
+        RelayPassthroughClass::Rendezvous
+    } else if name.starts_with(b"x0x.move.") {
+        RelayPassthroughClass::KeyMove
+    } else if name.starts_with(b"x0x.presence.") {
+        RelayPassthroughClass::Presence
+    } else if name == b"x0x/release"
+        || name.starts_with(b"x0x/release/")
+        || name.starts_with(b"x0x.release.")
+    {
+        RelayPassthroughClass::Release
     } else {
         RelayPassthroughClass::Other
     }
@@ -494,7 +541,8 @@ pub(crate) struct RelayFanout {
             Arc<AtomicBool>,
         )>,
     >,
-    leaf_push_tap_installed: AtomicBool,
+    leaf_push_has_subscribers: std::sync::OnceLock<Arc<AtomicBool>>,
+    leaf_push_tap_replaced: AtomicBool,
     leaf_push_skipped: LeafPushSkippedCounters,
     passthrough_bytes_by_class: RelayPassthroughBytesCounters,
     group_delivery: std::sync::OnceLock<Arc<GroupDeliveryPolicy>>,
@@ -605,7 +653,8 @@ impl RelayFanout {
             relayed_inbox_priority_hook: std::sync::OnceLock::new(),
             relayed_inbox_priority_saturated: AtomicU64::new(0),
             leaf_push_tap: std::sync::Mutex::new(None),
-            leaf_push_tap_installed: AtomicBool::new(false),
+            leaf_push_has_subscribers: std::sync::OnceLock::new(),
+            leaf_push_tap_replaced: AtomicBool::new(false),
             leaf_push_skipped: LeafPushSkippedCounters::default(),
             passthrough_bytes_by_class: RelayPassthroughBytesCounters::default(),
             group_delivery: std::sync::OnceLock::new(),
@@ -728,17 +777,26 @@ impl RelayFanout {
         dropped_counter: Arc<AtomicU64>,
         has_subscribers: Arc<AtomicBool>,
     ) {
+        if self
+            .leaf_push_has_subscribers
+            .set(Arc::clone(&has_subscribers))
+            .is_err()
+        {
+            self.leaf_push_tap_replaced.store(true, Ordering::Release);
+        }
         *self
             .leaf_push_tap
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((tx, dropped_counter, has_subscribers));
-        self.leaf_push_tap_installed.store(true, Ordering::Release);
     }
 
     fn has_leaf_subscribers(&self) -> bool {
-        if !self.leaf_push_tap_installed.load(Ordering::Acquire) {
-            return false;
+        if !self.leaf_push_tap_replaced.load(Ordering::Acquire) {
+            return self
+                .leaf_push_has_subscribers
+                .get()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
         }
         self.leaf_push_tap
             .lock()
@@ -2318,19 +2376,29 @@ mod tests {
             RelayPassthroughBytesByClassSnapshot::default()
         );
 
-        let cases: [(&str, &str); 9] = [
+        let cases: [(&str, &str); 16] = [
             ("x0x/dm/v1/inbox/012345", "dm_inbox"),
             (crate::dm_inbox::DM_BUS_TOPIC, "dm_bus"),
             ("x0x/group/abab/kv/01", "group_store"),
             ("x0x.directory.tag.42", "group_card"),
+            ("x0x.group.abab.card", "group_card"),
+            ("x0x.group.abab.meta", "group_meta"),
+            ("x0x.group.abab.chat/general", "group_chat"),
+            ("x0x.groups.public.demo", "group_chat"),
             ("x0x.machine.announce.v3", "identity_machine"),
             ("x0x/caps/v1", "caps"),
             ("x0x.revocation.v3", "revocation"),
             ("x0x.group.deadbeef.symphony.board", "kv_crdt"),
-            ("x0x.custom.unclassified", "other"),
+            ("x0x.rendezvous.shard.1", "rendezvous"),
+            ("x0x.move.v1", "key_move"),
+            ("x0x.presence.global", "presence"),
+            ("x0x/release", "release"),
         ];
         let mut expected = std::collections::HashMap::new();
-        for (name, class) in cases {
+        for (name, class) in cases
+            .into_iter()
+            .chain(std::iter::once(("x0x.custom.unclassified", "other")))
+        {
             let tid = TopicId::from_entity(name.as_bytes());
             let frame = signed_inner(0x02, name);
             assert_eq!(fanout.verdict(&tid, &frame), ValidationAction::LazyForward);

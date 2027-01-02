@@ -521,4 +521,19 @@ mod tests {
         assert_eq!(lanes["bulk"]["bytes"], 7_168);
         assert_eq!(lanes["bulk"]["frames"], 3);
     }
+
+    #[test]
+    fn gossip_lane_snapshot_does_not_mutate_rate_window() {
+        let counters = BandwidthCounters::new();
+        assert_eq!(stored_samples(&counters), 0);
+        counters.record_gossip_sent(GossipLane::PubSub, 512);
+        let lanes = counters.gossip_lane_snapshot();
+        assert_eq!(lanes.pubsub.bytes, 512);
+        assert_eq!(lanes.pubsub.frames, 1);
+        assert_eq!(
+            stored_samples(&counters),
+            0,
+            "gossip_lane_snapshot must not push samples into the /status rate window"
+        );
+    }
 }

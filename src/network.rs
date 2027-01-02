@@ -2719,16 +2719,6 @@ pub const PLANE_HELLO_STREAM_TYPE: u8 = 0x20;
 /// kind the transport edge meters it under ([`BandwidthKind`]). This is
 /// the full classification available with zero extra decoding — see the
 /// [`bandwidth`] module docs for what rides which kind.
-const fn gossip_lane_from_stream_type(
-    stream_type: saorsa_gossip_transport::GossipStreamType,
-) -> bandwidth::GossipLane {
-    match stream_type {
-        saorsa_gossip_transport::GossipStreamType::PubSub => bandwidth::GossipLane::PubSub,
-        saorsa_gossip_transport::GossipStreamType::Membership => bandwidth::GossipLane::Membership,
-        saorsa_gossip_transport::GossipStreamType::Bulk => bandwidth::GossipLane::Bulk,
-    }
-}
-
 fn bandwidth_kind_from_type_byte(byte: u8) -> BandwidthKind {
     if saorsa_gossip_transport::GossipStreamType::from_byte(byte).is_some() {
         BandwidthKind::Gossip
@@ -2738,6 +2728,16 @@ fn bandwidth_kind_from_type_byte(byte: u8) -> BandwidthKind {
         BandwidthKind::Relay
     } else {
         BandwidthKind::Other
+    }
+}
+
+const fn gossip_lane_from_stream_type(
+    stream_type: saorsa_gossip_transport::GossipStreamType,
+) -> bandwidth::GossipLane {
+    match stream_type {
+        saorsa_gossip_transport::GossipStreamType::PubSub => bandwidth::GossipLane::PubSub,
+        saorsa_gossip_transport::GossipStreamType::Membership => bandwidth::GossipLane::Membership,
+        saorsa_gossip_transport::GossipStreamType::Bulk => bandwidth::GossipLane::Bulk,
     }
 }
 
@@ -4318,6 +4318,13 @@ impl NetworkNode {
     #[must_use]
     pub fn bandwidth_usage(&self) -> bandwidth::BandwidthUsage {
         self.bandwidth.snapshot()
+    }
+
+    /// Lock-free outbound gossip lane byte/frame snapshot (does not mutate
+    /// the rolling rate window read by `GET /status`).
+    #[must_use]
+    pub fn gossip_lane_snapshot(&self) -> bandwidth::GossipLaneBytesAndFrames {
+        self.bandwidth.gossip_lane_snapshot()
     }
 
     /// Shared outbound upload-cap governor.

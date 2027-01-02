@@ -37,14 +37,15 @@ pub(crate) enum IdentityPublishTrigger {
 struct ReconnectClassWouldSkipCounters {
     would_skip: AtomicU64,
     would_dial: AtomicU64,
+    undecided: AtomicU64,
 }
 
 impl ReconnectClassWouldSkipCounters {
-    fn record(&self, would_skip: bool) {
-        if would_skip {
-            bump(&self.would_skip);
-        } else {
-            bump(&self.would_dial);
+    fn record(&self, decision: Option<bool>) {
+        match decision {
+            Some(true) => bump(&self.would_skip),
+            Some(false) => bump(&self.would_dial),
+            None => bump(&self.undecided),
         }
     }
 
@@ -52,6 +53,7 @@ impl ReconnectClassWouldSkipCounters {
         ReconnectClassWouldSkipSnapshot {
             would_skip: self.would_skip.load(Ordering::Relaxed),
             would_dial: self.would_dial.load(Ordering::Relaxed),
+            undecided: self.undecided.load(Ordering::Relaxed),
         }
     }
 }
@@ -68,7 +70,7 @@ struct ReconnectWouldSkipCounters {
 }
 
 impl ReconnectWouldSkipCounters {
-    fn record(&self, class: crate::ReconnectPeerClass, would_skip: bool) {
+    fn record(&self, class: crate::ReconnectPeerClass, decision: Option<bool>) {
         let bucket = match class {
             crate::ReconnectPeerClass::Contact => &self.contact,
             crate::ReconnectPeerClass::RecentDm => &self.recent_dm,
@@ -78,7 +80,7 @@ impl ReconnectWouldSkipCounters {
             crate::ReconnectPeerClass::Other => &self.other,
             crate::ReconnectPeerClass::Unknown => &self.unknown,
         };
-        bucket.record(would_skip);
+        bucket.record(decision);
     }
 
     fn snapshot(&self) -> ReconnectWouldSkipByClassSnapshot {
@@ -356,6 +358,7 @@ pub(crate) struct IdentityPublishesSnapshot {
 pub(crate) struct ReconnectClassWouldSkipSnapshot {
     pub(crate) would_skip: u64,
     pub(crate) would_dial: u64,
+    pub(crate) undecided: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -420,13 +423,18 @@ impl BandwidthStats {
         });
     }
 
-    /// Record the `would_skip` outcome of one proactive reconnect sequence by peer class.
+    /// Record the final reconnect skip-gate decision for one finished sequence.
+    ///
+    /// Pass `Some(true)` / `Some(false)` only when the skip gate actually ran
+    /// (`isolated.is_some()`); pass `None` when the sequence ended before the
+    /// gate ran so early recoveries/aborts increment `undecided` rather than
+    /// inflating `would_dial`.
     pub(crate) fn record_reconnect_would_skip(
         &self,
         class: crate::ReconnectPeerClass,
-        would_skip: bool,
+        decision: Option<bool>,
     ) {
-        self.reconnect_would_skip.record(class, would_skip);
+        self.reconnect_would_skip.record(class, decision);
     }
 
     /// Record one originated identity-class gossip publish attributed to `trigger`.
@@ -876,15 +884,17 @@ mod tests {
             ReconnectWouldSkipByClassSnapshot::default()
         );
 
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Contact, false);
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::RecentDm, false);
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::GroupPartner, false);
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::CrdtPartner, false);
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::JoinSeed, false);
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, true);
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, true);
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, false);
-        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Unknown, false);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Contact, Some(false));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::RecentDm, Some(false));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::GroupPartner, Some(false));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::CrdtPartner, Some(false));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::JoinSeed, Some(false));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, Some(true));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, Some(true));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, Some(false));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Other, None);
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Unknown, Some(false));
+        stats.record_reconnect_would_skip(crate::ReconnectPeerClass::Unknown, None);
 
         let json = stats.to_json();
         let by_class = &json["reconnect_would_skip_by_class"];
@@ -899,6 +909,7 @@ mod tests {
         ] {
             assert!(by_class[key]["would_skip"].is_u64(), "{key}.would_skip");
             assert!(by_class[key]["would_dial"].is_u64(), "{key}.would_dial");
+            assert!(by_class[key]["undecided"].is_u64(), "{key}.undecided");
         }
         assert_eq!(by_class["contact"]["would_dial"], 1);
         assert_eq!(by_class["recent_dm"]["would_dial"], 1);
@@ -907,6 +918,8 @@ mod tests {
         assert_eq!(by_class["join_seed"]["would_dial"], 1);
         assert_eq!(by_class["other"]["would_skip"], 2);
         assert_eq!(by_class["other"]["would_dial"], 1);
+        assert_eq!(by_class["other"]["undecided"], 1);
         assert_eq!(by_class["unknown"]["would_dial"], 1);
+        assert_eq!(by_class["unknown"]["undecided"], 1);
     }
 }
