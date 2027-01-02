@@ -11273,7 +11273,12 @@ mod home_pointer_election_tests {
             .as_ref()
             .expect("gossip runtime")
             .pubsub();
-        pubsub.set_fanout_report_override(Some(1));
+        pubsub.set_fanout_counts_override(Some(saorsa_gossip_pubsub::FanoutCounts {
+            candidates: 1,
+            attempted: 1,
+            succeeded: 1,
+            ..Default::default()
+        }));
         let mut wire = pubsub
             .subscribe(crate::IDENTITY_ANNOUNCE_TOPIC.to_string())
             .await;

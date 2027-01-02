@@ -7850,9 +7850,9 @@ type OwnAnnounceOrder = std::sync::Arc<tokio::sync::Mutex<OwnAnnounceState>>;
 /// What the mesh last received of this agent's own announce.
 #[derive(Debug, Default)]
 struct OwnAnnounceState {
-    /// `None` unless every V3 frame of the latest announce reached at least one
-    /// eager peer, so a solo start, a failed publish or a cancelled one never
-    /// suppresses the next connect announce.
+    /// `None` unless every V3 frame of the latest announce had a confirmed send
+    /// to at least one eager peer, so a solo start, a failed eager send or a
+    /// cancelled publish never suppresses the next connect announce.
     last_broadcast: Option<OwnBroadcast>,
 }
 
@@ -7905,8 +7905,9 @@ fn own_announce_content_digest(
     content.addresses.sort_unstable();
     content.reachable_via.sort_unstable_by_key(|id| id.0);
     content.relay_candidates.sort_unstable_by_key(|id| id.0);
-    let body =
-        bincode::serialize(&(content, self_name, machine_kem_public, placement_digests)).ok()?;
+    let mut placements = placement_digests.to_vec();
+    placements.sort_unstable_by_key(|(id, digest)| (id.0, *digest));
+    let body = bincode::serialize(&(content, self_name, machine_kem_public, placements)).ok()?;
     Some(*blake3::hash(&body).as_bytes())
 }
 
@@ -8904,7 +8905,8 @@ impl HeartbeatContext {
         Ok(outcome)
     }
 
-    /// Publish one announce frame; `true` if it reached an eager peer.
+    /// Publish one announce frame; `true` if a confirmed send reached at least
+    /// one eager peer.
     async fn publish_announce_frame(
         &self,
         topic: &str,
@@ -8915,12 +8917,12 @@ impl HeartbeatContext {
         match self
             .runtime
             .pubsub()
-            .publish_with_fanout(topic.to_string(), payload.into())
+            .publish_with_succeeded_fanout(topic.to_string(), payload.into())
             .await
         {
-            Ok(fan_out) => {
+            Ok(succeeded) => {
                 bandwidth_stats::stats().record_identity_publish(trigger);
-                fan_out > 0
+                succeeded > 0
             }
             Err(e) => {
                 tracing::debug!("heartbeat: {label} publish failed: {e}");
