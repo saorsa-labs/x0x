@@ -6037,8 +6037,10 @@ impl OwnerSyncService {
     }
 
     /// #1040: when an enrolled owner machine newly connects, re-announce
-    /// this device's identity (so a peer that restarted with an empty
-    /// discovery cache learns our agent promptly) and kick a sync pass.
+    /// this device's identity if it changed since the last broadcast, and
+    /// kick a sync pass. A peer that restarted gets signed evidence of our
+    /// unchanged identity from the Hello (ADR 0089); its discovery cache
+    /// learns us from the next heartbeat.
     /// Bounded by [`ReannounceLimiter`] at one re-announcement per machine
     /// per [`OWNER_REANNOUNCE_MIN_INTERVAL`]. Owner sync itself never
     /// waits on this: admission and dialing use the enrollment alone.
@@ -6533,7 +6535,7 @@ impl OwnerSyncService {
         tracing::info!(
             target: "x0x::owner_sync",
             machine = %hex::encode(machine.0),
-            "enrolled owner machine connected; re-announcing identity and kicking sync (#1040)"
+            "enrolled owner machine connected; re-announcing identity if changed and kicking sync (#1040)"
         );
         if let Err(e) = self.agent.reannounce_identity().await {
             tracing::warn!(
@@ -6543,8 +6545,9 @@ impl OwnerSyncService {
             );
         }
         // A reconnecting peer can complete its QUIC handshake before joining
-        // the HyParView overlay; one delayed re-announce closes that window
-        // within the same ReannounceLimiter budget.
+        // the HyParView overlay; one delayed attempt closes that window. It
+        // publishes only if the first did not reach the mesh or the content
+        // changed since.
         let agent = Arc::clone(&self.agent);
         let shutdown = self.agent.shutdown_token();
         self.agent.spawn_tracked(async move {
@@ -11247,6 +11250,64 @@ mod home_pointer_election_tests {
             !home_pointer_mint_decision(&refreshed, Some(&stored), "agent-b", false),
             "a co-member must not refresh the primary's Home pointer"
         );
+    }
+
+    /// An owner connect re-announces at once and again 3 s later. With
+    /// unchanged content the mesh must see one flood at most, and a later
+    /// connect none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_connect_burst_floods_unchanged_identity_once() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let seed = [0x86; 32];
+        let (agent, service) = super::tests::live_owner_device(dir.path(), "alice", seed).await;
+        let owner = UserKeypair::from_seed(&seed).expect("owner key");
+        for peer in [MachineId([7; 32]), MachineId([8; 32])] {
+            service
+                .store()
+                .enroll(OwnerEnrollment::sign(peer, &owner, 1_000, None).expect("sign"))
+                .await
+                .expect("enroll");
+        }
+        let pubsub = agent
+            .gossip_runtime
+            .as_ref()
+            .expect("gossip runtime")
+            .pubsub();
+        pubsub.set_fanout_counts_override(Some(saorsa_gossip_pubsub::FanoutCounts {
+            candidates: 1,
+            attempted: 1,
+            succeeded: 1,
+            ..Default::default()
+        }));
+        let mut wire = pubsub
+            .subscribe(crate::IDENTITY_ANNOUNCE_TOPIC.to_string())
+            .await;
+        let mut limiter = ReannounceLimiter::new(OWNER_REANNOUNCE_MIN_INTERVAL);
+
+        service
+            .on_peer_connected(MachineId([7; 32]), &mut limiter)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), wire.recv())
+            .await
+            .expect("the first connect announces")
+            .expect("wire open");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(4), wire.recv())
+                .await
+                .is_err(),
+            "the +3 s attempt must not flood unchanged content"
+        );
+
+        service
+            .on_peer_connected(MachineId([8; 32]), &mut limiter)
+            .await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(4), wire.recv())
+                .await
+                .is_err(),
+            "another owner machine's connect must not flood unchanged content"
+        );
+        agent.shutdown().await;
     }
 
     /// WHY (#1040): an identity announcement is a network-wide publish that

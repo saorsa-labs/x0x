@@ -111,11 +111,16 @@ Owner sync now rests on the owner-signed enrollment alone:
   only address source is the bootstrap cache entry for that PeerId. Every dial
   is peer-authenticated, so no other peer can answer it. An existing
   connection is reused. No announcement or other unauthenticated hint is used.
-- **Re-announce.** When an enrolled owner machine connects, the device
-  re-announces its identity and starts a sync pass. It does this at most once
-  per machine every 60 s (`OWNER_REANNOUNCE_MIN_INTERVAL`), because every
-  announcement is a network-wide publish that every receiver verifies. Owner
-  sync does not depend on this re-announcement.
+- **Re-announce.** When an enrolled owner machine connects, the device starts a
+  sync pass and re-announces its identity if the content changed since its last
+  broadcast that reached a peer, or if that broadcast is older than
+  `heartbeat_interval_secs` (default 600 s). It does this at most once per
+  machine every 60 s (`OWNER_REANNOUNCE_MIN_INTERVAL`), because every
+  announcement is a network-wide publish that every receiver verifies. A newly
+  connected or restarted peer whose in-memory discovery cache is empty receives
+  signed identity evidence from `Hello` (ADR 0089), and its discovery cache can
+  wait up to one heartbeat interval for an unchanged announcement. Owner sync
+  does not depend on this re-announcement.
 
 ## Connectivity (`connectivity.rs`)
 

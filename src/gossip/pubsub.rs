@@ -1894,18 +1894,24 @@ pub struct PubSubManager {
     known_topic_override: std::sync::Mutex<Option<Vec<TopicId>>>,
     #[cfg(test)]
     fanout_report_override: Mutex<Option<u32>>,
+    #[cfg(test)]
+    fanout_counts_override: Mutex<Option<saorsa_gossip_pubsub::FanoutCounts>>,
 }
 
-struct PublishFanoutOutcome {
+pub(crate) struct PublishFanoutOutcome {
     fan_out: u32,
     envelope: Option<Bytes>,
     target: Option<TargetedPublishOutcome>,
-    #[cfg(test)]
     observed_counts: Option<saorsa_gossip_pubsub::FanoutCounts>,
 }
 
-#[cfg(test)]
 impl PublishFanoutOutcome {
+    pub(crate) fn succeeded_fanout(&self) -> u32 {
+        self.observed_counts
+            .map_or(0, |c| u32::try_from(c.succeeded).unwrap_or(u32::MAX))
+    }
+
+    #[cfg(test)]
     fn observed_fanout(self) -> (u32, Option<saorsa_gossip_pubsub::FanoutCounts>) {
         (self.fan_out, self.observed_counts)
     }
@@ -1941,27 +1947,32 @@ mod observed_fanout_controls {
                 target: None,
                 observed_counts: Some(counts),
             };
+            assert_eq!(
+                outcome.succeeded_fanout(),
+                u32::try_from(succeeded).unwrap()
+            );
             assert_eq!(outcome.observed_fanout(), (7, Some(counts)));
         }
     }
 
     #[test]
     fn unavailable_is_not_an_observed_zero() {
-        let outcome = |counts| {
-            PublishFanoutOutcome {
-                fan_out: 0,
-                envelope: None,
-                target: None,
-                observed_counts: counts,
-            }
-            .observed_fanout()
+        let outcome = |counts| PublishFanoutOutcome {
+            fan_out: 0,
+            envelope: None,
+            target: None,
+            observed_counts: counts,
         };
-        assert_eq!(outcome(None), (0, None));
+        assert_eq!(outcome(None).succeeded_fanout(), 0);
+        assert_eq!(outcome(None).observed_fanout(), (0, None));
         assert_eq!(
-            outcome(Some(FanoutCounts::default())),
+            outcome(Some(FanoutCounts::default())).observed_fanout(),
             (0, Some(FanoutCounts::default()))
         );
-        assert_ne!(outcome(None), outcome(Some(FanoutCounts::default())));
+        assert_ne!(
+            outcome(None).observed_fanout(),
+            outcome(Some(FanoutCounts::default())).observed_fanout()
+        );
     }
 }
 
@@ -3422,6 +3433,8 @@ impl PubSubManager {
             zero_fanout_warns: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fanout_report_override: Mutex::new(None),
+            #[cfg(test)]
+            fanout_counts_override: Mutex::new(None),
         };
         manager.install_inbound_topic_filter();
         Ok(manager)
@@ -3996,6 +4009,28 @@ impl PubSubManager {
             .unwrap_or(fan_out)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_fanout_counts_override(
+        &self,
+        counts: Option<saorsa_gossip_pubsub::FanoutCounts>,
+    ) {
+        *self
+            .fanout_counts_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = counts;
+    }
+
+    #[cfg(test)]
+    fn apply_fanout_counts_override(
+        &self,
+        counts: Option<saorsa_gossip_pubsub::FanoutCounts>,
+    ) -> Option<saorsa_gossip_pubsub::FanoutCounts> {
+        self.fanout_counts_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .or(counts)
+    }
+
     /// Snapshot of low-level PlumTree PubSub stage timings.
     ///
     /// Surfaced at `GET /diagnostics/gossip` so soak runs can identify which
@@ -4530,6 +4565,23 @@ impl PubSubManager {
             .fan_out)
     }
 
+    /// Publish to a topic and return how many remote eager peers confirmed
+    /// transport delivery (`FanoutCounts.succeeded`).
+    ///
+    /// [`Self::publish_with_fanout`] counts attempted dispatches, which can be
+    /// non-zero when every eager send fails or times out.
+    pub(crate) async fn publish_with_succeeded_fanout(
+        &self,
+        topic: String,
+        payload: Bytes,
+    ) -> NetworkResult<u32> {
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        Ok(self
+            .publish_topic_id_with_fanout_and_envelope(topic, topic_id, payload, SignedVersion::V2)
+            .await?
+            .succeeded_fanout())
+    }
+
     #[cfg(test)]
     pub(crate) async fn publish_with_observed_fanout(
         &self,
@@ -4738,7 +4790,6 @@ impl PubSubManager {
                 fan_out: 0,
                 envelope: None,
                 target: target.map(|_| TargetedPublishOutcome::Failed),
-                #[cfg(test)]
                 observed_counts: None,
             });
         }
@@ -4809,6 +4860,8 @@ impl PubSubManager {
             Ok((counts, target_outcome)) => {
                 self.stats.publish_total.fetch_add(1, Ordering::Relaxed);
                 crate::gossip::per_kind::per_kind_counters().record_published(MessageKind::Eager);
+                #[cfg(test)]
+                let counts = self.apply_fanout_counts_override(counts);
                 let attempted = counts.map(|c| c.attempted).unwrap_or(0);
                 let fan_out = u32::try_from(attempted).unwrap_or(u32::MAX);
                 #[cfg(test)]
@@ -4817,7 +4870,6 @@ impl PubSubManager {
                     fan_out,
                     envelope: envelope_bytes,
                     target: target_outcome,
-                    #[cfg(test)]
                     observed_counts: counts,
                 })
             }

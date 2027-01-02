@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Connects no longer re-flood an unchanged identity:** when a gossip neighbour or an enrolled owner machine connects, the daemon broadcasts its identity and machine announcements only if their content changed since the last broadcast that reached a peer, or if that broadcast is older than `heartbeat_interval_secs` (default 600 s). The periodic heartbeat, start-up, address, consent, reachability and manual announces are unchanged. A newly connected or restarted neighbour that lacks the agent in its in-memory discovery cache can wait up to one heartbeat interval for an unchanged agent's announcement. No wire format or API change.
+
 ## [0.74.0] - 2027-01-01
 
 ### Added
