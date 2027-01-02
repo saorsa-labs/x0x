@@ -951,11 +951,18 @@ fn caps_churn_diagnostics(
 async fn bandwidth_diagnostics(
     state: &AppState,
     outbound_by_topic_named: &serde_json::Value,
+    relay_fanout: &serde_json::Value,
 ) -> serde_json::Value {
     let mut bandwidth = crate::bandwidth_stats::stats().to_json();
     bandwidth["outbound_bytes_by_class"] = serde_json::json!(
         crate::bandwidth_stats::outbound_bytes_by_class(outbound_by_topic_named)
     );
+    bandwidth["relay_passthrough_bytes_by_class"] = relay_fanout
+        .get("relay_passthrough_bytes_by_class")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    bandwidth["gossip_lane_bytes_and_frames"] =
+        serde_json::json!(state.agent.gossip_lane_snapshot().unwrap_or_default());
     bandwidth["spaces"] = super::named_groups::space_card_gauges(state).await;
     bandwidth["bootstrap_outbox"]["pending"] = state
         .public_group_bootstrap_outbox
@@ -1263,8 +1270,21 @@ pub(in crate::server) async fn gossip_diagnostics(
                     .unwrap_or_else(|_| serde_json::json!({}));
             let caps_churn =
                 caps_churn_diagnostics(&inbound_by_topic, &egress["outbound_by_topic_named"]);
-            let bandwidth = bandwidth_diagnostics(&state, &egress["outbound_by_topic_named"]).await;
             let mut relay_fanout = state.agent.gossip_relay_fanout().unwrap_or_default();
+            let bandwidth =
+                bandwidth_diagnostics(&state, &egress["outbound_by_topic_named"], &relay_fanout)
+                    .await;
+            let mut leaf_protocol = state.leaf_protocol.snapshot(
+                participation_snapshot
+                    .as_ref()
+                    .map_or(x0x::gossip::ParticipationMode::Leaf, |p| p.mode),
+                std::time::Instant::now(),
+            );
+            if let Some(tap_skipped) = state.agent.gossip_leaf_push_skipped_by_reason() {
+                leaf_protocol.leaf_push_skipped_by_reason = leaf_protocol
+                    .leaf_push_skipped_by_reason
+                    .merge(&tap_skipped);
+            }
             let mut recv_pump =
                 serde_json::to_value(state.agent.recv_pump_diagnostics()).unwrap_or_default();
 
@@ -1372,12 +1392,7 @@ pub(in crate::server) async fn gossip_diagnostics(
                     "machines": machines,
                     "users": users,
                 },
-                "leaf_protocol": state.leaf_protocol.snapshot(
-                    participation_snapshot
-                        .as_ref()
-                        .map_or(x0x::gossip::ParticipationMode::Leaf, |p| p.mode),
-                    std::time::Instant::now(),
-                ),
+                "leaf_protocol": leaf_protocol,
                 "dm_bus_payload_kinds": state.agent.direct_messaging().dm_bus_payload_kinds_snapshot(),
                 })),
             )
@@ -1788,6 +1803,97 @@ mod participation_diagnostics_tests {
                 assert!(
                     body["pubsub_stages"]["verify"][field].is_u64(),
                     "pubsub_stages.verify.{field}"
+                );
+            }
+            let id_publishes = &body["bandwidth"]["identity_publishes"];
+            for field in [
+                "boot",
+                "neighbour_gate",
+                "owner_reconnect",
+                "heartbeat",
+                "change",
+            ] {
+                assert!(
+                    id_publishes[field].is_u64(),
+                    "bandwidth.identity_publishes.{field}"
+                );
+            }
+            for reason in [
+                "dm_excluded",
+                "guard_drop_or_deliver_only",
+                "withheld_by_roster",
+                "queue_full",
+                "semaphore_full",
+                "oversize",
+                "no_direct_conn",
+            ] {
+                assert!(
+                    body["leaf_protocol"]["leaf_push_skipped_by_reason"][reason].is_u64(),
+                    "leaf_protocol.leaf_push_skipped_by_reason.{reason}"
+                );
+                assert!(
+                    body["relay_fanout"]["leaf_push_skipped_by_reason"][reason].is_u64(),
+                    "relay_fanout.leaf_push_skipped_by_reason.{reason}"
+                );
+            }
+            for class in [
+                "dm_inbox",
+                "dm_bus",
+                "group_store",
+                "group_card",
+                "group_meta",
+                "group_chat",
+                "identity_machine",
+                "caps",
+                "revocation",
+                "kv_crdt",
+                "rendezvous",
+                "key_move",
+                "presence",
+                "release",
+                "other",
+            ] {
+                assert!(
+                    body["relay_fanout"]["relay_passthrough_bytes_by_class"][class].is_u64(),
+                    "relay_fanout.relay_passthrough_bytes_by_class.{class}"
+                );
+                assert!(
+                    body["bandwidth"]["relay_passthrough_bytes_by_class"][class].is_u64(),
+                    "bandwidth.relay_passthrough_bytes_by_class.{class}"
+                );
+            }
+            for class in [
+                "contact",
+                "recent_dm",
+                "group_partner",
+                "crdt_partner",
+                "join_seed",
+                "other",
+                "unknown",
+            ] {
+                assert!(
+                    body["bandwidth"]["reconnect_would_skip_by_class"][class]["would_skip"]
+                        .is_u64(),
+                    "bandwidth.reconnect_would_skip_by_class.{class}.would_skip"
+                );
+                assert!(
+                    body["bandwidth"]["reconnect_would_skip_by_class"][class]["would_dial"]
+                        .is_u64(),
+                    "bandwidth.reconnect_would_skip_by_class.{class}.would_dial"
+                );
+                assert!(
+                    body["bandwidth"]["reconnect_would_skip_by_class"][class]["undecided"].is_u64(),
+                    "bandwidth.reconnect_would_skip_by_class.{class}.undecided"
+                );
+            }
+            for lane in ["pubsub", "membership", "bulk"] {
+                assert!(
+                    body["bandwidth"]["gossip_lane_bytes_and_frames"][lane]["bytes"].is_u64(),
+                    "bandwidth.gossip_lane_bytes_and_frames.{lane}.bytes"
+                );
+                assert!(
+                    body["bandwidth"]["gossip_lane_bytes_and_frames"][lane]["frames"].is_u64(),
+                    "bandwidth.gossip_lane_bytes_and_frames.{lane}.frames"
                 );
             }
             let paging = &body["pubsub_stages_paging"];

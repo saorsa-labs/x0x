@@ -1065,6 +1065,16 @@ mod tests {
         }
         assert!(bandwidth["window_secs"].as_f64().unwrap() >= 0.0);
         assert_eq!(bandwidth["sent_bytes"]["gossip"], 5);
+        for lane in ["pubsub", "membership", "bulk"] {
+            assert!(
+                bandwidth["gossip_lane_bytes_and_frames"][lane]["bytes"].is_u64(),
+                "gossip_lane_bytes_and_frames.{lane}.bytes"
+            );
+            assert!(
+                bandwidth["gossip_lane_bytes_and_frames"][lane]["frames"].is_u64(),
+                "gossip_lane_bytes_and_frames.{lane}.frames"
+            );
+        }
     }
 
     /// #1380: the verdict sample is a faithful store/load pass-through, so

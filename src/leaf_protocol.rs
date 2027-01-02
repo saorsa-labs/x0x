@@ -87,6 +87,66 @@ pub enum LeafPushSendOutcome {
     Failed,
 }
 
+/// Per-reason counters for leaf filter pushes that were not delivered.
+#[derive(Debug, Default)]
+pub struct LeafPushSkippedCounters {
+    pub dm_excluded: AtomicU64,
+    pub guard_drop_or_deliver_only: AtomicU64,
+    pub withheld_by_roster: AtomicU64,
+    pub queue_full: AtomicU64,
+    pub semaphore_full: AtomicU64,
+    pub oversize: AtomicU64,
+    pub no_direct_conn: AtomicU64,
+}
+
+impl LeafPushSkippedCounters {
+    /// Snapshot every skip-reason counter with relaxed ordering.
+    #[must_use]
+    pub fn snapshot(&self) -> LeafPushSkippedByReasonSnapshot {
+        LeafPushSkippedByReasonSnapshot {
+            dm_excluded: self.dm_excluded.load(Ordering::Relaxed),
+            guard_drop_or_deliver_only: self.guard_drop_or_deliver_only.load(Ordering::Relaxed),
+            withheld_by_roster: self.withheld_by_roster.load(Ordering::Relaxed),
+            queue_full: self.queue_full.load(Ordering::Relaxed),
+            semaphore_full: self.semaphore_full.load(Ordering::Relaxed),
+            oversize: self.oversize.load(Ordering::Relaxed),
+            no_direct_conn: self.no_direct_conn.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Serialisable per-reason leaf push skip counts for `GET /diagnostics/gossip`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LeafPushSkippedByReasonSnapshot {
+    pub dm_excluded: u64,
+    pub guard_drop_or_deliver_only: u64,
+    pub withheld_by_roster: u64,
+    pub queue_full: u64,
+    pub semaphore_full: u64,
+    pub oversize: u64,
+    pub no_direct_conn: u64,
+}
+
+impl LeafPushSkippedByReasonSnapshot {
+    /// Combine two disjoint skip snapshots (e.g. tap-side and worker-side).
+    #[must_use]
+    pub const fn merge(&self, other: &Self) -> Self {
+        Self {
+            dm_excluded: self.dm_excluded.saturating_add(other.dm_excluded),
+            guard_drop_or_deliver_only: self
+                .guard_drop_or_deliver_only
+                .saturating_add(other.guard_drop_or_deliver_only),
+            withheld_by_roster: self
+                .withheld_by_roster
+                .saturating_add(other.withheld_by_roster),
+            queue_full: self.queue_full.saturating_add(other.queue_full),
+            semaphore_full: self.semaphore_full.saturating_add(other.semaphore_full),
+            oversize: self.oversize.saturating_add(other.oversize),
+            no_direct_conn: self.no_direct_conn.saturating_add(other.no_direct_conn),
+        }
+    }
+}
+
 /// Live counters for the leaf-protocol subsystem.
 #[derive(Debug, Default)]
 pub struct LeafProtocolMetrics {
@@ -94,6 +154,7 @@ pub struct LeafProtocolMetrics {
     pub push_send_failed: AtomicU64,
     pub push_skipped_no_direct: AtomicU64,
     pub push_dropped_full: std::sync::Arc<AtomicU64>,
+    pub push_skipped_by_reason: LeafPushSkippedCounters,
     pub push_received: AtomicU64,
     pub push_deduped: AtomicU64,
     pub lightpush_admitted: AtomicU64,
@@ -111,6 +172,7 @@ pub struct LeafProtocolDiagnostics {
     pub push_send_failed: u64,
     pub push_skipped_no_direct: u64,
     pub push_dropped_full: u64,
+    pub leaf_push_skipped_by_reason: LeafPushSkippedByReasonSnapshot,
     pub push_received: u64,
     pub push_deduped: u64,
     pub lightpush_admitted: u64,
@@ -179,6 +241,11 @@ impl LeafProtocolHandle {
                 client.should_suppress_global_relay(participation, now),
             )
         };
+        let push_skipped_no_direct = self.metrics.push_skipped_no_direct.load(Ordering::Relaxed);
+        let mut leaf_push_skipped_by_reason = self.metrics.push_skipped_by_reason.snapshot();
+        leaf_push_skipped_by_reason.no_direct_conn = leaf_push_skipped_by_reason
+            .no_direct_conn
+            .saturating_add(push_skipped_no_direct);
         LeafProtocolDiagnostics {
             capability_advertised: self.capability_advertised.load(Ordering::Relaxed),
             active_leaf_subscribers,
@@ -186,8 +253,9 @@ impl LeafProtocolHandle {
             suppressing_global_relay,
             push_forwarded: self.metrics.push_forwarded.load(Ordering::Relaxed),
             push_send_failed: self.metrics.push_send_failed.load(Ordering::Relaxed),
-            push_skipped_no_direct: self.metrics.push_skipped_no_direct.load(Ordering::Relaxed),
+            push_skipped_no_direct,
             push_dropped_full: self.metrics.push_dropped_full.load(Ordering::Relaxed),
+            leaf_push_skipped_by_reason,
             push_received: self.metrics.push_received.load(Ordering::Relaxed),
             push_deduped: self.metrics.push_deduped.load(Ordering::Relaxed),
             lightpush_admitted: self.metrics.lightpush_admitted.load(Ordering::Relaxed),
@@ -1940,5 +2008,63 @@ mod tests {
         client.register_pending_op(3, r1, &LeafFilterOp::Ping, t_ping);
         assert!(!client.handle_response(r1, 3, LeafFilterStatus::InvalidRequest, 0, 0, t_ping));
         assert!(client.active_relays(t_ping).is_empty());
+    }
+
+    #[test]
+    fn leaf_push_skipped_by_reason_default_increment_merge_and_json_shape() {
+        let handle = LeafProtocolHandle::new();
+        let now = Instant::now();
+        let initial = handle.snapshot(ParticipationMode::Full, now);
+        assert_eq!(
+            initial.leaf_push_skipped_by_reason,
+            LeafPushSkippedByReasonSnapshot::default()
+        );
+
+        handle
+            .metrics
+            .push_skipped_by_reason
+            .withheld_by_roster
+            .fetch_add(1, Ordering::Relaxed);
+        handle
+            .metrics
+            .push_skipped_by_reason
+            .queue_full
+            .fetch_add(2, Ordering::Relaxed);
+        handle
+            .metrics
+            .push_skipped_by_reason
+            .semaphore_full
+            .fetch_add(3, Ordering::Relaxed);
+        handle
+            .metrics
+            .push_skipped_by_reason
+            .oversize
+            .fetch_add(4, Ordering::Relaxed);
+        handle
+            .metrics
+            .push_skipped_no_direct
+            .fetch_add(5, Ordering::Relaxed);
+
+        let tap_skips = LeafPushSkippedByReasonSnapshot {
+            dm_excluded: 6,
+            guard_drop_or_deliver_only: 7,
+            withheld_by_roster: 2,
+            queue_full: 1,
+            semaphore_full: 0,
+            oversize: 0,
+            no_direct_conn: 0,
+        };
+        let mut snap = handle.snapshot(ParticipationMode::Full, now);
+        snap.leaf_push_skipped_by_reason = snap.leaf_push_skipped_by_reason.merge(&tap_skips);
+
+        let json = serde_json::to_value(&snap).expect("leaf protocol diagnostics json");
+        let reasons = &json["leaf_push_skipped_by_reason"];
+        assert_eq!(reasons["dm_excluded"], 6);
+        assert_eq!(reasons["guard_drop_or_deliver_only"], 7);
+        assert_eq!(reasons["withheld_by_roster"], 3);
+        assert_eq!(reasons["queue_full"], 3);
+        assert_eq!(reasons["semaphore_full"], 3);
+        assert_eq!(reasons["oversize"], 4);
+        assert_eq!(reasons["no_direct_conn"], 5);
     }
 }

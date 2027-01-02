@@ -3694,7 +3694,15 @@ impl PubSubManager {
             "budget_msgs_per_sec": self.relay_fanout.effective_budget(),
             "budget_bytes_per_sec": self.relay_fanout.effective_byte_budget(),
             "byte_budget_lazy_msgs": self.relay_fanout.byte_budget_lazy_msgs(),
+            "leaf_push_skipped_by_reason": self.relay_fanout.leaf_push_skipped_by_reason(),
+            "relay_passthrough_bytes_by_class": self.relay_fanout.passthrough_bytes_by_class(),
         })
+    }
+
+    pub fn leaf_push_skipped_by_reason(
+        &self,
+    ) -> crate::leaf_protocol::LeafPushSkippedByReasonSnapshot {
+        self.relay_fanout.leaf_push_skipped_by_reason()
     }
 
     pub fn install_leaf_push_tap(

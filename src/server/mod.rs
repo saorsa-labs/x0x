@@ -4645,6 +4645,10 @@ async fn serve_with_options_inner(
                             .pubsub()
                             .is_some_and(|ps| ps.withholds_from_leaf_filter(&topic_id))
                         {
+                            tap_metrics
+                                .push_skipped_by_reason
+                                .withheld_by_roster
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }
                         let now = std::time::Instant::now();
@@ -4664,11 +4668,20 @@ async fn serve_with_options_inner(
                         };
                         let encoded = match push_frame.encode() {
                             Ok(b) => b,
-                            Err(_) => {
-                                tap_metrics.push_dropped_full.fetch_add(
-                                    leaves.len() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                            Err(err) => {
+                                let count = leaves.len() as u64;
+                                tap_metrics
+                                    .push_dropped_full
+                                    .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                                if matches!(
+                                    err,
+                                    x0x::leaf_protocol::LeafProtocolError::FrameTooLarge(_)
+                                ) {
+                                    tap_metrics
+                                        .push_skipped_by_reason
+                                        .oversize
+                                        .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 continue;
                             }
                         };
@@ -4676,6 +4689,10 @@ async fn serve_with_options_inner(
                             let Ok(permit) = Arc::clone(&tap_sem).try_acquire_owned() else {
                                 tap_metrics
                                     .push_dropped_full
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                tap_metrics
+                                    .push_skipped_by_reason
+                                    .semaphore_full
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 continue;
                             };
@@ -6442,6 +6459,11 @@ async fn handle_leaf_protocol_inbound(
                                         handle
                                             .metrics
                                             .push_dropped_full
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        handle
+                                            .metrics
+                                            .push_skipped_by_reason
+                                            .queue_full
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }
                                     resp

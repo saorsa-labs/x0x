@@ -2731,6 +2731,16 @@ fn bandwidth_kind_from_type_byte(byte: u8) -> BandwidthKind {
     }
 }
 
+const fn gossip_lane_from_stream_type(
+    stream_type: saorsa_gossip_transport::GossipStreamType,
+) -> bandwidth::GossipLane {
+    match stream_type {
+        saorsa_gossip_transport::GossipStreamType::PubSub => bandwidth::GossipLane::PubSub,
+        saorsa_gossip_transport::GossipStreamType::Membership => bandwidth::GossipLane::Membership,
+        saorsa_gossip_transport::GossipStreamType::Bulk => bandwidth::GossipLane::Bulk,
+    }
+}
+
 /// Maximum plane-id length accepted on the wire (bytes of UTF-8).
 pub const MAX_PLANE_ID_LEN: usize = 64;
 
@@ -4308,6 +4318,13 @@ impl NetworkNode {
     #[must_use]
     pub fn bandwidth_usage(&self) -> bandwidth::BandwidthUsage {
         self.bandwidth.snapshot()
+    }
+
+    /// Lock-free outbound gossip lane byte/frame snapshot (does not mutate
+    /// the rolling rate window read by `GET /status`).
+    #[must_use]
+    pub fn gossip_lane_snapshot(&self) -> bandwidth::GossipLaneBytesAndFrames {
+        self.bandwidth.gossip_lane_snapshot()
     }
 
     /// Shared outbound upload-cap governor.
@@ -11633,7 +11650,8 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
             };
             send_result?;
             let bytes = buf.len() as u64;
-            self.bandwidth.record_sent(BandwidthKind::Gossip, bytes);
+            self.bandwidth
+                .record_gossip_sent(gossip_lane_from_stream_type(stream_type), bytes);
             if let Some(reservation) = reservation {
                 reservation.commit(bytes);
             } else {
@@ -11773,7 +11791,8 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
             .map_err(|e| anyhow::anyhow!("guarded send failed: {}", e))?;
         }
         let written = admitted_len.load(Ordering::Relaxed);
-        self.bandwidth.record_sent(BandwidthKind::Gossip, written);
+        self.bandwidth
+            .record_gossip_sent(gossip_lane_from_stream_type(stream_type), written);
         let upload_class = UploadClass::from_u8(admitted_class.load(Ordering::Relaxed));
         self.upload_cap.record_sent(upload_class, written);
         // Match the ordinary send path's pool bookkeeping on success.
