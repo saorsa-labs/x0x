@@ -683,6 +683,126 @@ pub(crate) fn validator(
     })
 }
 
+/// Per-author verified `x0x.revocation.v4` records forwarded in one
+/// [`PER_AUTHOR_FORWARD_WINDOW`].
+const MAX_V4_RECORDS_PER_AUTHOR: u32 = 16;
+
+#[derive(Debug)]
+struct RevocationV4Guard {
+    forwarded_contents: FifoMap<[u8; 32], u64>,
+    forged_contents: FifoMap<[u8; 32], u64>,
+    authors: FifoMap<[u8; 32], Allowance>,
+}
+
+impl Default for RevocationV4Guard {
+    fn default() -> Self {
+        Self {
+            forwarded_contents: FifoMap::new(MAX_TRACKED_CONTENTS),
+            forged_contents: FifoMap::new(MAX_TRACKED_FORGED),
+            authors: FifoMap::new(MAX_TRACKED_AUTHORS),
+        }
+    }
+}
+
+enum V4Plan {
+    Drop,
+    DeliverOnly,
+    Verify,
+}
+
+impl RevocationV4Guard {
+    fn is_forged(&self, content: &[u8; 32], now_unix: u64) -> bool {
+        self.forged_contents
+            .get(content)
+            .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW))
+    }
+
+    fn is_repeat(&self, content: &[u8; 32], now_unix: u64) -> bool {
+        self.forwarded_contents
+            .get(content)
+            .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW))
+    }
+
+    fn plan(&mut self, author: [u8; 32], content: [u8; 32], now_unix: u64) -> V4Plan {
+        if self.is_forged(&content, now_unix) || self.is_repeat(&content, now_unix) {
+            return V4Plan::Drop;
+        }
+        if self.authors.get_or_default(author).take(
+            now_unix,
+            PER_AUTHOR_FORWARD_WINDOW,
+            MAX_V4_RECORDS_PER_AUTHOR,
+        ) {
+            V4Plan::Verify
+        } else {
+            V4Plan::DeliverOnly
+        }
+    }
+
+    fn commit(&mut self, content: [u8; 32], valid: bool, now_unix: u64) -> Verdict {
+        if !valid {
+            self.forged_contents.insert(content, now_unix);
+            return Verdict::Drop;
+        }
+        if self.is_repeat(&content, now_unix) {
+            return Verdict::Drop;
+        }
+        self.forwarded_contents.insert(content, now_unix);
+        Verdict::Forward
+    }
+}
+
+/// Fail-closed storm-control classifier for `x0x.revocation.v4` (#2478).
+///
+/// Requires a verified inner envelope signed for `x0x.revocation.v4`, a
+/// strictly bounded `SuccessionWireRecord`, and passing stateless signature
+/// and structural verification. Signature verification runs outside the lock.
+fn classify_v4(guard: &Mutex<RevocationV4Guard>, payload: &[u8], now_unix: u64) -> Verdict {
+    let AnnounceEnvelope::Signed(msg) = open_announce_envelope(payload, crate::REVOCATION_V4_TOPIC)
+    else {
+        return Verdict::Drop;
+    };
+    let Some(sender) = msg.sender else {
+        return Verdict::Drop;
+    };
+    let inner = msg.payload.as_ref();
+    if inner.len() > crate::succession::MAX_REVOCATION_V4_PAYLOAD_BYTES {
+        return Verdict::Drop;
+    }
+    let Ok(record) = crate::succession::SuccessionWireRecord::decode(inner) else {
+        return Verdict::Drop;
+    };
+    let content = *blake3::hash(inner).as_bytes();
+    let plan = match guard.lock() {
+        Ok(mut g) => g.plan(sender.0, content, now_unix),
+        Err(_) => V4Plan::Verify,
+    };
+    match plan {
+        V4Plan::Drop => Verdict::Drop,
+        V4Plan::DeliverOnly => Verdict::DeliverOnly,
+        V4Plan::Verify => {
+            let valid = record.verify_stateless(now_unix).is_ok();
+            match guard.lock() {
+                Ok(mut g) => g.commit(content, valid, now_unix),
+                Err(_) => {
+                    if valid {
+                        Verdict::Forward
+                    } else {
+                        Verdict::Drop
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The content validator for `x0x.revocation.v4`.
+pub(crate) fn validator_v4(
+    now_unix: impl Fn() -> u64 + Send + Sync + 'static,
+) -> saorsa_gossip_pubsub::TopicValidator {
+    let guard = Mutex::new(RevocationV4Guard::default());
+    Arc::new(move |_topic, payload| super::to_action(classify_v4(&guard, payload, now_unix())))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1527,5 +1647,184 @@ mod tests {
             );
             assert_eq!(fanout.verdict_for_test(&id, &copy), ValidationAction::Drop);
         }
+    }
+
+    #[test]
+    fn revocation_v4_validator_forwards_valid_and_dedupes_replays() {
+        use crate::succession::SuccessionWireRecord;
+        use saorsa_gossip_pubsub::ValidationAction;
+        use saorsa_gossip_types::TopicId;
+        use x0x_identity::agent_key_link::AgentKeySuccession;
+        use x0x_identity::identity::{AgentCertificate, AgentKeypair, UserKeypair};
+        use x0x_identity::user_key_link::{
+            NextKeyCommitment, UserKeyLink, UserKeyRecovery, UserKeyRevocation,
+        };
+
+        let v4_id = TopicId::from_entity(crate::REVOCATION_V4_TOPIC.as_bytes());
+        let subscribed = Arc::new(std::sync::RwLock::new(HashSet::from([v4_id])));
+        let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
+        let registry = RecordingValidatorRegistry::default();
+        crate::storm_control::register_announce_validators_with(&registry, &fanout, no_resync());
+        assert!(
+            registry.installed.lock().unwrap().contains(&v4_id),
+            "v4 validator must be registered"
+        );
+
+        let (o1, o2, o3) = (
+            UserKeypair::generate().unwrap(),
+            UserKeypair::generate().unwrap(),
+            UserKeypair::generate().unwrap(),
+        );
+        let (a1, a2) = (
+            AgentKeypair::generate().unwrap(),
+            AgentKeypair::generate().unwrap(),
+        );
+        let commitment = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let link = UserKeyLink::issue(&o1, &o2, 2, 200).unwrap();
+        let recovery =
+            UserKeyRecovery::issue(o1.public_key().as_bytes(), &o2, &commitment, 3, 300).unwrap();
+        let rev_self = UserKeyRevocation::issue_self(&o1, 4, 400).unwrap();
+        let rev_next =
+            UserKeyRevocation::issue_by_committed_next(&o2, &commitment, 5, 500).unwrap();
+        let cert = AgentCertificate::issue(&o3, &a1).unwrap();
+        let succ =
+            AgentKeySuccession::issue(&o3, a1.agent_id(), &a2, 1, 100, "rotate".into()).unwrap();
+
+        let records = [
+            SuccessionWireRecord::NextKeyCommitment(commitment),
+            SuccessionWireRecord::UserKeyLink(link),
+            SuccessionWireRecord::UserKeyRecovery(recovery),
+            SuccessionWireRecord::UserKeyRevocation(rev_self),
+            SuccessionWireRecord::UserKeyRevocation(rev_next),
+            SuccessionWireRecord::AgentSuccession {
+                succession: succ,
+                owner_cert: cert,
+            },
+        ];
+
+        let (sender_a, sender_b) = (signing_context(), signing_context());
+        for record in records {
+            let inner = Bytes::from(record.encode().unwrap());
+            let first = signed_inner_v2(&sender_a, crate::REVOCATION_V4_TOPIC, &inner);
+            let same_author_replay = signed_inner_v2(&sender_a, crate::REVOCATION_V4_TOPIC, &inner);
+            let other_author_replay =
+                signed_inner_v2(&sender_b, crate::REVOCATION_V4_TOPIC, &inner);
+
+            assert_eq!(
+                fanout.verdict_for_test(&v4_id, &first),
+                ValidationAction::ForwardAndDeliver
+            );
+            assert_eq!(
+                fanout.verdict_for_test(&v4_id, &same_author_replay),
+                ValidationAction::Drop
+            );
+            assert_eq!(
+                fanout.verdict_for_test(&v4_id, &other_author_replay),
+                ValidationAction::Drop
+            );
+        }
+    }
+
+    #[test]
+    fn revocation_v4_validator_drops_forged_malformed_oversized_and_rate_limits() {
+        use crate::succession::{SuccessionWireRecord, MAX_REVOCATION_V4_PAYLOAD_BYTES};
+        use x0x_identity::agent_key_link::AgentKeySuccession;
+        use x0x_identity::identity::{AgentCertificate, AgentKeypair, UserKeypair};
+        use x0x_identity::user_key_link::NextKeyCommitment;
+
+        let guard = Mutex::new(RevocationV4Guard::default());
+        let sender = signing_context();
+        let (o1, o2) = (
+            UserKeypair::generate().unwrap(),
+            UserKeypair::generate().unwrap(),
+        );
+        let commitment = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).unwrap();
+        let valid_inner = Bytes::from(
+            SuccessionWireRecord::NextKeyCommitment(commitment.clone())
+                .encode()
+                .unwrap(),
+        );
+
+        // Bare unsigned payload is rejected fail-closed.
+        assert_eq!(classify_v4(&guard, &valid_inner, NOW), Verdict::Drop);
+
+        // Wrong-topic envelope is dropped without consuming budget.
+        let wrong_topic = signed_inner_v2(&sender, REVOCATION_V3_TOPIC, &valid_inner);
+        assert_eq!(classify_v4(&guard, &wrong_topic, NOW), Verdict::Drop);
+
+        // Forged inner envelope is dropped.
+        let valid_wire = signed_inner_v2(&sender, crate::REVOCATION_V4_TOPIC, &valid_inner);
+        let forged_env = forged_copy_1877(&valid_wire);
+        assert_eq!(classify_v4(&guard, &forged_env, NOW), Verdict::Drop);
+
+        // Oversized and malformed inner payloads are dropped.
+        let oversized = signed_inner_v2(
+            &sender,
+            crate::REVOCATION_V4_TOPIC,
+            &Bytes::from(vec![0u8; MAX_REVOCATION_V4_PAYLOAD_BYTES + 1]),
+        );
+        assert_eq!(classify_v4(&guard, &oversized, NOW), Verdict::Drop);
+
+        let mut trailing = valid_inner.to_vec();
+        trailing.push(0xAA);
+        let trailing_wire =
+            signed_inner_v2(&sender, crate::REVOCATION_V4_TOPIC, &Bytes::from(trailing));
+        assert_eq!(classify_v4(&guard, &trailing_wire, NOW), Verdict::Drop);
+
+        // Bad inner signature is dropped and cached as forged.
+        let mut tampered = commitment;
+        tampered.signature[0] ^= 0xFF;
+        let tampered_inner = Bytes::from(
+            SuccessionWireRecord::NextKeyCommitment(tampered)
+                .encode()
+                .unwrap(),
+        );
+        let tampered_wire = signed_inner_v2(&sender, crate::REVOCATION_V4_TOPIC, &tampered_inner);
+        assert_eq!(classify_v4(&guard, &tampered_wire, NOW), Verdict::Drop);
+        assert_eq!(classify_v4(&guard, &tampered_wire, NOW), Verdict::Drop);
+
+        // Expired agent cert is dropped.
+        let (a1, a2) = (
+            AgentKeypair::generate().unwrap(),
+            AgentKeypair::generate().unwrap(),
+        );
+        let expired_cert =
+            AgentCertificate::issue_with_expiry(&o1, &a1, Some(NOW - 10_000)).unwrap();
+        let succ =
+            AgentKeySuccession::issue(&o1, a1.agent_id(), &a2, 1, 100, "rotate".into()).unwrap();
+        let expired_inner = Bytes::from(
+            SuccessionWireRecord::AgentSuccession {
+                succession: succ,
+                owner_cert: expired_cert,
+            }
+            .encode()
+            .unwrap(),
+        );
+        let expired_wire = signed_inner_v2(&sender, crate::REVOCATION_V4_TOPIC, &expired_inner);
+        assert_eq!(classify_v4(&guard, &expired_wire, NOW), Verdict::Drop);
+
+        // Genuine record still forwards; replay drops.
+        assert_eq!(classify_v4(&guard, &valid_wire, NOW), Verdict::Forward);
+        assert_eq!(classify_v4(&guard, &valid_wire, NOW), Verdict::Drop);
+
+        // Flooding distinct valid records from one author past the window cap
+        // becomes DeliverOnly.
+        let flooder = signing_context();
+        for i in 0..MAX_V4_RECORDS_PER_AUTHOR {
+            let c =
+                NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), u64::from(i) + 10, 100)
+                    .unwrap();
+            let inner = Bytes::from(SuccessionWireRecord::NextKeyCommitment(c).encode().unwrap());
+            let wire = signed_inner_v2(&flooder, crate::REVOCATION_V4_TOPIC, &inner);
+            assert_eq!(classify_v4(&guard, &wire, NOW), Verdict::Forward);
+        }
+        let extra_c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 999, 100).unwrap();
+        let extra_inner = Bytes::from(
+            SuccessionWireRecord::NextKeyCommitment(extra_c)
+                .encode()
+                .unwrap(),
+        );
+        let extra_wire = signed_inner_v2(&flooder, crate::REVOCATION_V4_TOPIC, &extra_inner);
+        assert_eq!(classify_v4(&guard, &extra_wire, NOW), Verdict::DeliverOnly);
     }
 }

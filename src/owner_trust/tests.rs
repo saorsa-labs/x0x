@@ -2394,3 +2394,123 @@ async fn own_machine_trust_eval_distinguishes_four_outcomes() {
         OwnMachineOutcome::DefiniteNegative
     );
 }
+
+#[tokio::test]
+async fn grace_rule_try_owner_certificate_and_owner_trust_enforce_cutoff() {
+    use crate::succession::{SuccessionStore, USER_SUCCESSION_FILE};
+    use x0x_identity::user_key_link::{
+        NextKeyCommitment, UserKeyLink, UserKeyRecovery, UserKeyRevocation,
+    };
+
+    let o1 = UserKeypair::generate().expect("o1");
+    let o2 = UserKeypair::generate().expect("o2");
+    let fix = Fixture::new(&o1, Some(&o1), None, Enrollment::Current).await;
+    let cert = fix
+        .cache
+        .read()
+        .await
+        .get(&fix.agent_id)
+        .and_then(|d| d.agent_certificate.clone())
+        .expect("cached cert");
+    let issued_ms = cert.issued_at().saturating_mul(1_000);
+
+    // Empty SuccessionStore preserves exact existing behavior.
+    let empty_store = Arc::new(std::sync::RwLock::new(SuccessionStore::new()));
+    fix.trust.install_succession_store(Arc::clone(&empty_store));
+    assert_eq!(
+        fix.trust
+            .try_owner_certificate(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        NonblockingEval::Done(OwnerCertificate::Valid(o1.user_id()))
+    );
+    assert!(
+        fix.trust
+            .is_owner_trusted(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+
+    let c = NextKeyCommitment::issue(&o1, o2.public_key().as_bytes(), 1, 100).expect("commit");
+    let link = UserKeyLink::issue(&o1, &o2, 2, 200).expect("link");
+
+    // Pre-cutoff O1 cert stays valid for replay/audit.
+    let mut pre = SuccessionStore::new();
+    let pre_path = fix._dir.path().join(USER_SUCCESSION_FILE);
+    assert!(pre.record_commitment(&pre_path, c.clone()).expect("commit"));
+    assert!(pre
+        .record_link(&pre_path, link.clone(), issued_ms + 5_000)
+        .expect("link"));
+    fix.trust
+        .install_succession_store(Arc::new(std::sync::RwLock::new(pre)));
+    assert_eq!(
+        fix.trust
+            .try_owner_certificate(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        NonblockingEval::Done(OwnerCertificate::Valid(o1.user_id()))
+    );
+    assert!(
+        fix.trust
+            .is_owner_trusted(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+
+    // Post-cutoff O1 cert (at or after retired_at_ms) is rejected.
+    let mut post = SuccessionStore::new();
+    let post_path = fix._dir.path().join("post-succession.bin");
+    assert!(post
+        .record_commitment(&post_path, c.clone())
+        .expect("commit"));
+    assert!(post.record_link(&post_path, link, issued_ms).expect("link"));
+    fix.trust
+        .install_succession_store(Arc::new(std::sync::RwLock::new(post)));
+    assert_eq!(
+        fix.trust
+            .try_owner_certificate(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        NonblockingEval::Done(OwnerCertificate::Invalid)
+    );
+    assert!(
+        !fix.trust
+            .is_owner_trusted(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+
+    // Revoked before issuance then recovered after issuance is rejected by min(retired, revoked).
+    let mut rev_rec = SuccessionStore::new();
+    let rev_path = fix._dir.path().join("rev-rec-succession.bin");
+    assert!(rev_rec
+        .record_commitment(&rev_path, c.clone())
+        .expect("commit"));
+    let rev = UserKeyRevocation::issue_self(&o1, 2, 200).expect("rev");
+    rev_rec
+        .record_revocation(&rev_path, rev, issued_ms.saturating_sub(1_000))
+        .expect("record rev");
+    let rec = UserKeyRecovery::issue(o1.public_key().as_bytes(), &o2, &c, 3, 300).expect("rec");
+    assert!(rev_rec
+        .record_recovery(&rev_path, rec, issued_ms + 10_000)
+        .expect("record rec"));
+    fix.trust
+        .install_succession_store(Arc::new(std::sync::RwLock::new(rev_rec)));
+    assert_eq!(
+        fix.trust
+            .try_owner_certificate(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        NonblockingEval::Done(OwnerCertificate::Invalid)
+    );
+
+    // Poisoned succession store fails closed.
+    fix.trust
+        .install_succession_store(Arc::new(std::sync::RwLock::new(SuccessionStore::poisoned(
+            "corrupt".into(),
+        ))));
+    assert_eq!(
+        fix.trust
+            .try_owner_certificate(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        NonblockingEval::Done(OwnerCertificate::Invalid)
+    );
+    assert!(
+        !fix.trust
+            .is_owner_trusted(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+}

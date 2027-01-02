@@ -6,6 +6,8 @@
 //! Extracted verbatim from `src/server/mod.rs` as part of the #125 / WS1.4
 //! server decomposition. The router registrations stay in the parent module.
 
+mod authority_key_resend;
+pub(in crate::server) use authority_key_resend::AuthorityKeyResendLimiter;
 mod base_roster_fetch;
 pub(in crate::server) use base_roster_fetch::{BaseRosterChunkAssembly, BaseRosterWaiter};
 mod control_blob;
@@ -3182,17 +3184,22 @@ async fn stage_no_eligible_admin_notice_for_withheld_join(
     .await;
 }
 
-/// A08 (amendment of 10 Dec 2026): the answer to a self-delivered
-/// `MemberJoined` from a member already Active on a TreeKEM group. The
-/// roster does not change. A joiner the serving guard refuses gets nothing
-/// (no oracle), and so does a joiner whose Welcome already completed. A
-/// live Welcome inside the retained epoch window is served again over the
-/// join-artifact rule ([`JoinArtifactDelivery::PinnedThenAdmittedInbox`])
-/// through the Welcome fetch admission; a staged join result is served on
-/// the joiner's own poll. With neither, a joiner that advertises
-/// `join_pending_notice_v1` gets a notice with cause
-/// [`JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED`], staged under the
-/// stable group id its fetch names; any other joiner gets nothing.
+/// A08 (amendment of 10 Dec 2026, amended 1 Jan 2027 for #3000): the answer
+/// to a self-delivered `MemberJoined` from a member already Active on a
+/// TreeKEM group. The roster does not change. A joiner the serving guard
+/// refuses gets nothing (no oracle). When the Welcome already completed, a
+/// default-configured daemon (`[groups] treekem_authority_key_resend = false`)
+/// also sends nothing; when opt-in `treekem_authority_key_resend = true`, an
+/// active authority holding the group's TreeKEM ratchet routes the replay
+/// through the bounded, rate-limited `authority_key_resend` path while keeping
+/// `complete_sent` set. A live uncompleted Welcome inside the retained epoch
+/// window is served again over the join-artifact rule
+/// ([`JoinArtifactDelivery::PinnedThenAdmittedInbox`]) through the Welcome
+/// fetch admission; a staged join result is served on the joiner's own poll.
+/// With neither, a joiner that advertises `join_pending_notice_v1` gets a
+/// notice with cause [`JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED`],
+/// staged under the stable group id its fetch names; any other joiner gets
+/// nothing.
 async fn answer_active_member_joined_replay(
     state: &Arc<AppState>,
     group_key: &str,
@@ -3215,6 +3222,11 @@ async fn answer_active_member_joined_replay(
         info.stable_group_id(),
         info.mls_group_id.as_str(),
     ];
+    enum StagedWelcomeLookup {
+        Completed,
+        Ready(String, String),
+        None,
+    }
     let staged_welcome = {
         let welcomes = state.pending_welcomes.read().await;
         let live: Vec<_> = welcomes
@@ -3226,39 +3238,64 @@ async fn answer_active_member_joined_replay(
             })
             .collect();
         if live.iter().any(|(_, pending)| pending.complete_sent) {
-            return;
-        }
-        live.into_iter()
+            StagedWelcomeLookup::Completed
+        } else if let Some((id, group)) = live
+            .into_iter()
             .filter(|(_, pending)| !welcome_epoch_is_stale(pending.epoch, info.secret_epoch))
             .max_by_key(|(_, pending)| pending.created_at)
             .map(|(id, pending)| (id.clone(), pending.group_id.clone()))
+        {
+            StagedWelcomeLookup::Ready(id, group)
+        } else {
+            StagedWelcomeLookup::None
+        }
     };
-    if let Some((welcome_id, welcome_group)) = staged_welcome {
-        let streaming = state
-            .pending_welcome_streams
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|streams| streams.contains_key(&welcome_id));
-        if streaming {
+    match staged_welcome {
+        StagedWelcomeLookup::Completed => {
+            if state.groups_config.treekem_authority_key_resend {
+                let _ = authority_key_resend::try_resend_on_active_replay_locked(
+                    state,
+                    group_key,
+                    member_agent_id,
+                )
+                .await;
+            }
             return;
         }
-        let Ok(ticket) = state
-            .welcome_fetch_admission
-            .try_admit(&welcome_id, &welcome_group)
-        else {
+        StagedWelcomeLookup::Ready(welcome_id, welcome_group) => {
+            let streaming = state
+                .pending_welcome_streams
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|streams| streams.contains_key(&welcome_id));
+            if streaming {
+                return;
+            }
+            let Ok(ticket) = state
+                .welcome_fetch_admission
+                .try_admit(&welcome_id, &welcome_group)
+            else {
+                return;
+            };
+            let task_state = Arc::clone(state);
+            state.spawn_detached(async move {
+                let _ticket = ticket;
+                let _ = tokio::time::timeout(
+                    WELCOME_FETCH_HANDLER_TIMEOUT,
+                    handle_welcome_fetch_request(
+                        &task_state,
+                        &member,
+                        welcome_group,
+                        welcome_id,
+                        None,
+                    ),
+                )
+                .await;
+            });
             return;
-        };
-        let task_state = Arc::clone(state);
-        state.spawn_detached(async move {
-            let _ticket = ticket;
-            let _ = tokio::time::timeout(
-                WELCOME_FETCH_HANDLER_TIMEOUT,
-                handle_welcome_fetch_request(&task_state, &member, welcome_group, welcome_id, None),
-            )
-            .await;
-        });
-        return;
+        }
+        StagedWelcomeLookup::None => {}
     }
     {
         let results = state.pending_join_results.read().await;
@@ -22381,7 +22418,8 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         .map(|agent| revoked.is_agent_revoked(&agent))
                         .unwrap_or(true)
                 };
-                if x0x::groups::owner_cert::verify_cert_against_owner(
+                if verify_owner_cert_with_state_succession(
+                    state,
                     owner,
                     &agent_id,
                     &cert,
@@ -26105,12 +26143,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     bincode::deserialize::<x0x::identity::AgentCertificate>(&bytes).ok()
                 })
             });
-            let owner_certified_admission = match owner_certified_admission_check(
+            let owner_certified_admission = match Box::pin(owner_certified_admission_check(
                 state,
                 &info,
                 &member_agent_id,
                 inline_joiner_certificate.as_ref(),
-            )
+            ))
             .await
             {
                 Ok(cert) => cert,
@@ -27231,8 +27269,13 @@ pub(in crate::server) async fn create_named_group(
         if let Some(owner) = explicit.admission.owner_certified_user_id() {
             let local_hex = hex::encode(state.agent.agent_id().as_bytes());
             let evidence = super::home::owner_chain_evidence(state.as_ref(), &[&local_hex]).await;
-            if x0x::groups::owner_cert::verify_owner_certified_member(owner, &local_hex, &evidence)
-                .is_err()
+            if verify_owner_certified_member_with_state_succession(
+                state.as_ref(),
+                owner,
+                &local_hex,
+                &evidence,
+            )
+            .is_err()
             {
                 return forbidden(
                     "cannot create an OwnerCertified group: this agent's certificate does \
@@ -33290,9 +33333,12 @@ pub(super) async fn join_group_via_invite_inner(
     if let Some(owner) = invite_owner_id {
         let joiner_hex = hex::encode(state.agent.agent_id().as_bytes());
         let evidence = owner_cert_evidence_for(&state, &[&joiner_hex]).await;
-        if let Err(failure) =
-            x0x::groups::owner_cert::verify_owner_certified_member(&owner, &joiner_hex, &evidence)
-        {
+        if let Err(failure) = verify_owner_certified_member_with_state_succession(
+            &state,
+            &owner,
+            &joiner_hex,
+            &evidence,
+        ) {
             return forbidden(format!(
                 "invite requires an agent certificate chaining to the group owner ({failure})"
             ));
@@ -43443,14 +43489,58 @@ async fn owner_certified_admission_check(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        return x0x::groups::owner_cert::verify_cert_against_owner(
-            &owner, member_hex, cert, revoked, now_unix,
+        return verify_owner_cert_with_state_succession(
+            state, &owner, member_hex, cert, revoked, now_unix,
         )
         .map(|()| Some(cert.clone()));
     }
     let evidence = owner_cert_evidence_for(state, &[member_hex]).await;
-    x0x::groups::owner_cert::verify_owner_certified_member(&owner, member_hex, &evidence)
+    verify_owner_certified_member_with_state_succession(state, &owner, member_hex, &evidence)
         .map(|()| evidence.cert_for(member_hex).cloned())
+}
+
+fn verify_owner_cert_with_state_succession(
+    state: &AppState,
+    owner: &x0x::identity::UserId,
+    member_hex: &str,
+    cert: &x0x::identity::AgentCertificate,
+    revoked: bool,
+    now_unix: u64,
+) -> Result<(), x0x::groups::owner_cert::OwnerCertFailure> {
+    let succession_allowed = {
+        let guard = state
+            .succession
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.is_owner_cert_allowed(owner, cert)
+    };
+    x0x::groups::owner_cert::verify_cert_against_owner(owner, member_hex, cert, revoked, now_unix)?;
+    if !succession_allowed {
+        return Err(x0x::groups::owner_cert::OwnerCertFailure::OwnerRetiredOrRevoked);
+    }
+    Ok(())
+}
+
+fn verify_owner_certified_member_with_state_succession(
+    state: &AppState,
+    owner: &x0x::identity::UserId,
+    member_hex: &str,
+    evidence: &x0x::groups::owner_cert::OwnerCertEvidence,
+) -> Result<(), x0x::groups::owner_cert::OwnerCertFailure> {
+    if evidence.is_revoked(member_hex) {
+        return Err(x0x::groups::owner_cert::OwnerCertFailure::Revoked);
+    }
+    let cert = evidence
+        .cert_for(member_hex)
+        .ok_or(x0x::groups::owner_cert::OwnerCertFailure::NoCertificate)?;
+    verify_owner_cert_with_state_succession(
+        state,
+        owner,
+        member_hex,
+        cert,
+        false,
+        evidence.now_unix(),
+    )
 }
 
 /// #447: a `MemberJoined` rejected ONLY because the joiner's OwnerCertified
@@ -67312,7 +67402,7 @@ pub(in crate::server) mod tests {
                 Err(err) => x0x::succession::SuccessionStore::poisoned(err.to_string()),
             },
         ));
-        agent.install_succession_store(Arc::clone(&succession));
+        agent.install_succession_store_with_path(Arc::clone(&succession), succession_path.clone());
         let disclosure_store = Arc::new(
             x0x::disclosure::DisclosureStore::open(
                 data_dir.join(x0x::disclosure::DISCLOSURE_POLICY_FILE),
@@ -67430,6 +67520,7 @@ pub(in crate::server) mod tests {
             pending_head_attestations: StdMutex::new(HashMap::new()),
             pending_join_result_processing: StdMutex::new(HashMap::new()),
             pending_welcomes: RwLock::new(HashMap::new()),
+            authority_key_resend: StdMutex::new(AuthorityKeyResendLimiter::new()),
             pending_welcome_receives: RwLock::new(HashMap::new()),
             pending_welcome_waiters: RwLock::new(HashMap::new()),
             pending_welcome_acks: RwLock::new(HashMap::new()),

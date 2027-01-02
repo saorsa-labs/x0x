@@ -2045,7 +2045,7 @@ async fn serve_with_options_inner(
             }
         },
     ));
-    agent.install_succession_store(Arc::clone(&succession));
+    agent.install_succession_store_with_path(Arc::clone(&succession), succession_path.clone());
     let disclosure_store = Arc::new(
         x0x::disclosure::DisclosureStore::open(
             config
@@ -2136,6 +2136,7 @@ async fn serve_with_options_inner(
         rejoin: routes::named_groups::RejoinRuntime::new(&config.data_dir),
         expected_join_result_inviters: StdMutex::new(HashMap::new()),
         pending_welcomes: RwLock::new(HashMap::new()),
+        authority_key_resend: StdMutex::new(routes::named_groups::AuthorityKeyResendLimiter::new()),
         pending_welcome_receives: RwLock::new(HashMap::new()),
         pending_welcome_waiters: RwLock::new(HashMap::new()),
         pending_welcome_acks: RwLock::new(HashMap::new()),

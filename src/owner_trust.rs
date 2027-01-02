@@ -140,6 +140,7 @@ pub struct OwnerTrust {
     devices: Arc<std::sync::RwLock<Option<Arc<OwnerSyncStore>>>>,
     succession:
         Arc<std::sync::RwLock<Option<Arc<std::sync::RwLock<crate::succession::SuccessionStore>>>>>,
+    succession_path: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     /// The agent's authenticated agent→machine bindings (#890). The default
     /// is an empty cache, which owner-trusts nothing.
     bindings: AuthenticatedMachineBindings,
@@ -165,6 +166,7 @@ impl Default for OwnerTrust {
             evidence: Default::default(),
             devices: Arc::new(std::sync::RwLock::new(None)),
             succession: Arc::new(std::sync::RwLock::new(None)),
+            succession_path: Arc::new(std::sync::RwLock::new(None)),
             bindings: AuthenticatedMachineBindings::default(),
             announced: Arc::new(std::sync::RwLock::new(None)),
             grants: Arc::new(std::sync::RwLock::new(None)),
@@ -206,6 +208,7 @@ impl OwnerTrust {
             evidence: Default::default(),
             devices: Arc::new(std::sync::RwLock::new(None)),
             succession: Arc::new(std::sync::RwLock::new(None)),
+            succession_path: Arc::new(std::sync::RwLock::new(None)),
             bindings,
             announced: Arc::new(std::sync::RwLock::new(None)),
             grants: Arc::new(std::sync::RwLock::new(None)),
@@ -246,8 +249,14 @@ impl OwnerTrust {
         let local_agent = cert.agent_id().ok()?;
         let local_revoked =
             revoked.revocation_resync_required() || revoked.is_agent_revoked(&local_agent);
-        certificate_chains_to_owner(&owner, &local_agent, &cert, local_revoked, now_secs)
-            .then_some(owner)
+        self.certificate_chains_to_owner_checked(
+            &owner,
+            &local_agent,
+            &cert,
+            local_revoked,
+            now_secs,
+        )
+        .then_some(owner)
     }
 
     /// The shared authenticated-binding cache backing this owner-trust view.
@@ -792,6 +801,21 @@ impl OwnerTrust {
         *slot = Some(store);
     }
 
+    /// Install the shared user-key succession store together with its durable
+    /// file path so inbound `x0x.revocation.v4` gossip persists atomically.
+    pub fn install_succession_store_with_path(
+        &self,
+        store: Arc<std::sync::RwLock<crate::succession::SuccessionStore>>,
+        path: std::path::PathBuf,
+    ) {
+        self.install_succession_store(store);
+        let mut path_slot = self
+            .succession_path
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *path_slot = Some(path);
+    }
+
     pub(crate) fn succession_store(
         &self,
     ) -> Option<Arc<std::sync::RwLock<crate::succession::SuccessionStore>>> {
@@ -799,6 +823,82 @@ impl OwnerTrust {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn succession_path(&self) -> Option<std::path::PathBuf> {
+        self.succession_path
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether this node tracks `user_id` outside `SuccessionStore`: as the
+    /// local owner (keypair or installed local owner cert) or as an active
+    /// `Allowed`/`Blocked` entry in [`OwnerSyncStore::user_trust_index`].
+    pub(crate) async fn tracks_user_for_succession(&self, user_id: &UserId) -> bool {
+        if self.local_owner == Some(*user_id) {
+            return true;
+        }
+        let cert_owner = self
+            .local_owner_cert
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|c| c.user_id().ok()));
+        if cert_owner == Some(*user_id) {
+            return true;
+        }
+        if let Some(devices) = self.device_store() {
+            let index = devices.user_trust_index().await;
+            if matches!(
+                index.get(&user_id.0),
+                Some(
+                    crate::user_trust::UserTrustState::Allowed { .. }
+                        | crate::user_trust::UserTrustState::Blocked { .. }
+                )
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn owner_cert_allowed_by_succession(&self, owner: &UserId, cert: &AgentCertificate) -> bool {
+        let slot = self
+            .succession
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(store) = slot.as_ref() else {
+            return true;
+        };
+        let guard = store
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.is_owner_cert_allowed(owner, cert)
+    }
+
+    fn certificate_chains_to_owner_checked(
+        &self,
+        owner: &UserId,
+        agent_id: &AgentId,
+        cert: &AgentCertificate,
+        revoked: bool,
+        now_unix: u64,
+    ) -> bool {
+        match cert.user_id() {
+            Ok(cert_user) if cert_user == *owner => {}
+            _ => return false,
+        }
+        if !self.owner_cert_allowed_by_succession(owner, cert) {
+            return false;
+        }
+        crate::groups::owner_cert::verify_cert_against_owner(
+            owner,
+            &hex::encode(agent_id.as_bytes()),
+            cert,
+            revoked,
+            now_unix,
+        )
+        .is_ok()
     }
 
     /// Whether the transport-authenticated `machine_id` is in this device's
@@ -1021,7 +1121,13 @@ impl OwnerTrust {
                 || revoked.is_machine_revoked(machine_id)
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
-        if !certificate_chains_to_owner(&owner, agent_id, &cert, revoked, self.now_unix_secs()) {
+        if !self.certificate_chains_to_owner_checked(
+            &owner,
+            agent_id,
+            &cert,
+            revoked,
+            self.now_unix_secs(),
+        ) {
             return false;
         }
         devices.is_enrolled(machine_id, &owner).await
@@ -1104,7 +1210,7 @@ impl OwnerTrust {
         let Some(cert) = cert else {
             return false;
         };
-        certificate_chains_to_owner(&owner, agent_id, &cert, false, now_secs)
+        self.certificate_chains_to_owner_checked(&owner, agent_id, &cert, false, now_secs)
     }
 
     /// Evaluate whether `(agent_id, machine_id)` is a same-owner peer for DM
@@ -1195,9 +1301,9 @@ impl OwnerTrust {
                 || revoked.is_machine_revoked(machine_id)
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
-        NonblockingEval::Done(certificate_chains_to_owner(
-            &owner, agent_id, &cert, revoked, now_secs,
-        ))
+        NonblockingEval::Done(
+            self.certificate_chains_to_owner_checked(&owner, agent_id, &cert, revoked, now_secs),
+        )
     }
 
     /// The machine that an authority store names for `agent_id`: its
@@ -1400,7 +1506,8 @@ impl OwnerTrust {
                 || revoked.is_machine_revoked(machine_id)
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
-        if certificate_chains_to_owner(&cert_user, agent_id, &cert, revoked, now_secs) {
+        if self.certificate_chains_to_owner_checked(&cert_user, agent_id, &cert, revoked, now_secs)
+        {
             NonblockingEval::Done(OwnerCertificate::Valid(cert_user))
         } else {
             NonblockingEval::Done(OwnerCertificate::Invalid)
@@ -1786,7 +1893,13 @@ impl OwnerTrust {
                 || revoked.is_machine_revoked(machine_id)
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
-        if !certificate_chains_to_owner(&owner, agent_id, &cert, revoked, self.now_unix_secs()) {
+        if !self.certificate_chains_to_owner_checked(
+            &owner,
+            agent_id,
+            &cert,
+            revoked,
+            self.now_unix_secs(),
+        ) {
             return NonblockingEval::Done(false);
         }
         NonblockingEval::Done(devices.is_enrolled(machine_id, &owner).await)
@@ -1840,7 +1953,7 @@ impl OwnerTrust {
                 .and_then(|entry| entry.agent_certificate.clone())
         };
         if let Some(ref cert) = cached_cert {
-            if !certificate_chains_to_owner(&owner, agent_id, cert, false, now_secs) {
+            if !self.certificate_chains_to_owner_checked(&owner, agent_id, cert, false, now_secs) {
                 return OwnMachineOutcome::DefiniteNegative;
             }
         }
@@ -1903,7 +2016,7 @@ impl OwnerTrust {
                 || revoked.is_machine_revoked(machine_id)
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
-        if !certificate_chains_to_owner(&owner, agent_id, &cert, revoked, now_secs) {
+        if !self.certificate_chains_to_owner_checked(&owner, agent_id, &cert, revoked, now_secs) {
             return OwnMachineOutcome::DefiniteNegative;
         }
         OwnMachineOutcome::Trusted {
@@ -2118,9 +2231,33 @@ pub fn certificate_chains_to_owner(
     revoked: bool,
     now_unix: u64,
 ) -> bool {
+    certificate_chains_to_owner_with_succession(owner, agent_id, cert, revoked, now_unix, None)
+}
+
+/// Like [`certificate_chains_to_owner`], also enforcing the `#2750` owner-key
+/// succession grace rule when `succession` is provided.
+///
+/// Zero-allocation fast path when `succession` is `None` or its user ledger is
+/// empty and healthy. Certificates issued at or after the owner key's cutoff,
+/// with a missing cutoff, or against a poisoned store are rejected before
+/// running ML-DSA signature verification.
+#[must_use]
+pub fn certificate_chains_to_owner_with_succession(
+    owner: &UserId,
+    agent_id: &AgentId,
+    cert: &AgentCertificate,
+    revoked: bool,
+    now_unix: u64,
+    succession: Option<&crate::succession::SuccessionStore>,
+) -> bool {
     match cert.user_id() {
         Ok(cert_user) if cert_user == *owner => {}
         _ => return false,
+    }
+    if let Some(store) = succession {
+        if !store.is_owner_cert_allowed(owner, cert) {
+            return false;
+        }
     }
     crate::groups::owner_cert::verify_cert_against_owner(
         owner,
@@ -2158,6 +2295,17 @@ impl crate::Agent {
         store: Arc<std::sync::RwLock<crate::succession::SuccessionStore>>,
     ) {
         self.owner_trust.install_succession_store(store);
+    }
+
+    /// Install the shared user-key succession store and its on-disk path so
+    /// inbound `x0x.revocation.v4` gossip persists atomically.
+    pub fn install_succession_store_with_path(
+        &self,
+        store: Arc<std::sync::RwLock<crate::succession::SuccessionStore>>,
+        path: std::path::PathBuf,
+    ) {
+        self.owner_trust
+            .install_succession_store_with_path(store, path);
     }
 
     /// Whether `(agent_id, machine_id)` is owner-trusted (ADR-0070 §1). See

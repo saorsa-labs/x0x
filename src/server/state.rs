@@ -32,11 +32,12 @@ use super::routes::named_groups::{
 };
 use super::routes::public_group_bootstrap_outbox::PublicGroupBootstrapObligation;
 use super::routes::{
-    ExpectedJoinResultInviter, FileChunkAckSlot, JoinRefusalSignLimiter, LastJoinOutcome,
-    ListenerRegistration, NamedGroupMetadataEvent, ParkedRoleUpdate, PendingCausalApproval,
-    PendingChunkAckQueue, PendingJoinAttempt, PendingJoinRefusal, PendingJoinResult,
-    PendingTreeKemMetadataEvent, PendingWelcome, PendingWelcomeReceive, PredecessorRelayObligation,
-    RestSubscription, SelfPublishedReleaseManifests, WelcomeFetchWaiter,
+    AuthorityKeyResendLimiter, ExpectedJoinResultInviter, FileChunkAckSlot, JoinRefusalSignLimiter,
+    LastJoinOutcome, ListenerRegistration, NamedGroupMetadataEvent, ParkedRoleUpdate,
+    PendingCausalApproval, PendingChunkAckQueue, PendingJoinAttempt, PendingJoinRefusal,
+    PendingJoinResult, PendingTreeKemMetadataEvent, PendingWelcome, PendingWelcomeReceive,
+    PredecessorRelayObligation, RestSubscription, SelfPublishedReleaseManifests,
+    WelcomeFetchWaiter,
 };
 use super::sse::SseEvent;
 use super::ws::{SharedTopicState, WsOutboundStats, WsSession};
@@ -1086,12 +1087,18 @@ pub struct DaemonGroupsConfig {
     /// moment capability is recorded — a fleet brick, not an enforcement).
     #[serde(default = "default_mandate_grace_days")]
     pub mandate_grace_days: u64,
+    /// Opt-in authority key resend for active keyless TreeKEM seats (#3000).
+    /// Defaults to `false` (OFF) so existing wire and resend behaviour stays
+    /// untouched unless explicitly enabled under `[groups]`.
+    #[serde(default)]
+    pub treekem_authority_key_resend: bool,
 }
 
 impl Default for DaemonGroupsConfig {
     fn default() -> Self {
         Self {
             mandate_grace_days: default_mandate_grace_days(),
+            treekem_authority_key_resend: false,
         }
     }
 }
@@ -1922,6 +1929,8 @@ pub(super) struct AppState {
     pub(super) expected_join_result_inviters: StdMutex<HashMap<String, ExpectedJoinResultInviter>>,
     /// TreeKEM Welcome blobs staged by an anchor for pull-based delivery.
     pub(super) pending_welcomes: RwLock<HashMap<String, PendingWelcome>>,
+    /// Bounded per-seat/per-group rate limiter for opt-in authority key resend (#3000).
+    pub(super) authority_key_resend: StdMutex<AuthorityKeyResendLimiter>,
     /// In-progress pulled TreeKEM Welcome blob receives, keyed by blake3 id.
     pub(super) pending_welcome_receives: RwLock<HashMap<String, PendingWelcomeReceive>>,
     /// Waiters blocked on a Welcome blob receive completing.
@@ -2976,6 +2985,7 @@ mod tests {
         // must refuse to start on it.
         let default = DaemonGroupsConfig::default();
         assert_eq!(default.mandate_grace_days, 60);
+        assert!(!default.treekem_authority_key_resend);
         assert!(default.validate().is_ok());
 
         let zero: DaemonGroupsConfig = toml::from_str("mandate_grace_days = 0\n").expect("parses");
@@ -2991,9 +3001,13 @@ mod tests {
         // present section → the operator's value verbatim.
         let daemon: DaemonConfig = toml::from_str("").expect("empty config");
         assert_eq!(daemon.groups.mandate_grace_days, 60);
-        let daemon: DaemonConfig =
-            toml::from_str("[groups]\nmandate_grace_days = 5\n").expect("section parses");
+        assert!(!daemon.groups.treekem_authority_key_resend);
+        let daemon: DaemonConfig = toml::from_str(
+            "[groups]\nmandate_grace_days = 5\ntreekem_authority_key_resend = true\n",
+        )
+        .expect("section parses");
         assert_eq!(daemon.groups.mandate_grace_days, 5);
+        assert!(daemon.groups.treekem_authority_key_resend);
     }
 
     #[test]

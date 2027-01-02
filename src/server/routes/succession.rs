@@ -18,7 +18,7 @@ use x0x_identity::user_key_link::{
 use super::super::rider_auth::ActorContext;
 use super::super::state::{unix_now_ms, AppState};
 use super::super::{api_error, bad_request};
-use crate::succession::SuccessionError;
+use crate::succession::{SuccessionError, SuccessionWireRecord};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +130,27 @@ fn map_succession_error(err: SuccessionError) -> (StatusCode, Json<serde_json::V
     }
 }
 
+async fn publish_v4_best_effort(agent: &crate::Agent, record: &SuccessionWireRecord) -> bool {
+    let bytes = match record.encode() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(%err, "failed to encode x0x.revocation.v4 record for gossip publish");
+            return false;
+        }
+    };
+    match agent.publish(crate::REVOCATION_V4_TOPIC, bytes).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                topic = crate::REVOCATION_V4_TOPIC,
+                "best-effort gossip publish failed after durable local persist"
+            );
+            false
+        }
+    }
+}
+
 /// `POST /identity/user-key/commitment` (durable owner).
 pub(in crate::server) async fn user_key_commitment(
     State(state): State<Arc<AppState>>,
@@ -154,15 +175,28 @@ pub(in crate::server) async fn user_key_commitment(
         Ok(c) => c,
         Err(e) => return bad_request(format!("failed to issue commitment: {e}")),
     };
-    let accepted = {
+    let (accepted, should_publish) = {
         let mut store = state
             .succession
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before_events = store.persisted_event_count();
         match store.record_commitment(&state.succession_path, commitment.clone()) {
-            Ok(accepted) => accepted,
+            Ok(accepted) => (
+                accepted,
+                accepted || store.persisted_event_count() > before_events,
+            ),
             Err(e) => return map_succession_error(e),
         }
+    };
+    let published = if should_publish {
+        publish_v4_best_effort(
+            &state.agent,
+            &SuccessionWireRecord::NextKeyCommitment(commitment.clone()),
+        )
+        .await
+    } else {
+        false
     };
     (
         StatusCode::OK,
@@ -171,6 +205,7 @@ pub(in crate::server) async fn user_key_commitment(
                 ok: true,
                 data: serde_json::json!({
                     "accepted": accepted,
+                    "published": published,
                     "user_id": hex::encode(user_kp.user_id().0),
                     "commitment_hash": hex::encode(commitment.commitment_hash()),
                     "commitment": commitment,
@@ -191,15 +226,24 @@ pub(in crate::server) async fn user_key_rotate(
         return err;
     }
     let accepted_at_ms = unix_now_ms();
-    let accepted = {
+    let (accepted, should_publish) = {
         let mut store = state
             .succession
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match store.record_link(&state.succession_path, req.link, accepted_at_ms) {
-            Ok(accepted) => accepted,
+        let before_events = store.persisted_event_count();
+        match store.record_link(&state.succession_path, req.link.clone(), accepted_at_ms) {
+            Ok(accepted) => (
+                accepted,
+                accepted || store.persisted_event_count() > before_events,
+            ),
             Err(e) => return map_succession_error(e),
         }
+    };
+    let published = if should_publish {
+        publish_v4_best_effort(&state.agent, &SuccessionWireRecord::UserKeyLink(req.link)).await
+    } else {
+        false
     };
     (
         StatusCode::OK,
@@ -208,6 +252,7 @@ pub(in crate::server) async fn user_key_rotate(
             "data": {
                 "accepted": accepted,
                 "accepted_at_ms": accepted_at_ms,
+                "published": published,
             }
         })),
     )
@@ -223,15 +268,28 @@ pub(in crate::server) async fn user_key_recover(
         return err;
     }
     let accepted_at_ms = unix_now_ms();
-    let accepted = {
+    let (accepted, should_publish) = {
         let mut store = state
             .succession
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match store.record_recovery(&state.succession_path, req.recovery, accepted_at_ms) {
-            Ok(accepted) => accepted,
+        let before_events = store.persisted_event_count();
+        match store.record_recovery(&state.succession_path, req.recovery.clone(), accepted_at_ms) {
+            Ok(accepted) => (
+                accepted,
+                accepted || store.persisted_event_count() > before_events,
+            ),
             Err(e) => return map_succession_error(e),
         }
+    };
+    let published = if should_publish {
+        publish_v4_best_effort(
+            &state.agent,
+            &SuccessionWireRecord::UserKeyRecovery(req.recovery),
+        )
+        .await
+    } else {
+        false
     };
     (
         StatusCode::OK,
@@ -240,6 +298,7 @@ pub(in crate::server) async fn user_key_recover(
             "data": {
                 "accepted": accepted,
                 "accepted_at_ms": accepted_at_ms,
+                "published": published,
             }
         })),
     )
@@ -299,19 +358,29 @@ pub(in crate::server) async fn user_key_revoke(
         }
     };
     let accepted_at_ms = unix_now_ms();
-    let mut store = state
-        .succession
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Err(e) = store.record_revocation(&state.succession_path, revocation, accepted_at_ms) {
-        return map_succession_error(e);
+    {
+        let mut store = state
+            .succession
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) =
+            store.record_revocation(&state.succession_path, revocation.clone(), accepted_at_ms)
+        {
+            return map_succession_error(e);
+        }
     }
+    let published = publish_v4_best_effort(
+        &state.agent,
+        &SuccessionWireRecord::UserKeyRevocation(revocation),
+    )
+    .await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
             "data": {
                 "revoked": true,
+                "published": published,
                 "revocation_b64": BASE64.encode(&revocation_bytes),
             }
         })),
@@ -369,7 +438,7 @@ pub(in crate::server) async fn owner_agent_succeed(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match store.record_agent_succession(
             &state.succession_path,
-            req.succession,
+            req.succession.clone(),
             &req.agent_cert,
             now_ms,
         ) {
@@ -377,12 +446,25 @@ pub(in crate::server) async fn owner_agent_succeed(
             Err(e) => return map_succession_error(e),
         }
     };
+    let published = if accepted {
+        publish_v4_best_effort(
+            &state.agent,
+            &SuccessionWireRecord::AgentSuccession {
+                succession: req.succession,
+                owner_cert: req.agent_cert,
+            },
+        )
+        .await
+    } else {
+        false
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
             "data": {
                 "accepted": accepted,
+                "published": published,
             }
         })),
     )
@@ -462,6 +544,7 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["data"]["accepted"], true);
+            assert!(body["data"]["published"].is_boolean());
             let (status, lin) = response_json(
                 user_lineage(
                     State(Arc::clone(&state)),
@@ -531,6 +614,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["accepted"], true);
+        assert!(body["data"]["published"].is_boolean());
 
         let accepted_at = body["data"]["accepted_at_ms"].as_u64().unwrap();
         let store = state
@@ -568,6 +652,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["accepted"], true);
+        assert!(body["data"]["published"].is_boolean());
     }
 
     #[tokio::test]
@@ -593,6 +678,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["revoked"], true);
+        assert!(body["data"]["published"].is_boolean());
         assert!(body["data"]["revocation_b64"].as_str().is_some());
         assert!(state
             .succession
@@ -626,6 +712,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["accepted"], true);
+        assert!(body["data"]["published"].is_boolean());
 
         let (status, lin) = response_json(
             agent_lineage(State(state), Path(hex::encode(a1.agent_id().as_bytes()))).await,
