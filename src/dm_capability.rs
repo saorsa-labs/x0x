@@ -1044,6 +1044,27 @@ impl CapabilityStore {
             })
     }
 
+    /// [`Self::peer_has_verified_capability`], and `machine` signed that advert.
+    pub(crate) fn machine_has_verified_capability(
+        &self,
+        recipient: &AgentId,
+        machine: MachineId,
+        bit: u64,
+    ) -> bool {
+        self.inner.lock().is_ok_and(|inner| {
+            inner
+                .adverts
+                .get(recipient.as_bytes())
+                .is_some_and(|entry| {
+                    entry.verified_advert
+                        && machine.0 != [0; 32]
+                        && entry.machine_id == machine.0
+                        && Instant::now() <= entry.expires_at
+                        && entry.capabilities.application_registry.supports(bit)
+                })
+        })
+    }
+
     /// [`Self::require_payload_capability`] at an explicit instant.
     pub(crate) fn require_payload_capability_at(
         &self,

@@ -16758,6 +16758,7 @@ impl Agent {
                     // `Replaced` for that machine_id rather than serving out
                     // the full backoff window.
                     let lifecycle_hint = self.dm_lifecycle_hint(to).await;
+                    let direct_durable = self.direct_durable_route(to, cap_machine, &config).await;
                     self.pin_show_machine(to, bound_machine, &mut cap_machine)?;
                     let peer_max_envelope_bytes = self
                         .capability_store
@@ -16784,6 +16785,7 @@ impl Agent {
                             peer_rtt_ms: rtt_hint_ms,
                             diagnostics: Some(&self.direct_messaging),
                         },
+                        direct_durable,
                     )
                     .await
                 }
@@ -18922,6 +18924,55 @@ impl Agent {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The direct stream a durable send may offer its envelope on, or `None`
+    /// for gossip only.
+    ///
+    /// `machine` is the machine the envelope is pinned to. It must have signed
+    /// the current verified advert that carries the bit, and must be connected
+    /// now; this never dials. Without the recipient's agent key cached, the
+    /// direct listener could not verify the returning ACK. A `HoldBack` send
+    /// has already paid the upload cap for its gossip publish.
+    async fn direct_durable_route(
+        &self,
+        to: &identity::AgentId,
+        machine: Option<identity::MachineId>,
+        config: &dm::DmSendConfig,
+    ) -> Option<dm_send::DirectDurableRoute> {
+        if !config.require_durable_app_ack
+            || !config.require_gossip_ack
+            || config.require_gossip
+            || config.upload_class == network::upload_cap::UploadClass::HoldBack
+        {
+            return None;
+        }
+        let machine = machine?;
+        let network = self.network.as_ref()?;
+        if !self.capability_store.machine_has_verified_capability(
+            to,
+            machine,
+            dm::CapabilityRegistry::DIRECT_DURABLE_DM_V1,
+        ) {
+            return None;
+        }
+        let ack_key_known = self
+            .identity_discovery_cache
+            .read()
+            .await
+            .get(to)
+            .is_some_and(|entry| !entry.agent_public_key.is_empty());
+        if !ack_key_known || !network.is_connected(&ant_quic::PeerId(machine.0)).await {
+            return None;
+        }
+        Some(dm_send::DirectDurableRoute {
+            transport: std::sync::Arc::new(dm_inbox::LiveDirectAckHedge {
+                network: std::sync::Arc::clone(network),
+                dm: std::sync::Arc::clone(&self.direct_messaging),
+                sender_agent_id: self.identity.agent_id(),
+            }),
+            machine,
+        })
     }
 
     /// #2187: whether the preferred raw-QUIC attempt runs. A strict or
@@ -23063,6 +23114,9 @@ impl Agent {
         // #504 (A06): this agent takes a targeted capability answer as a
         // direct frame (its direct listener ingests it).
         advertised_registry.bits |= dm::CapabilityRegistry::CAPS_UNICAST_RESPONSE_V1;
+        if self.history_handle.is_some() {
+            advertised_registry.bits |= dm::CapabilityRegistry::DIRECT_DURABLE_DM_V1;
+        }
         let signing = std::sync::Arc::new(gossip::SigningContext::from_keypair(
             self.identity.agent_keypair(),
         ));
@@ -28037,6 +28091,28 @@ impl Agent {
                                 .await;
                         }
                     }
+                    continue;
+                }
+
+                // Ahead of the raw path's trust and rate gates: the inbox
+                // pipeline runs its own, and a stranger must not pay twice.
+                // A malformed or relayed frame stops here too, so it is never
+                // shown as an opaque DM.
+                if data.starts_with(direct::DIRECT_DURABLE_DM_PREFIX) {
+                    let admission = if ingress == network::DirectIngress::Transport {
+                        dm_inbox_service.lock().await.as_ref().map(|service| {
+                            service.try_enqueue_direct_durable(sender, machine_id, &data)
+                        })
+                    } else {
+                        Some(dm_inbox::DirectDurableAdmission::Refused("relayed"))
+                    };
+                    tracing::debug!(
+                        target: "dm.trace",
+                        stage = "inbound_direct_durable",
+                        sender = %hex::encode(sender.as_bytes()),
+                        machine_id = %hex::encode(machine_id.as_bytes()),
+                        ?admission,
+                    );
                     continue;
                 }
 
@@ -53772,6 +53848,202 @@ mod tests {
         for agent in [alice, charlie, bob] {
             agent.shutdown().await;
         }
+    }
+
+    /// The full P1.9 path over a real loopback connection, and each reason a
+    /// durable send must stay on gossip.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_durable_dm_uses_the_direct_stream_only_for_a_peer_that_advertises_it() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let build = |name: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).expect("agent dir");
+            Agent::builder()
+                .with_machine_key(root.join("machine.key"))
+                .with_agent_key_path(root.join("agent.key"))
+                .with_contact_store_path(root.join("contacts.json"))
+                .with_peer_cache_disabled()
+                .with_network_config(loopback_network_config())
+                .with_history(history::HistoryConfig {
+                    db_path: Some(root.join("history.db")),
+                    ..history::HistoryConfig::daemon_default()
+                })
+                .build()
+        };
+        let alice = build("alice").await.expect("alice");
+        let bob = build("bob").await.expect("bob");
+        let kem =
+            || std::sync::Arc::new(groups::kem_envelope::AgentKemKeypair::generate().expect("kem"));
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+        alice
+            .start_dm_inbox(kem(), dm_inbox::DmInboxConfig::default())
+            .await
+            .expect("alice inbox");
+        bob.start_dm_inbox(kem(), dm_inbox::DmInboxConfig::default())
+            .await
+            .expect("bob inbox");
+
+        let now_secs = Agent::unix_timestamp_secs();
+        for (local, peer) in [(&alice, &bob), (&bob, &alice)] {
+            let addr = normalize_loopback_addr(
+                peer.network()
+                    .expect("net")
+                    .bound_addr()
+                    .await
+                    .expect("addr"),
+            );
+            local
+                .contact_store
+                .write()
+                .await
+                .set_trust(&peer.agent_id(), contacts::TrustLevel::Trusted);
+            local
+                .insert_discovered_agent_for_testing(DiscoveredAgent {
+                    self_name: None,
+                    cert_digest: None,
+                    agent_id: peer.agent_id(),
+                    machine_id: peer.machine_id(),
+                    user_id: None,
+                    addresses: vec![addr],
+                    announced_at: now_secs,
+                    last_seen: now_secs,
+                    machine_public_key: Vec::new(),
+                    nat_type: None,
+                    can_receive_direct: Some(true),
+                    is_relay: None,
+                    is_coordinator: None,
+                    reachable_via: Vec::new(),
+                    relay_candidates: Vec::new(),
+                    cert_not_after: None,
+                    agent_certificate: None,
+                    agent_public_key: peer
+                        .identity()
+                        .agent_keypair()
+                        .public_key()
+                        .as_bytes()
+                        .to_vec(),
+                })
+                .await;
+        }
+
+        let bob_caps = bob.current_dm_capabilities();
+        assert!(bob_caps
+            .application_registry
+            .supports(dm::CapabilityRegistry::DIRECT_DURABLE_DM_V1));
+        alice.insert_capability_for_testing(bob.agent_id(), bob.machine_id(), bob_caps.clone());
+        let config = dm::DmSendConfig {
+            timeout_per_attempt: std::time::Duration::from_secs(8),
+            max_retries: 0,
+            prefer_raw_quic_if_connected: false,
+            require_durable_app_ack: true,
+            ..dm::DmSendConfig::default()
+        };
+        let to = bob.agent_id();
+        let machine = Some(bob.machine_id());
+        assert!(
+            alice
+                .direct_durable_route(&to, machine, &config)
+                .await
+                .is_none(),
+            "no live connection"
+        );
+
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob addr"),
+        );
+        alice
+            .network()
+            .expect("alice net")
+            .connect_addr(bob_addr)
+            .await
+            .expect("connect");
+        assert!(alice
+            .direct_durable_route(&to, machine, &config)
+            .await
+            .is_some());
+        for (why, machine, config) in [
+            (
+                "another machine than the advert's",
+                Some(identity::MachineId([9; 32])),
+                config.clone(),
+            ),
+            (
+                "gossip was required",
+                machine,
+                dm::DmSendConfig {
+                    require_gossip: true,
+                    ..config.clone()
+                },
+            ),
+            (
+                "the send is not durable",
+                machine,
+                dm::DmSendConfig {
+                    require_durable_app_ack: false,
+                    ..config.clone()
+                },
+            ),
+        ] {
+            assert!(
+                alice
+                    .direct_durable_route(&to, machine, &config)
+                    .await
+                    .is_none(),
+                "{why}"
+            );
+        }
+
+        // Alice's own publishes on Bob's inbox topic come back to her here.
+        let mut gossip_copies = alice
+            .gossip_runtime
+            .as_ref()
+            .expect("gossip runtime")
+            .pubsub()
+            .subscribe_topic_id(
+                dm_inbox::DmInboxService::inbox_topic_name(&to),
+                dm::dm_inbox_topic(&to),
+            )
+            .await;
+        let mut bob_sub = bob.subscribe_direct();
+        let (_, ingress) = alice
+            .send_direct_with_config_with_provenance(
+                &to,
+                b"direct durable".to_vec(),
+                config.clone(),
+            )
+            .await
+            .expect("durable receipt");
+        assert_eq!(ingress, Some(dm::DmAckIngress::DirectTyped));
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), bob_sub.recv())
+            .await
+            .expect("bob receives in time")
+            .expect("sub open");
+        assert_eq!(delivered.payload, b"direct durable");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), gossip_copies.recv())
+                .await
+                .is_err(),
+            "the direct ACK made a gossip publish unnecessary"
+        );
+
+        let mut older = bob_caps;
+        older.application_registry.bits &= !dm::CapabilityRegistry::DIRECT_DURABLE_DM_V1;
+        alice.insert_capability_for_testing(to, bob.machine_id(), older);
+        assert!(
+            alice
+                .direct_durable_route(&to, machine, &config)
+                .await
+                .is_none(),
+            "the peer does not advertise the frame"
+        );
+
+        alice.shutdown().await;
+        bob.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

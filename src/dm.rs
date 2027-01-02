@@ -438,6 +438,19 @@ impl CapabilityRegistry {
     /// bit; any other recipient gets the grant as v1 or v2, without the link.
     pub const SHARE_GRANT_SUPERSEDES_V1: u64 = 1 << 33;
 
+    /// Takes a durable `DmEnvelope` as one direct frame
+    /// (`x0x-direct-durable-dm-v1\0`) and answers it with the same
+    /// post-commit v2 ACK as the gossip inbox. An older receiver would show
+    /// the frame as an opaque DM, so a sender needs this bit in the current
+    /// verified advert; the gossip inbox stays the fallback. Advertised only
+    /// by a daemon whose DM inbox runs with durable history.
+    pub const DIRECT_DURABLE_DM_V1: u64 = 1 << 34;
+
+    /// Holds an exec session for 30 s after a lease renewal. An older server
+    /// ends it after 4 s, so a client slows its renewals only for a server
+    /// whose current verified advert has this bit.
+    pub const EXEC_LONG_LEASE_V1: u64 = 1 << 35;
+
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
@@ -469,7 +482,8 @@ impl CapabilityRegistry {
                 | Self::OWNER_RECOVERY_V2
                 | Self::CRYPTO_EXCLUSION_V2
                 | Self::OWNER_RIDER_DM_V1
-                | Self::TYPING_INDICATORS_V1,
+                | Self::TYPING_INDICATORS_V1
+                | Self::EXEC_LONG_LEASE_V1,
         }
     }
 
@@ -2496,6 +2510,9 @@ pub struct CachedOutcome {
     /// policy-rejection entries do not have one.
     pub durable_binding: Option<DmDurableBindingDigest>,
     pub first_seen: Instant,
+    /// The sender has no use for an ACK of this delivery, so a replay is
+    /// dropped without one.
+    pub ack_unused: bool,
 }
 
 /// Failure to durably publish a completed v2 outcome into the replay cache.
@@ -2586,6 +2603,18 @@ impl RecentDeliveryCache {
         outcome: DmAckOutcome,
         protocol_version: u16,
     ) -> bool {
+        self.insert_entry(key, outcome, protocol_version, false)
+    }
+
+    /// [`Self::insert_for_protocol`] that also records whether a replay may
+    /// go unanswered ([`CachedOutcome::ack_unused`]).
+    pub(crate) fn insert_entry(
+        &self,
+        key: DedupeKey,
+        outcome: DmAckOutcome,
+        protocol_version: u16,
+        ack_unused: bool,
+    ) -> bool {
         let Ok(mut inner) = self.inner.lock() else {
             return true;
         };
@@ -2599,6 +2628,7 @@ impl RecentDeliveryCache {
                 protocol_version,
                 durable_binding: None,
                 first_seen: Instant::now(),
+                ack_unused,
             },
         );
         inner.order.push_back(key);
@@ -2637,6 +2667,7 @@ impl RecentDeliveryCache {
                 protocol_version,
                 durable_binding: Some(durable_binding),
                 first_seen: Instant::now(),
+                ack_unused: false,
             },
         );
         inner.order.push_back(key);
@@ -2679,6 +2710,7 @@ impl RecentDeliveryCache {
                 protocol_version,
                 durable_binding: Some(durable_binding),
                 first_seen: Instant::now(),
+                ack_unused: false,
             },
         );
         inner.order.push_back(key);

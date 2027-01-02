@@ -110,6 +110,35 @@ const DIRECT_QUIC_FRAMING_BYTES: usize = 1 + 32 + 8 + 16;
 /// 4,194,247 bytes).
 pub const MAX_DIRECT_QUIC_PAYLOAD_BYTES: usize = QUIC_STREAM_READ_LIMIT - DIRECT_QUIC_FRAMING_BYTES;
 
+/// Direct frame that carries one durable payload `DmEnvelope`, sent only to a
+/// peer whose verified advert has
+/// [`DIRECT_DURABLE_DM_V1`](crate::dm::CapabilityRegistry::DIRECT_DURABLE_DM_V1).
+///
+/// Layout: prefix, the sender's ML-DSA-65 agent public key, the envelope's
+/// wire bytes. The key travels in the frame because a receiver with no cached
+/// key for the sender could not verify the envelope signature.
+pub(crate) const DIRECT_DURABLE_DM_PREFIX: &[u8] = b"x0x-direct-durable-dm-v1\0";
+
+const AGENT_PUBLIC_KEY_BYTES: usize =
+    ant_quic::crypto::raw_public_keys::pqc::ML_DSA_65_PUBLIC_KEY_SIZE;
+
+/// `None` when `agent_public_key` is not an ML-DSA-65 key.
+pub(crate) fn encode_direct_durable_dm(
+    agent_public_key: &[u8],
+    envelope_wire: &[u8],
+) -> Option<Vec<u8>> {
+    if agent_public_key.len() != AGENT_PUBLIC_KEY_BYTES {
+        return None;
+    }
+    Some([DIRECT_DURABLE_DM_PREFIX, agent_public_key, envelope_wire].concat())
+}
+
+/// Split a direct durable frame into the claimed key and the envelope bytes.
+pub(crate) fn decode_direct_durable_dm(frame: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = frame.strip_prefix(DIRECT_DURABLE_DM_PREFIX)?;
+    (rest.len() > AGENT_PUBLIC_KEY_BYTES).then(|| rest.split_at(AGENT_PUBLIC_KEY_BYTES))
+}
+
 /// Per-subscriber direct-message buffer depth.
 ///
 /// Each `subscribe_direct()` caller gets an independent queue of this size so

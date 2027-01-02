@@ -8,7 +8,7 @@ use super::protocol::{
     decode_frame_payload, encode_frame_payload, DenialReason, ExecFrame, ExecRequestId,
     ExecRunResult, StreamKind, WarningKind,
 };
-use crate::dm::{DmError, DmSendConfig};
+use crate::dm::{CapabilityRegistry, DmError, DmSendConfig};
 use crate::dm_inbox::DmTypedPayload;
 use crate::identity::{AgentId, MachineId};
 use crate::trust::TrustDecision;
@@ -25,11 +25,13 @@ use tokio::sync::{mpsc, watch, Mutex};
 
 const EXEC_FRAME_CHANNEL: usize = 256;
 const OUTPUT_CHUNK_BYTES: usize = 16 * 1024;
-const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(2);
-// Keep below the 5s SLA; peer lifecycle events are the fast path, lease expiry is the backstop.
-const LEASE_TIMEOUT: Duration = Duration::from_secs(4);
+const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15);
+// A server without `EXEC_LONG_LEASE_V1` ends the session 4 s after a renewal.
+const SHORT_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(2);
+// Peer lifecycle events are the fast path; lease expiry is the backstop.
+const LEASE_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
-// Server-side idle guard: unlike the 4s client lease, this tracks child
+// Server-side idle guard: unlike the 30s client lease, this tracks child
 // stdout/stderr/exit progress so a renewing but stuck/silent session cannot
 // live forever if lifecycle disconnect events are missed.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -503,16 +505,23 @@ impl ExecService {
         let (lease_stop_tx, mut lease_stop_rx) = watch::channel(false);
         let lease_target = target;
         let lease_task = tokio::spawn(async move {
+            let mut renewal_failed = false;
             loop {
+                let renew_after = lease_renew_interval(
+                    lease_service.target_holds_long_lease(&lease_target),
+                    renewal_failed,
+                );
                 tokio::select! {
                     changed = lease_stop_rx.changed() => {
                         if changed.is_err() || *lease_stop_rx.borrow() {
                             break;
                         }
                     }
-                    _ = tokio::time::sleep(LEASE_RENEW_INTERVAL) => {
+                    _ = tokio::time::sleep(renew_after) => {
                         let frame = ExecFrame::LeaseRenew { request_id };
-                        if let Err(e) = lease_service.send_frame(&lease_target, &frame).await {
+                        let sent = lease_service.send_frame(&lease_target, &frame).await;
+                        renewal_failed = sent.is_err();
+                        if let Err(e) = sent {
                             tracing::debug!(request_id = %request_id, error = %e, "exec lease renewal failed");
                         }
                     }
@@ -1707,6 +1716,12 @@ impl ExecService {
         }
     }
 
+    fn target_holds_long_lease(&self, target: &AgentId) -> bool {
+        self.agent
+            .capability_store()
+            .peer_has_verified_capability(target, CapabilityRegistry::EXEC_LONG_LEASE_V1)
+    }
+
     async fn send_frame(&self, to: &AgentId, frame: &ExecFrame) -> Result<(), ExecServiceError> {
         let payload =
             encode_frame_payload(frame).map_err(|e| ExecServiceError::Protocol(e.to_string()))?;
@@ -1766,6 +1781,17 @@ impl Drop for ClientCancelGuard {
 
 fn map_dm_error(error: DmError) -> ExecServiceError {
     ExecServiceError::Transport(error.to_string())
+}
+
+/// A renewal that failed locally is retried at the short interval, because the
+/// next long one would reach the server after its 30 s lease. A renewal lost in
+/// the network is not seen here; only its second publish covers that.
+fn lease_renew_interval(target_holds_long_lease: bool, renewal_failed: bool) -> Duration {
+    if target_holds_long_lease && !renewal_failed {
+        LEASE_RENEW_INTERVAL
+    } else {
+        SHORT_LEASE_RENEW_INTERVAL
+    }
 }
 
 fn exec_frame_send_config(_frame: &ExecFrame) -> DmSendConfig {
@@ -2002,7 +2028,9 @@ mod tests {
             .handle_lease_renew(agent_id, machine_id, request_id)
             .await;
 
-        assert!(*lease_deadline.lock().await > Instant::now());
+        assert!(
+            *lease_deadline.lock().await > Instant::now() + LEASE_TIMEOUT - Duration::from_secs(5)
+        );
         assert_eq!(*last_activity.lock().await, activity_before_renew);
     }
 
@@ -2126,6 +2154,18 @@ mod tests {
         let snapshot = service.diagnostics_snapshot().await;
         assert!(snapshot.totals.cap_breaches.is_empty());
         assert!(snapshot.totals.cap_warnings.is_empty());
+    }
+
+    #[test]
+    fn renewals_slow_down_only_for_a_server_that_holds_the_long_lease() {
+        assert_eq!(lease_renew_interval(true, false), Duration::from_secs(15));
+        assert_eq!(lease_renew_interval(false, false), Duration::from_secs(2));
+        assert_eq!(lease_renew_interval(true, true), Duration::from_secs(2));
+        assert_eq!(LEASE_TIMEOUT, LEASE_RENEW_INTERVAL * 2);
+        assert!(
+            SHORT_LEASE_RENEW_INTERVAL < Duration::from_secs(4),
+            "an older server ends the session after 4 s"
+        );
     }
 
     #[tokio::test]

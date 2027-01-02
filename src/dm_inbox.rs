@@ -37,6 +37,13 @@ const DURABLE_ACK_ROUTE_TIMEOUT: Duration = Duration::from_secs(22);
 const DURABLE_ACK_QUEUE_CAPACITY: usize = 256;
 /// Bound the number of ACK jobs simultaneously holding pubsub fan-out work.
 const DURABLE_ACK_MAX_CONCURRENT: usize = 32;
+
+/// Direct durable frames waiting for ingest. At the envelope cap this holds
+/// about 18 MiB (decoded and wire copies). A full queue withholds the ACK and the sender uses gossip.
+const DIRECT_DURABLE_QUEUE_CAPACITY: usize = 32;
+/// How long an ACK to a directly connected sender may take to send before the
+/// gossip routes are used.
+const DIRECT_FIRST_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shared with the daemon's predecessor listener. A literal prefix alone is
 /// ordinary DM text until the suffix is a verified signed pubsub envelope.
 pub const GROUP_PREDECESSOR_RELAY_DM_PREFIX: &[u8] = b"X0X-GROUP-PREDECESSOR-RELAY-V1\n";
@@ -110,13 +117,17 @@ pub(crate) enum DirectAckHedgeOutcome {
     Failed,
 }
 
-/// Send the already-committed v2 ACK envelope on a live Direct/typed path.
+/// Send on a live Direct/typed path: an already-committed v2 ACK envelope, or
+/// a direct durable frame offered by the send path.
 ///
 /// Implementations must not treat a successful send as waiter completion and
 /// must not fail the durable ACK when no Direct connection exists.
 #[async_trait]
 pub(crate) trait DirectAckHedge: Send + Sync {
     async fn hedge(&self, recipient: AgentId, encoded: Bytes) -> DirectAckHedgeOutcome;
+
+    /// Send one frame to `machine` if it is connected now.
+    async fn send_to_machine(&self, machine: MachineId, frame: Bytes) -> DirectAckHedgeOutcome;
 }
 
 /// Production C5 hedge: send the same v2 ACK envelope on live Direct/typed.
@@ -132,13 +143,17 @@ impl DirectAckHedge for LiveDirectAckHedge {
         let Some(machine) = self.dm.get_machine_id(&recipient).await else {
             return DirectAckHedgeOutcome::SkippedNoDirect;
         };
+        self.send_to_machine(machine, encoded).await
+    }
+
+    async fn send_to_machine(&self, machine: MachineId, frame: Bytes) -> DirectAckHedgeOutcome {
         let peer = ant_quic::PeerId(machine.0);
         if !self.network.is_connected(&peer).await {
             return DirectAckHedgeOutcome::SkippedNoDirect;
         }
         match self
             .network
-            .send_direct(&peer, self.sender_agent_id.as_bytes(), encoded.as_ref())
+            .send_direct(&peer, self.sender_agent_id.as_bytes(), frame.as_ref())
             .await
         {
             Ok(()) => DirectAckHedgeOutcome::Sent,
@@ -2856,6 +2871,27 @@ pub struct DmInboxService {
     handles: Vec<JoinHandle<()>>,
     topic: String,
     pipeline: InboxPipeline,
+    direct_durable: mpsc::Sender<DirectDurableJob>,
+}
+
+/// One direct durable frame that passed the checks needing no signature
+/// verification.
+struct DirectDurableJob {
+    sender: AgentId,
+    sender_public_key: Vec<u8>,
+    /// The machine QUIC authenticated on the connection that carried it.
+    peer: MachineId,
+    envelope: DmEnvelope,
+    wire: Bytes,
+}
+
+/// What the direct listener did with one direct durable frame. Only `Queued`
+/// can lead to an ACK; for the others the sender falls back to gossip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectDurableAdmission {
+    Queued,
+    QueueFull,
+    Refused(&'static str),
 }
 
 /// One durable (v2) ACK envelope awaiting publication.
@@ -2867,6 +2903,9 @@ struct AckPublishJob {
     /// #1964: the DM being acknowledged arrived on the compatibility bus,
     /// so the ACK must go back there too.
     arrived_on_bus: bool,
+    /// The DM arrived on a direct stream from this machine: answer there, and
+    /// use the gossip routes only when that send fails.
+    direct_peer: Option<MachineId>,
 }
 
 #[derive(Clone)]
@@ -3034,6 +3073,7 @@ impl DmInboxService {
             Arc::clone(&dm),
             direct_hedge,
             skip_legacy_bus,
+            self_agent_id,
         );
 
         let pipeline = InboxPipeline {
@@ -3062,6 +3102,7 @@ impl DmInboxService {
             authenticated_machine_bindings,
             history,
             ack_publisher,
+            direct_peer: None,
             unattested_revocation_warn: std::sync::Arc::new(std::sync::Mutex::new(
                 UnattestedWarnLog::default(),
             )),
@@ -3087,6 +3128,12 @@ impl DmInboxService {
             ));
         }
 
+        let (direct_durable, direct_durable_rx) = mpsc::channel(DIRECT_DURABLE_QUEUE_CAPACITY);
+        handles.push(spawn_direct_durable_worker(
+            direct_durable_rx,
+            pipeline.clone(),
+        ));
+
         Ok(Self {
             // Aborting the worker drops its JoinSet, which aborts all owned
             // route publications. A graceful channel close drains them.
@@ -3096,7 +3143,20 @@ impl DmInboxService {
             },
             topic,
             pipeline,
+            direct_durable,
         })
+    }
+
+    /// Queue one direct durable frame for ingest. Never waits: the caller is
+    /// the single direct listener loop, and a history commit or a typed
+    /// handler would stall every direct message behind it.
+    pub(crate) fn try_enqueue_direct_durable(
+        &self,
+        sender: AgentId,
+        peer: MachineId,
+        frame: &[u8],
+    ) -> DirectDurableAdmission {
+        enqueue_direct_durable(&self.direct_durable, sender, peer, frame)
     }
 
     /// Ingest a Direct/typed payload if it is the same v2 ACK envelope.
@@ -3174,11 +3234,82 @@ fn spawn_subscription_loop(
     })
 }
 
+fn enqueue_direct_durable(
+    queue: &mpsc::Sender<DirectDurableJob>,
+    sender: AgentId,
+    peer: MachineId,
+    frame: &[u8],
+) -> DirectDurableAdmission {
+    let job = match admit_direct_durable(sender, peer, frame) {
+        Ok(job) => job,
+        Err(reason) => return DirectDurableAdmission::Refused(reason),
+    };
+    match queue.try_send(job) {
+        Ok(()) => DirectDurableAdmission::Queued,
+        Err(mpsc::error::TrySendError::Full(_)) => DirectDurableAdmission::QueueFull,
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            DirectDurableAdmission::Refused("inbox_stopped")
+        }
+    }
+}
+
+/// The checks a direct durable frame must pass before it takes a queue slot.
+///
+/// The frame's 32-byte sender prefix and its key are only claims here; the key
+/// must hash to the sender, and the envelope signature is verified under it
+/// later. The pipeline would fall back to a retained binding for an envelope
+/// without an attestation, so that case is refused here.
+fn admit_direct_durable(
+    sender: AgentId,
+    peer: MachineId,
+    frame: &[u8],
+) -> Result<DirectDurableJob, &'static str> {
+    let (key, wire) = crate::direct::decode_direct_durable_dm(frame).ok_or("malformed_frame")?;
+    let public_key = ant_quic::MlDsaPublicKey::from_bytes(key).map_err(|_| "malformed_key")?;
+    if AgentId::from_public_key(&public_key) != sender {
+        return Err("key_mismatch");
+    }
+    let envelope = DmEnvelope::from_wire_bytes_quiet(wire).map_err(|_| "malformed_envelope")?;
+    if !matches!(envelope.body, DmBody::Payload(_))
+        || !(DM_PROTOCOL_DURABLE_ACK..=DM_PROTOCOL_VERSION).contains(&envelope.protocol_version)
+    {
+        return Err("not_a_durable_payload");
+    }
+    if envelope.sender_agent_id != *sender.as_bytes() {
+        return Err("sender_mismatch");
+    }
+    if envelope.origin_attestation.is_none() {
+        return Err("unattested");
+    }
+    if envelope.sender_machine_id != *peer.as_bytes() {
+        return Err("machine_mismatch");
+    }
+    Ok(DirectDurableJob {
+        sender,
+        sender_public_key: key.to_vec(),
+        peer,
+        wire: Bytes::copy_from_slice(wire),
+        envelope,
+    })
+}
+
+fn spawn_direct_durable_worker(
+    mut queue: mpsc::Receiver<DirectDurableJob>,
+    mut pipeline: InboxPipeline,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(job) = queue.recv().await {
+            pipeline.ingest_direct_durable(job).await;
+        }
+    })
+}
+
 fn spawn_durable_ack_publisher(
     pubsub: Arc<PubSubManager>,
     dm: Arc<DirectMessaging>,
     direct_hedge: Option<Arc<dyn DirectAckHedge>>,
     skip_legacy_bus: bool,
+    self_agent_id: AgentId,
 ) -> (AckPublisherHandle, JoinHandle<()>) {
     let (sender, receiver) = mpsc::channel(DURABLE_ACK_QUEUE_CAPACITY);
     let worker = spawn_ack_publish_worker(receiver, move |job| {
@@ -3186,10 +3317,44 @@ fn spawn_durable_ack_publisher(
         let dm = Arc::clone(&dm);
         let direct_hedge = direct_hedge.clone();
         async move {
+            if let Some(peer) = job.direct_peer {
+                if send_ack_direct_first(&dm, direct_hedge.as_deref(), peer, &job).await {
+                    return;
+                }
+                // The direct ingest skipped this warm-up; without it a Leaf
+                // has no gossip route back to the sender.
+                pubsub.note_dm_inbox_owner(dm_inbox_topic(&job.recipient), peer);
+                warm_reverse_ack_topics(&pubsub, &self_agent_id, &job.recipient).await;
+            }
             publish_durable_ack_job(pubsub, dm, direct_hedge, skip_legacy_bus, job).await;
         }
     });
     (AckPublisherHandle { sender }, worker)
+}
+
+/// Whether the ACK went out on the connection its DM arrived on. A lost ACK
+/// needs no handling here: the sender retries the same request over gossip and
+/// is answered from the replay cache.
+async fn send_ack_direct_first(
+    dm: &DirectMessaging,
+    transport: Option<&dyn DirectAckHedge>,
+    peer: MachineId,
+    job: &AckPublishJob,
+) -> bool {
+    let Some(transport) = transport else {
+        return false;
+    };
+    let started = Instant::now();
+    let send = transport.send_to_machine(peer, Bytes::clone(&job.encoded));
+    if !matches!(
+        tokio::time::timeout(DIRECT_FIRST_ACK_TIMEOUT, send).await,
+        Ok(DirectAckHedgeOutcome::Sent)
+    ) {
+        return false;
+    }
+    dm.record_ack_publish_ms(crate::dm::millis_since(started));
+    dm.record_ack_direct_hedge(crate::direct::AckDirectHedgeOutcomeRecord::Sent);
+    true
 }
 
 /// Generic over the publish closure so the worker's queue and concurrency
@@ -3774,6 +3939,9 @@ pub(crate) struct InboxPipeline {
     history: Option<crate::history::HistoryHandle>,
     /// Bounded background publisher for durable (v2) ACK envelopes.
     ack_publisher: AckPublisherHandle,
+    /// Set only in the direct durable worker's copy, to the machine whose
+    /// connection carried the DM being ingested.
+    direct_peer: Option<MachineId>,
     /// Per-sender rate limit for unattested revocation warnings.
     unattested_revocation_warn: std::sync::Arc<std::sync::Mutex<UnattestedWarnLog>>,
     /// Per-sender rate limit for unattested overflow warnings.
@@ -3809,6 +3977,35 @@ pub(crate) fn is_valid_predecessor_relay_dm(payload: &[u8]) -> bool {
 }
 
 impl InboxPipeline {
+    /// Ingest one direct durable DM through the gates of the gossip inbox.
+    async fn ingest_direct_durable(&mut self, job: DirectDurableJob) {
+        // The pipeline has no QUIC peer to compare the attested machine with,
+        // and it answers some cached requests before it reads the attestation.
+        if job.envelope.verify_origin_attestation() != Ok(Some(job.peer)) {
+            self.dm.record_incoming_trust_rejected(job.sender);
+            tracing::info!(
+                target: "dm.trace",
+                stage = "inbound_direct_durable_refused",
+                sender = %crate::logging::LogAgentId::from(&job.sender),
+                reason = "attestation_invalid",
+                "direct durable DM dropped without ACK"
+            );
+            return;
+        }
+        self.direct_peer = Some(job.peer);
+        let message = PubSubMessage {
+            topic: String::from("direct-durable-dm"),
+            payload: job.wire,
+            sender: Some(job.sender),
+            sender_public_key: Some(job.sender_public_key),
+            verified: true,
+            trust_level: None,
+            raw_envelope: None,
+        };
+        self.handle_incoming(message, false, crate::dm::DmAckIngress::DirectTyped)
+            .await;
+    }
+
     /// Ingest a Direct/typed payload only when it is an ACK envelope.
     ///
     /// Reuses the gossip ACK path so the waiter still keys on
@@ -4294,7 +4491,7 @@ impl InboxPipeline {
                 };
                 let suppress_policy_ack =
                     self.silent_reject && matches!(outcome, DmAckOutcome::RejectedByPolicy { .. });
-                if !suppress_policy_ack {
+                if !suppress_policy_ack && !cached.ack_unused {
                     let _ = self
                         .publish_ack_for_protocol(
                             AgentId(envelope.sender_agent_id),
@@ -5326,8 +5523,10 @@ impl InboxPipeline {
             // commit-success gate: the sender just delivered a
             // signature-verified envelope addressed to us — we owe them the
             // receipt, and the route must exist even if the commit below
-            // withholds (the sender will retry).
-            {
+            // withholds (the sender will retry). A DM from a direct stream is
+            // answered there; the ACK publisher warms these topics if it must
+            // fall back.
+            if self.direct_peer.is_none() {
                 let sender_agent = AgentId(envelope.sender_agent_id);
                 // #1455: pin the sender's machine as the owner of THEIR
                 // inbox topic BEFORE the warm pass below, so this receiver's
@@ -5526,19 +5725,25 @@ impl InboxPipeline {
             ack_legacy_bus,
             envelope.protocol_version,
         );
-        if !self
-            .cache
-            .insert(envelope.dedupe_key(), DmAckOutcome::Accepted)
-        {
+        let ack_unused = typed_permit.is_some()
+            && crate::exec::protocol::accepted_ack_is_unused(&plaintext.payload);
+        if !self.cache.insert_entry(
+            envelope.dedupe_key(),
+            DmAckOutcome::Accepted,
+            DM_PROTOCOL_V1,
+            ack_unused,
+        ) {
             drop(typed_permit);
-            let _ = self
-                .publish_ack(
-                    sender_agent_id,
-                    envelope.request_id,
-                    DmAckOutcome::Accepted,
-                    ack_legacy_bus,
-                )
-                .await;
+            if !ack_unused {
+                let _ = self
+                    .publish_ack(
+                        sender_agent_id,
+                        envelope.request_id,
+                        DmAckOutcome::Accepted,
+                        ack_legacy_bus,
+                    )
+                    .await;
+            }
             return;
         }
         // #2467 (measure only): this task won the dedupe claim and delivers
@@ -5658,6 +5863,9 @@ impl InboxPipeline {
             );
         }
 
+        if ack_unused {
+            return;
+        }
         let _ = self
             .publish_ack(
                 sender_agent_id,
@@ -6537,6 +6745,7 @@ impl InboxPipeline {
                 protocol_version,
                 encoded: Bytes::from(encoded),
                 arrived_on_bus: ack_legacy_bus,
+                direct_peer: self.direct_peer,
             })
         } else {
             // Preserve v1 exactly: target first, and only publish back on the
@@ -7054,6 +7263,7 @@ pub(crate) mod tests {
             Arc::clone(&dm),
             direct_hedge,
             skip_legacy_bus,
+            recipient_agent_id,
         );
         let pipeline = InboxPipeline {
             pubsub,
@@ -7083,6 +7293,7 @@ pub(crate) mod tests {
             authenticated_machine_bindings,
             history: None,
             ack_publisher,
+            direct_peer: None,
             unattested_revocation_warn: std::sync::Arc::new(std::sync::Mutex::new(
                 UnattestedWarnLog::default(),
             )),
@@ -8656,6 +8867,7 @@ pub(crate) mod tests {
             protocol_version: DM_PROTOCOL_V1,
             durable_binding: None,
             first_seen: std::time::Instant::now(),
+            ack_unused: false,
         };
         // ADR 0030 §2 names this outcome explicitly. It must NOT be
         // `RejectedByPolicy`: nothing about the trust relationship failed,
@@ -8691,6 +8903,7 @@ pub(crate) mod tests {
                     protocol_version: cached_version,
                     durable_binding: None,
                     first_seen: std::time::Instant::now(),
+                    ack_unused: false,
                 };
                 assert!(
                     !matches!(
@@ -8718,6 +8931,7 @@ pub(crate) mod tests {
             protocol_version: DM_PROTOCOL_DURABLE_ACK,
             encoded: Bytes::from_static(b"ack"),
             arrived_on_bus: false,
+            direct_peer: None,
         };
 
         for _ in 0..DURABLE_ACK_QUEUE_CAPACITY {
@@ -9647,6 +9861,10 @@ pub(crate) mod tests {
             let _ = self.tx.send((recipient, encoded));
             self.outcome
         }
+
+        async fn send_to_machine(&self, _: MachineId, _: Bytes) -> DirectAckHedgeOutcome {
+            DirectAckHedgeOutcome::SkippedNoDirect
+        }
     }
 
     /// C5: after history commit the same v2 ACK envelope is handed to a live
@@ -9735,6 +9953,363 @@ pub(crate) mod tests {
             .expect("bus subscription stays open");
         let envelope = DmEnvelope::from_wire_bytes(&message.payload).expect("bus ACK decodes");
         assert_eq!(envelope.protocol_version, DM_PROTOCOL_DURABLE_ACK);
+    }
+
+    struct DirectTransport {
+        tx: mpsc::UnboundedSender<(MachineId, Bytes)>,
+        outcome: DirectAckHedgeOutcome,
+    }
+
+    #[async_trait]
+    impl DirectAckHedge for DirectTransport {
+        async fn hedge(&self, _: AgentId, _: Bytes) -> DirectAckHedgeOutcome {
+            DirectAckHedgeOutcome::SkippedNoDirect
+        }
+
+        async fn send_to_machine(&self, machine: MachineId, frame: Bytes) -> DirectAckHedgeOutcome {
+            let _ = self.tx.send((machine, frame));
+            self.outcome
+        }
+    }
+
+    struct DirectDurableFixture {
+        harness: InboxHarness,
+        history_service: crate::history::HistoryService,
+        history: crate::history::HistoryHandle,
+        sender: AgentKeypair,
+        machine: MachineKeypair,
+        sent: mpsc::UnboundedReceiver<(MachineId, Bytes)>,
+        queue: mpsc::Sender<DirectDurableJob>,
+        worker: JoinHandle<()>,
+    }
+
+    impl Drop for DirectDurableFixture {
+        fn drop(&mut self) {
+            self.worker.abort();
+        }
+    }
+
+    impl DirectDurableFixture {
+        async fn new(outcome: DirectAckHedgeOutcome) -> Self {
+            let sender = test_keypair();
+            let machine = MachineKeypair::generate().expect("machine");
+            let (tx, sent) = mpsc::unbounded_channel();
+            let transport = Arc::new(DirectTransport { tx, outcome });
+            let mut harness =
+                make_inbox_harness_with_hedge(&sender, None, None, Some(transport)).await;
+            let history_service = attach_history(&mut harness);
+            let history = harness.pipeline.history.clone().expect("history handle");
+            let (queue, rx) = mpsc::channel(DIRECT_DURABLE_QUEUE_CAPACITY);
+            let worker = spawn_direct_durable_worker(rx, harness.pipeline.clone());
+            Self {
+                harness,
+                history_service,
+                history,
+                sender,
+                machine,
+                sent,
+                queue,
+                worker,
+            }
+        }
+
+        fn envelope(&self, request_byte: u8, payload: &[u8]) -> DmEnvelope {
+            let mut envelope = craft_unsigned_payload_envelope_versioned(
+                &self.harness,
+                &self.sender,
+                self.machine.machine_id(),
+                request_byte,
+                DM_PROTOCOL_DURABLE_ACK,
+                payload.to_vec(),
+            );
+            sign_envelope_with_agent(&mut envelope, &self.sender);
+            let mut attestation = DmOriginAttestation::for_envelope(
+                &envelope,
+                self.machine.public_key().as_bytes().to_vec(),
+            );
+            attestation.sign(&self.machine).expect("attest");
+            envelope.origin_attestation = Some(attestation);
+            envelope
+        }
+
+        fn frame(&self, envelope: &DmEnvelope) -> Vec<u8> {
+            crate::direct::encode_direct_durable_dm(
+                self.sender.public_key().as_bytes(),
+                &envelope.to_wire_bytes().expect("encode"),
+            )
+            .expect("frame")
+        }
+
+        fn enqueue(&self, peer: MachineId, frame: &[u8]) -> DirectDurableAdmission {
+            enqueue_direct_durable(&self.queue, self.sender.agent_id(), peer, frame)
+        }
+
+        async fn next_direct_ack(&mut self) -> (MachineId, [u8; 16], DmAckOutcome) {
+            let (machine, wire) = tokio::time::timeout(Duration::from_secs(5), self.sent.recv())
+                .await
+                .expect("a direct ACK in time")
+                .expect("transport open");
+            let envelope = DmEnvelope::from_wire_bytes(&wire).expect("ACK decodes");
+            assert_eq!(envelope.protocol_version, DM_PROTOCOL_DURABLE_ACK);
+            match envelope.body {
+                DmBody::Ack(ack) => (machine, ack.acks_request_id, ack.outcome),
+                other => panic!("expected an ACK, got {other:?}"),
+            }
+        }
+
+        async fn assert_nothing_stored_or_acked(&mut self, request_byte: u8) {
+            assert_no_delivery(&mut self.harness.receiver).await;
+            assert!(self.sent.try_recv().is_err(), "no ACK may be sent");
+            assert!(committed_rows(&self.history, &self.sender, request_byte).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_direct_durable_dm_is_committed_then_acked_on_its_own_connection() {
+        let mut fx = DirectDurableFixture::new(DirectAckHedgeOutcome::Sent).await;
+        let mut gossip_acks = watch_acks_to(&fx.harness, &fx.sender).await;
+        let machine = fx.machine.machine_id();
+        let frame = fx.frame(&fx.envelope(0xA1, b"direct hello"));
+
+        assert_eq!(fx.enqueue(machine, &frame), DirectDurableAdmission::Queued);
+        assert_eq!(
+            fx.next_direct_ack().await,
+            (machine, [0xA1; 16], DmAckOutcome::Accepted)
+        );
+        assert_eq!(
+            committed_rows(&fx.history, &fx.sender, 0xA1).len(),
+            1,
+            "the row exists by the time the ACK is sent"
+        );
+        let delivered = fx.harness.receiver.recv().await.expect("delivery");
+        assert_eq!(delivered.payload, b"direct hello");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), gossip_acks.recv())
+                .await
+                .is_err(),
+            "a sent direct ACK is not repeated over gossip"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_direct_durable_ack_falls_back_to_gossip_when_the_connection_fails() {
+        let mut fx = DirectDurableFixture::new(DirectAckHedgeOutcome::Failed).await;
+        let mut gossip_acks = watch_acks_to(&fx.harness, &fx.sender).await;
+        let frame = fx.frame(&fx.envelope(0xA2, b"direct hello"));
+
+        assert_eq!(
+            fx.enqueue(fx.machine.machine_id(), &frame),
+            DirectDurableAdmission::Queued
+        );
+        assert_eq!(
+            next_ack_outcome(&mut gossip_acks).await,
+            DmAckOutcome::Accepted
+        );
+        assert!(fx.sent.try_recv().is_ok(), "the connection is tried first");
+    }
+
+    #[tokio::test]
+    async fn a_direct_durable_dm_is_not_acked_when_the_commit_fails() {
+        let mut fx = DirectDurableFixture::new(DirectAckHedgeOutcome::Sent).await;
+        let frame = fx.frame(&fx.envelope(0xA3, b"direct hello"));
+        let (stopped, _dir) = {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = crate::history::HistoryConfig {
+                db_path: Some(dir.path().join("history.db")),
+                ..crate::history::HistoryConfig::daemon_default()
+            };
+            (
+                crate::history::HistoryService::start(&config, dir.path()).expect("history"),
+                dir,
+            )
+        };
+        std::mem::replace(&mut fx.history_service, stopped)
+            .shutdown()
+            .await;
+
+        assert_eq!(
+            fx.enqueue(fx.machine.machine_id(), &frame),
+            DirectDurableAdmission::Queued
+        );
+        fx.assert_nothing_stored_or_acked(0xA3).await;
+    }
+
+    /// The dropped frame costs nothing: the sender's gossip copy carries the
+    /// same request id and is stored and acknowledged as usual.
+    #[tokio::test]
+    async fn a_full_direct_queue_withholds_the_ack_and_gossip_still_delivers() {
+        let mut fx = DirectDurableFixture::new(DirectAckHedgeOutcome::Sent).await;
+        let machine = fx.machine.machine_id();
+        let (full_queue, _undrained) = mpsc::channel(1);
+        let first = fx.frame(&fx.envelope(0xA4, b"first"));
+        let second = fx.envelope(0xA5, b"second");
+        let second_frame = fx.frame(&second);
+        let sender = fx.sender.agent_id();
+
+        assert_eq!(
+            enqueue_direct_durable(&full_queue, sender, machine, &first),
+            DirectDurableAdmission::Queued
+        );
+        assert_eq!(
+            enqueue_direct_durable(&full_queue, sender, machine, &second_frame),
+            DirectDurableAdmission::QueueFull
+        );
+        fx.assert_nothing_stored_or_acked(0xA5).await;
+
+        let mut gossip_acks = watch_acks_to(&fx.harness, &fx.sender).await;
+        dispatch_subscription_message(
+            &fx.harness.pipeline,
+            wrap_in_pubsub(&fx.harness, &fx.sender, &second),
+            false,
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut gossip_acks).await,
+            DmAckOutcome::Accepted
+        );
+        assert_eq!(committed_rows(&fx.history, &fx.sender, 0xA5).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_direct_durable_dm_from_another_machine_is_refused() {
+        let mut fx = DirectDurableFixture::new(DirectAckHedgeOutcome::Sent).await;
+        let carrier = MachineId([0x77; 32]);
+        let frame = fx.frame(&fx.envelope(0xA6, b"carried by another peer"));
+        assert_eq!(
+            fx.enqueue(carrier, &frame),
+            DirectDurableAdmission::Refused("machine_mismatch")
+        );
+
+        // The carrier rewrites the claim to its own machine. The attestation
+        // no longer covers it, so the worker drops the frame.
+        let mut forged = fx.envelope(0xA6, b"carried by another peer");
+        forged.sender_machine_id = *carrier.as_bytes();
+        let forged = fx.frame(&forged);
+        assert_eq!(fx.enqueue(carrier, &forged), DirectDurableAdmission::Queued);
+        fx.assert_nothing_stored_or_acked(0xA6).await;
+    }
+
+    #[tokio::test]
+    async fn a_direct_durable_dm_needs_the_senders_own_key() {
+        let mut fx = DirectDurableFixture::new(DirectAckHedgeOutcome::Sent).await;
+        let machine = fx.machine.machine_id();
+        let wire = fx.envelope(0xA7, b"hello").to_wire_bytes().expect("encode");
+        let other = test_keypair();
+        let wrong_key =
+            crate::direct::encode_direct_durable_dm(other.public_key().as_bytes(), &wire)
+                .expect("frame");
+
+        assert_eq!(
+            fx.enqueue(machine, &wrong_key),
+            DirectDurableAdmission::Refused("key_mismatch")
+        );
+        assert_eq!(
+            enqueue_direct_durable(&fx.queue, other.agent_id(), machine, &wrong_key),
+            DirectDurableAdmission::Refused("sender_mismatch"),
+            "a valid key for another agent does not carry this sender's envelope"
+        );
+        fx.assert_nothing_stored_or_acked(0xA7).await;
+    }
+
+    #[tokio::test]
+    async fn a_direct_durable_frame_takes_only_attested_durable_payloads() {
+        let fx = DirectDurableFixture::new(DirectAckHedgeOutcome::Sent).await;
+        let machine = fx.machine.machine_id();
+        let mut unattested = fx.envelope(0xA8, b"hello");
+        unattested.origin_attestation = None;
+        let mut v1 = fx.envelope(0xA8, b"hello");
+        v1.protocol_version = DM_PROTOCOL_V1;
+        for (envelope, reason) in [(unattested, "unattested"), (v1, "not_a_durable_payload")] {
+            assert_eq!(
+                fx.enqueue(machine, &fx.frame(&envelope)),
+                DirectDurableAdmission::Refused(reason)
+            );
+        }
+        assert_eq!(
+            fx.enqueue(machine, crate::direct::DIRECT_DURABLE_DM_PREFIX),
+            DirectDurableAdmission::Refused("malformed_frame")
+        );
+    }
+
+    /// A sender that missed the direct ACK retries over gossip with the same
+    /// request id: one row, one delivery, and an ACK each time.
+    #[tokio::test]
+    async fn a_gossip_retry_of_a_direct_durable_dm_is_acked_but_not_delivered_again() {
+        let mut fx = DirectDurableFixture::new(DirectAckHedgeOutcome::Sent).await;
+        let machine = fx.machine.machine_id();
+        let envelope = fx.envelope(0xA9, b"once");
+        let frame = fx.frame(&envelope);
+        for _ in 0..2 {
+            assert_eq!(fx.enqueue(machine, &frame), DirectDurableAdmission::Queued);
+            assert_eq!(fx.next_direct_ack().await.2, DmAckOutcome::Accepted);
+        }
+
+        let mut gossip_acks = watch_acks_to(&fx.harness, &fx.sender).await;
+        dispatch_subscription_message(
+            &fx.harness.pipeline,
+            wrap_in_pubsub(&fx.harness, &fx.sender, &envelope),
+            false,
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut gossip_acks).await,
+            DmAckOutcome::Accepted
+        );
+        assert_eq!(
+            fx.harness.receiver.recv().await.expect("delivery").payload,
+            b"once"
+        );
+        assert_no_delivery(&mut fx.harness.receiver).await;
+        assert_eq!(committed_rows(&fx.history, &fx.sender, 0xA9).len(), 1);
+    }
+
+    /// The exec sender publishes every frame twice, so a skipped ACK must
+    /// stay skipped for the second copy.
+    #[tokio::test]
+    async fn exec_control_frames_get_no_accepted_ack_and_bulk_frames_keep_it() {
+        use crate::exec::protocol::{encode_frame_payload, ExecFrame, ExecRequestId};
+        let sender = test_keypair();
+        let machine = MachineId([0xB1; 32]);
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let (route_tx, mut routed) = mpsc::channel(4);
+        harness.pipeline.typed_payload_routes = DmInboxConfig::default()
+            .with_typed_payload_route(crate::exec::EXEC_DM_PREFIX.to_vec(), route_tx)
+            .typed_payload_routes;
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        let request_id = ExecRequestId([0xB1; 16]);
+        let message = |frame: &ExecFrame, request_byte: u8| {
+            let mut envelope = craft_unsigned_payload_envelope_versioned(
+                &harness,
+                &sender,
+                machine,
+                request_byte,
+                DM_PROTOCOL_V1,
+                encode_frame_payload(frame).expect("encode frame"),
+            );
+            sign_envelope_with_agent(&mut envelope, &sender);
+            wrap_in_pubsub(&harness, &sender, &envelope)
+        };
+
+        let renewal = message(&ExecFrame::LeaseRenew { request_id }, 0xB1);
+        for _ in 0..2 {
+            dispatch_subscription_message(&harness.pipeline, renewal.clone(), false).await;
+        }
+        assert!(routed.try_recv().is_ok(), "the renewal reaches the route");
+        assert!(routed.try_recv().is_err(), "the second copy does not");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), acks.recv())
+                .await
+                .is_err(),
+            "neither copy is acknowledged"
+        );
+
+        let output = ExecFrame::Stdout {
+            request_id,
+            seq: 0,
+            data: vec![7; 64],
+        };
+        dispatch_subscription_message(&harness.pipeline, message(&output, 0xB2), false).await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
     }
 
     /// C5: the sender waiter completes on the envelope request_id only.
@@ -16623,6 +17198,7 @@ pub(crate) mod tests {
             protocol_version: DM_PROTOCOL_V1,
             durable_binding: None,
             first_seen: Instant::now(),
+            ack_unused: false,
         };
         assert!(matches!(
             cached_ack_for_protocol(&cached_v1, crate::dm::DM_PROTOCOL_V3_KDF),

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Durable direct messages use a live direct connection first — ADDITIVE WIRE (capability bit 34, `direct_durable_dm_v1`):** a durable send to a connected peer that advertises the bit offers its signed envelope on the direct QUIC stream and completes on the same post-commit v2 ACK. Without an ACK the same request goes over the gossip inbox as before.
+- **`x0x exec` renews its lease every 15 s, was 2 s — ADDITIVE WIRE (capability bit 35, `exec_long_lease_v1`):** the server holds the lease for 30 s, was 4 s. A client keeps the 2 s interval for an older server. The receiver no longer sends a v1 ACK for small exec control frames.
+  - Rust: `dm::CachedOutcome` has a new public field `ack_unused`, which breaks struct literals.
+
 ## [0.74.0] - 2027-01-01
 
 ### Added
