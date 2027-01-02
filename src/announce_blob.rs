@@ -300,6 +300,12 @@ pub struct AnnounceBlobCache {
     ensure_in_flight: std::sync::Mutex<HashSet<[u8; 32]>>,
     /// Wakes a batch waiting for a shared fetch slot.
     budget_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Event stream emitted strictly when a brand-new verified certificate blob lands.
+    cert_stored_tx: tokio::sync::broadcast::Sender<(
+        crate::identity::AgentId,
+        crate::identity::UserId,
+        [u8; 32],
+    )>,
     #[cfg(test)]
     bounded_fetch_fails: AtomicBool,
     /// When set, a recovery fetch records its two topics and does not
@@ -381,6 +387,7 @@ impl AnnounceBlobCache {
             cert_recovery_attempts: std::sync::Mutex::new(CertRecoveryAttempts::default()),
             ensure_in_flight: std::sync::Mutex::new(HashSet::new()),
             budget_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            cert_stored_tx: tokio::sync::broadcast::channel(256).0,
             #[cfg(test)]
             bounded_fetch_fails: AtomicBool::new(false),
             #[cfg(test)]
@@ -464,8 +471,9 @@ impl AnnounceBlobCache {
     pub(crate) async fn insert_verified(&self, blob: CachedBlob) {
         let digest = blob.digest;
         let blob = Arc::new(blob);
-        {
+        let is_new = {
             let mut blobs = self.blobs.write().await;
+            let was_absent = !blobs.contains_key(&digest);
             blobs.insert(digest, Arc::clone(&blob));
             // LRU: if over cap, evict the least-recently-used entry.
             if blobs.len() > BLOB_CACHE_MAX_ENTRIES {
@@ -477,9 +485,27 @@ impl AnnounceBlobCache {
                     blobs.remove(&evicted.digest);
                 }
             }
-        }
+            was_absent
+        };
         self.touch_lru(&digest).await;
         self.save_to_disk().await;
+        if is_new {
+            if let Some(cert) = blob.agent_certificate.as_ref() {
+                if let (Ok(agent_id), Ok(user_id)) = (cert.agent_id(), cert.user_id()) {
+                    let _ = self.cert_stored_tx.send((agent_id, user_id, digest));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn subscribe_stored_certificates(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(
+        crate::identity::AgentId,
+        crate::identity::UserId,
+        [u8; 32],
+    )> {
+        self.cert_stored_tx.subscribe()
     }
 
     /// The public entry point Claude's V3 receiver calls.

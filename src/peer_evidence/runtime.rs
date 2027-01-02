@@ -205,6 +205,7 @@ pub struct EvidenceRuntime {
     pub(crate) lookup_hints: crate::evidence_wire::lookup::RoutingHints,
     pub(crate) wire_limits: Arc<crate::evidence_wire::Limits>,
     store: std::sync::OnceLock<Arc<PeerEvidenceStore>>,
+    cert_stored_tx: tokio::sync::broadcast::Sender<(AgentId, UserId, [u8; 32])>,
     ready: tokio_util::sync::CancellationToken,
     started: std::sync::atomic::AtomicBool,
     frames: tokio::sync::Semaphore,
@@ -233,6 +234,7 @@ impl Default for EvidenceRuntime {
             lookup_hints: Default::default(),
             wire_limits: Arc::new(crate::evidence_wire::Limits::default()),
             store: Default::default(),
+            cert_stored_tx: tokio::sync::broadcast::channel(256).0,
             ready: Default::default(),
             started: Default::default(),
             frames: tokio::sync::Semaphore::new(64),
@@ -693,7 +695,8 @@ impl EvidenceRuntime {
         self.spawn_blocking_worker(move || {
             match PeerEvidenceStore::open(&dir, config, policy, crate::dm_capability::now_unix_ms())
             {
-                Ok(store) => {
+                Ok(mut store) => {
+                    store.set_cert_notifier(this.cert_stored_tx.clone());
                     let store = Arc::new(store);
                     let _ = this.store.set(Arc::clone(&store));
                     let now = crate::dm_capability::now_unix_ms();
@@ -815,6 +818,12 @@ impl EvidenceRuntime {
             return None;
         }
         self.store.get()?.usable_certificate(agent, now)
+    }
+
+    pub(crate) fn subscribe_stored_certificates(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(AgentId, UserId, [u8; 32])> {
+        self.cert_stored_tx.subscribe()
     }
     /// [`Self::usable`] without blocking on the store lock or a policy read
     /// (x0x #1207); `Err(())` while a lock is contended.

@@ -641,6 +641,8 @@ pub struct PeerEvidenceStore {
     // Serializes snapshot mutations and disk writes; readers never acquire it.
     // Always acquire before state, and release state before any disk write.
     mutation: Mutex<()>,
+    cert_stored_tx:
+        Option<tokio::sync::broadcast::Sender<(AgentId, crate::identity::UserId, [u8; 32])>>,
     #[cfg(test)]
     fail_write: std::sync::atomic::AtomicU8,
     #[cfg(test)]
@@ -721,6 +723,7 @@ impl PeerEvidenceStore {
             #[cfg(test)]
             usable_agent_entered: Default::default(),
             mutation: Mutex::new(()),
+            cert_stored_tx: None,
             #[cfg(test)]
             slow_write: Mutex::new(None),
             #[cfg(test)]
@@ -1339,6 +1342,18 @@ impl PeerEvidenceStore {
             }
         }
         let stored = state.verified.get(&a);
+        let newly_stored_cert = view.certificate.as_ref().and_then(|cert| {
+            let changed = previous.and_then(|old| old.certificate.as_ref()) != Some(cert);
+            changed.then(|| {
+                cert.user_id().ok().map(|issuer| {
+                    (
+                        a,
+                        issuer,
+                        crate::identity_authority::certificate_digest(cert),
+                    )
+                })
+            })?
+        });
         let moving = stored
             .as_ref()
             .is_some_and(|v| v.announcement.machine_id != m)
@@ -1404,7 +1419,8 @@ impl PeerEvidenceStore {
             state.live.retain(|id, _| retained.contains(id));
             state.last_used.retain(|id, _| retained.contains(id));
         }
-        if state.file.records.contains_key(&a) {
+        let committed = state.file.records.contains_key(&a);
+        if committed {
             state.live.insert(
                 a,
                 CachedRecord {
@@ -1416,7 +1432,20 @@ impl PeerEvidenceStore {
             state.last_used.insert(a, now);
         }
         drop(state);
-        self.flush_serialized(now, false)
+        let res = self.flush_serialized(now, false);
+        if committed {
+            if let (Some(tx), Some(ev)) = (&self.cert_stored_tx, newly_stored_cert) {
+                let _ = tx.send(ev);
+            }
+        }
+        res
+    }
+
+    pub(crate) fn set_cert_notifier(
+        &mut self,
+        tx: tokio::sync::broadcast::Sender<(AgentId, crate::identity::UserId, [u8; 32])>,
+    ) {
+        self.cert_stored_tx = Some(tx);
     }
     /// Verified advert-only move: removes old authority and writes the watermark
     /// atomically. The agent key is hash-checked by the advert verifier.

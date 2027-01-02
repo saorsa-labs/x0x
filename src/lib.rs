@@ -27090,6 +27090,9 @@ impl Agent {
         let owner_trust = self.owner_trust.clone();
         let discovery_events = std::sync::Arc::clone(&self.discovery_event_tx);
         let contact_name_cache = std::sync::Arc::clone(&self.contact_name_cache);
+        let mut discovery_cert_rx = self.verified_cert_tx.subscribe();
+        let mut blob_cert_rx = self.announce_blob_cache.subscribe_stored_certificates();
+        let mut evidence_cert_rx = self.peer_evidence().subscribe_stored_certificates();
         #[cfg(test)]
         let disabled = std::sync::Arc::clone(&self.revocation_catchup_disabled);
         #[cfg(test)]
@@ -27100,7 +27103,9 @@ impl Agent {
         self.spawn_tracked(async move {
             let mut tracker = revocation::RevocationCatchupTracker::new();
             let worker_epoch = tokio::time::Instant::now();
-            let mut last_cert_evidence_stamp: Option<[u8; 32]> = None;
+            let mut discovery_cert_open = true;
+            let mut blob_cert_open = true;
+            let mut evidence_cert_open = true;
             loop {
                 if shutdown_token.is_cancelled() {
                     break;
@@ -27108,6 +27113,56 @@ impl Agent {
                 let plane_notified = plane_notify.notified();
                 tokio::pin!(plane_notified);
                 plane_notified.as_mut().enable();
+
+                while discovery_cert_open {
+                    match discovery_cert_rx.try_recv() {
+                        Ok(ev) => {
+                            if let Ok(issuer) = ev.certificate.user_id() {
+                                let _ = tracker.note_certificate_stored(
+                                    0,
+                                    ev.agent_id,
+                                    issuer,
+                                    ev.digest,
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            tracker.note_certificate_events_lagged();
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                            discovery_cert_open = false;
+                        }
+                    }
+                }
+                while blob_cert_open {
+                    match blob_cert_rx.try_recv() {
+                        Ok((subject, issuer, digest)) => {
+                            let _ = tracker.note_certificate_stored(1, subject, issuer, digest);
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            tracker.note_certificate_events_lagged();
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                            blob_cert_open = false;
+                        }
+                    }
+                }
+                while evidence_cert_open {
+                    match evidence_cert_rx.try_recv() {
+                        Ok((subject, issuer, digest)) => {
+                            let _ = tracker.note_certificate_stored(2, subject, issuer, digest);
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            tracker.note_certificate_events_lagged();
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                            evidence_cert_open = false;
+                        }
+                    }
+                }
 
                 #[cfg(test)]
                 let is_disabled = disabled.load(std::sync::atomic::Ordering::Acquire);
@@ -27117,29 +27172,6 @@ impl Agent {
                 let next_retry_ms: Option<u64> = if is_disabled {
                     None
                 } else {
-                    let cert_stamp = {
-                        let blob_stats = announce_blob_cache.snapshot();
-                        let mut stamp = [0u8; 32];
-                        stamp[..8].copy_from_slice(&blob_stats.blob_fetches_ok.to_le_bytes());
-                        stamp[8..16].copy_from_slice(&blob_stats.blob_cache_hits.to_le_bytes());
-                        let discovery = cache.read().await;
-                        for entry in discovery.values() {
-                            if let Some(cert) = entry.agent_certificate.as_ref() {
-                                let d = identity_authority::certificate_digest(cert);
-                                for (dst, src) in stamp.iter_mut().zip(d.iter()) {
-                                    *dst ^= *src;
-                                }
-                            }
-                        }
-                        stamp
-                    };
-                    if let Some(prev) = last_cert_evidence_stamp {
-                        if prev != cert_stamp {
-                            tracker.note_certificate_evidence_changed();
-                        }
-                    }
-                    last_cert_evidence_stamp = Some(cert_stamp);
-
                     let _ = mark_seen_revocation_subjects(&revocation_set, &revocation_seen).await;
                     let plane_peers = network.gossip_plane_peers().await;
                     let sweep_deadline =
@@ -27487,6 +27519,70 @@ impl Agent {
                     }
                     () = wake.notified() => {}
                     () = &mut plane_notified => {}
+                    cert_ev = async {
+                        if discovery_cert_open {
+                            discovery_cert_rx.recv().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        match cert_ev {
+                            Ok(ev) => {
+                                if let Ok(issuer) = ev.certificate.user_id() {
+                                    let _ = tracker.note_certificate_stored(
+                                        0,
+                                        ev.agent_id,
+                                        issuer,
+                                        ev.digest,
+                                    );
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                tracker.note_certificate_events_lagged();
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                discovery_cert_open = false;
+                            }
+                        }
+                    }
+                    blob_ev = async {
+                        if blob_cert_open {
+                            blob_cert_rx.recv().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        match blob_ev {
+                            Ok((subject, issuer, digest)) => {
+                                let _ = tracker.note_certificate_stored(1, subject, issuer, digest);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                tracker.note_certificate_events_lagged();
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                blob_cert_open = false;
+                            }
+                        }
+                    }
+                    evid_ev = async {
+                        if evidence_cert_open {
+                            evidence_cert_rx.recv().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        match evid_ev {
+                            Ok((subject, issuer, digest)) => {
+                                let _ = tracker.note_certificate_stored(2, subject, issuer, digest);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                tracker.note_certificate_events_lagged();
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                evidence_cert_open = false;
+                            }
+                        }
+                    }
                     () = async {
                         if let Some(delay) = retry_sleep {
                             tokio::time::sleep(delay).await;
@@ -60165,6 +60261,327 @@ mod tests {
                 .expect("alice gate")
                 .is_digest_capable_on(&bob.machine_id().0, conn_gen),
             "unconverged peer must keep fallback snapshot eligibility"
+        );
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sim_revocation_catchup_wrong_owner_cached_cert_fetches_once_without_self_loop() {
+        let plane = "revocation-catchup-wrong-owner-cert";
+        let fabric = network::sim::SimFabric::new(314_007);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 47, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 47, 2, empty).await;
+
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        let now = Agent::unix_timestamp_secs();
+        let agent = identity::AgentKeypair::generate().expect("agent");
+        let owner = identity::UserKeypair::generate().expect("owner");
+        let other_owner = identity::UserKeypair::generate().expect("other owner");
+        let cert_owner = identity::AgentCertificate::issue(&owner, &agent).expect("cert owner");
+        let cert_other_owner =
+            identity::AgentCertificate::issue(&other_owner, &agent).expect("cert other");
+        let owner_rec = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(agent.agent_id()),
+            owner.public_key(),
+            owner.secret_key(),
+            now,
+            None,
+        )
+        .expect("sign");
+        {
+            let mut set = alice.revocation_set.write().await;
+            assert!(set
+                .verify_and_insert(owner_rec, Some(&cert_owner))
+                .expect("ins"));
+            set.mark_seen([revocation::SeenSubject::Agent(agent.agent_id())]);
+        }
+
+        // Bob holds a cached blob certificate for `agent` issued by `other_owner`
+        // (so `partition_subject_cert_plan` hits `announce_blob_cache.get` during ingest).
+        let other_digest = identity_authority::certificate_digest(&cert_other_owner);
+        bob.announce_blob_cache
+            .insert_verified(announce_blob::CachedBlob {
+                digest: other_digest,
+                payload_version: 1,
+                user_id: cert_other_owner.user_id().ok(),
+                agent_certificate: Some(cert_other_owner.clone()),
+                fetched_at_unix: now,
+            })
+            .await;
+        bob.announced_machine_bindings
+            .write()
+            .await
+            .record_announcement(
+                agent.agent_id(),
+                identity::MachineId([9; 32]),
+                now,
+                Some(other_digest),
+                cert_other_owner.not_after(),
+            );
+
+        if let Ok(mut gate) = alice.revocation_snapshot_gate.lock() {
+            gate.boot_grace_until = None;
+            gate.tokens = 0;
+            gate.last_refill = std::time::Instant::now();
+        }
+
+        alice
+            .network()
+            .expect("alice net")
+            .connect_addr(std::net::SocketAddr::from(([198, 18, 47, 2], 5483)))
+            .await
+            .expect("connect");
+
+        // Drive ambient blob cache hits and unrelated agent certificate inserts.
+        let unrelated_agent = identity::AgentKeypair::generate().expect("unrelated");
+        let unrelated_cert =
+            identity::AgentCertificate::issue(&other_owner, &unrelated_agent).expect("unrel cert");
+        for step in 0..4u64 {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let _ = bob.announce_blob_cache.get(&other_digest).await;
+            if step == 1 {
+                let mut entry =
+                    discovered_1863(unrelated_agent.agent_id(), identity::MachineId([7; 32]));
+                entry.agent_certificate = Some(unrelated_cert.clone());
+                entry.user_id = unrelated_cert.user_id().ok();
+                entry.announced_at = now + 1;
+                entry.last_seen = now + 1;
+                let _ = bob.upsert_discovered_agent_for_test(entry).await;
+            }
+        }
+
+        assert_eq!(
+            bob.revocation_catchup_records_received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "wrong-owner cached cert and ambient cache hits must never trigger a self-feeding re-fetch loop"
+        );
+        assert!(
+            !bob.revocation_set
+                .read()
+                .await
+                .is_agent_revoked(&agent.agent_id()),
+            "wrong-owner certificate must not authorize revocation"
+        );
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn sim_revocation_catchup_quiet_link_wakes_when_matching_cert_stored() {
+        let plane = "revocation-catchup-quiet-cert-wake";
+        let fabric = network::sim::SimFabric::new(314_008);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 48, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 48, 2, empty).await;
+
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        let now = Agent::unix_timestamp_secs();
+        let agent_disc = identity::AgentKeypair::generate().expect("agent disc");
+        let agent_blob = identity::AgentKeypair::generate().expect("agent blob");
+        let owner = identity::UserKeypair::generate().expect("owner");
+        let cert_disc = identity::AgentCertificate::issue(&owner, &agent_disc).expect("cert disc");
+        let cert_blob = identity::AgentCertificate::issue(&owner, &agent_blob).expect("cert blob");
+        let rec_disc = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(agent_disc.agent_id()),
+            owner.public_key(),
+            owner.secret_key(),
+            now,
+            None,
+        )
+        .expect("sign disc");
+        let rec_blob = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(agent_blob.agent_id()),
+            owner.public_key(),
+            owner.secret_key(),
+            now,
+            None,
+        )
+        .expect("sign blob");
+        {
+            let mut set = alice.revocation_set.write().await;
+            assert!(set
+                .verify_and_insert(rec_disc, Some(&cert_disc))
+                .expect("ins disc"));
+            assert!(set
+                .verify_and_insert(rec_blob, Some(&cert_blob))
+                .expect("ins blob"));
+            set.mark_seen([
+                revocation::SeenSubject::Agent(agent_disc.agent_id()),
+                revocation::SeenSubject::Agent(agent_blob.agent_id()),
+            ]);
+        }
+        if let Ok(mut gate) = alice.revocation_snapshot_gate.lock() {
+            gate.boot_grace_until = None;
+            gate.tokens = 0;
+            gate.last_refill = std::time::Instant::now();
+        }
+
+        alice
+            .network()
+            .expect("alice net")
+            .connect_addr(std::net::SocketAddr::from(([198, 18, 48, 2], 5483)))
+            .await
+            .expect("connect");
+
+        // Advance 65 virtual seconds so all initial Digest retries are exhausted
+        // and both workers are parked on an idle link.
+        for _ in 0..65 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            bob.revocation_catchup_records_received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "both uninsertable records must be fetched once and parked"
+        );
+        assert!(!bob
+            .revocation_set
+            .read()
+            .await
+            .is_agent_revoked(&agent_disc.agent_id()));
+        assert!(!bob
+            .revocation_set
+            .read()
+            .await
+            .is_agent_revoked(&agent_blob.agent_id()));
+
+        // 1. Store matching certificate for `agent_disc` via the discovery cache path
+        //    (without calling `revocation_catchup_wake.notify_one()`).
+        let digest_disc = identity_authority::certificate_digest(&cert_disc);
+        bob.announced_machine_bindings
+            .write()
+            .await
+            .record_announcement(
+                agent_disc.agent_id(),
+                identity::MachineId([8; 32]),
+                now,
+                Some(digest_disc),
+                cert_disc.not_after(),
+            );
+        let mut disc_entry = discovered_1863(agent_disc.agent_id(), identity::MachineId([8; 32]));
+        disc_entry.agent_certificate = Some(cert_disc.clone());
+        disc_entry.user_id = cert_disc.user_id().ok();
+        disc_entry.announced_at = now;
+        disc_entry.last_seen = now;
+        let _ = bob.upsert_discovered_agent_for_test(disc_entry).await;
+
+        for _ in 0..20 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            if bob
+                .revocation_set
+                .read()
+                .await
+                .is_agent_revoked(&agent_disc.agent_id())
+            {
+                break;
+            }
+        }
+        assert!(
+            bob.revocation_set
+                .read()
+                .await
+                .is_agent_revoked(&agent_disc.agent_id()),
+            "discovery cert arrival must wake parked catch-up worker and apply revocation"
+        );
+        assert_eq!(
+            bob.revocation_catchup_records_received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "only the unparked subject `agent_disc` should be re-fetched (`agent_blob` stays parked)"
+        );
+
+        // 2. Store matching certificate for `agent_blob` via `announce_blob_cache.insert_verified`
+        //    after another 30 s quiet gap.
+        for _ in 0..30 {
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        let digest_blob = identity_authority::certificate_digest(&cert_blob);
+        bob.announced_machine_bindings
+            .write()
+            .await
+            .record_announcement(
+                agent_blob.agent_id(),
+                identity::MachineId([6; 32]),
+                now,
+                Some(digest_blob),
+                cert_blob.not_after(),
+            );
+        bob.announce_blob_cache
+            .insert_verified(announce_blob::CachedBlob {
+                digest: digest_blob,
+                payload_version: 1,
+                user_id: cert_blob.user_id().ok(),
+                agent_certificate: Some(cert_blob.clone()),
+                fetched_at_unix: now,
+            })
+            .await;
+
+        for _ in 0..20 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            if bob
+                .revocation_set
+                .read()
+                .await
+                .is_agent_revoked(&agent_blob.agent_id())
+            {
+                break;
+            }
+        }
+        assert!(
+            bob.revocation_set
+                .read()
+                .await
+                .is_agent_revoked(&agent_blob.agent_id()),
+            "blob cache cert arrival must wake parked catch-up worker and apply revocation"
+        );
+        assert_eq!(
+            bob.revocation_catchup_records_received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
+
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let conn_gen = alice
+            .network()
+            .expect("alice net")
+            .try_connection_generation(&bob_peer)
+            .expect("gen");
+        for _ in 0..20 {
+            if alice
+                .revocation_snapshot_gate
+                .lock()
+                .expect("alice gate")
+                .is_digest_capable_on(&bob.machine_id().0, conn_gen)
+            {
+                break;
+            }
+            tokio::time::advance(std::time::Duration::from_millis(50)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            alice
+                .revocation_snapshot_gate
+                .lock()
+                .expect("alice gate")
+                .is_digest_capable_on(&bob.machine_id().0, conn_gen),
+            "alice must receive Converged once Bob finishes applying both revocations"
         );
 
         let _ = alice.shutdown().await;

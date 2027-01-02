@@ -3396,6 +3396,7 @@ pub(crate) const MAX_CATCHUP_FETCH_IDS: usize = 8;
 pub(crate) const MAX_PENDING_REQUESTED_IDS_PER_PEER: usize = 2_048;
 pub(crate) const MAX_UNINSERTED_FETCHED_IDS_PER_PEER: usize = 4_096;
 pub(crate) const MAX_TRACKED_CATCHUP_PEERS: usize = 1_024;
+const MAX_TRACKED_CERT_EVENTS: usize = 2_048;
 
 const CATCHUP_RATE_WINDOW_SECS: u64 = 60;
 const MAX_INBOUND_DIGESTS_PER_WINDOW: u32 = 16;
@@ -3542,6 +3543,12 @@ fn retry_backoff_ms(attempt: u8) -> u64 {
         .min(CATCHUP_MAX_RETRY_MS)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct UninsertedFetchEntry {
+    seq: u64,
+    cert_authority: Option<(AgentId, UserId)>,
+}
+
 #[derive(Debug)]
 struct PeerCatchupState {
     generation: u64,
@@ -3563,7 +3570,8 @@ struct PeerCatchupState {
     pull_truncated: bool,
     requested_ids: HashSet<[u8; 32]>,
     awaited_ingest_ids: HashSet<[u8; 32]>,
-    uninserted_fetched: HashMap<[u8; 32], u64>,
+    cert_ready_refetch_ids: std::collections::VecDeque<[u8; 32]>,
+    uninserted_fetched: HashMap<[u8; 32], UninsertedFetchEntry>,
     uninserted_fetched_order: std::collections::BTreeMap<u64, [u8; 32]>,
     next_uninserted_seq: u64,
     last_pull_progress_at_ms: Option<u64>,
@@ -3596,6 +3604,7 @@ impl PeerCatchupState {
             pull_truncated: false,
             requested_ids: HashSet::new(),
             awaited_ingest_ids: HashSet::new(),
+            cert_ready_refetch_ids: std::collections::VecDeque::new(),
             uninserted_fetched: HashMap::new(),
             uninserted_fetched_order: std::collections::BTreeMap::new(),
             next_uninserted_seq: 0,
@@ -3628,18 +3637,24 @@ impl PeerCatchupState {
             self.pull_truncated = false;
             self.requested_ids.clear();
             self.awaited_ingest_ids.clear();
+            self.cert_ready_refetch_ids.clear();
             self.clear_uninserted_fetched();
             self.last_pull_progress_at_ms = None;
             self.pull_retry_count = 0;
         }
     }
 
-    fn remember_uninserted_fetched(&mut self, id: [u8; 32]) {
+    fn remember_uninserted_fetched(
+        &mut self,
+        id: [u8; 32],
+        cert_authority: Option<(AgentId, UserId)>,
+    ) {
         let seq = self.next_uninserted_seq;
         self.next_uninserted_seq = self.next_uninserted_seq.wrapping_add(1);
-        if let Some(old_seq) = self.uninserted_fetched.get_mut(&id) {
-            self.uninserted_fetched_order.remove(old_seq);
-            *old_seq = seq;
+        if let Some(existing) = self.uninserted_fetched.get_mut(&id) {
+            self.uninserted_fetched_order.remove(&existing.seq);
+            existing.seq = seq;
+            existing.cert_authority = cert_authority;
             self.uninserted_fetched_order.insert(seq, id);
             return;
         }
@@ -3649,13 +3664,19 @@ impl PeerCatchupState {
             };
             self.uninserted_fetched.remove(&oldest);
         }
-        self.uninserted_fetched.insert(id, seq);
+        self.uninserted_fetched.insert(
+            id,
+            UninsertedFetchEntry {
+                seq,
+                cert_authority,
+            },
+        );
         self.uninserted_fetched_order.insert(seq, id);
     }
 
     fn forget_uninserted_fetched(&mut self, id: &[u8; 32]) {
-        if let Some(seq) = self.uninserted_fetched.remove(id) {
-            self.uninserted_fetched_order.remove(&seq);
+        if let Some(removed) = self.uninserted_fetched.remove(id) {
+            self.uninserted_fetched_order.remove(&removed.seq);
         }
     }
 
@@ -3666,6 +3687,8 @@ impl PeerCatchupState {
 
     fn prune_ingested(&mut self, set: &RevocationSet, now_ms: Option<u64>) {
         self.requested_ids.retain(|id| !set.contains_hash(id));
+        self.cert_ready_refetch_ids
+            .retain(|id| self.requested_ids.contains(id));
         let before = self.awaited_ingest_ids.len();
         let mut newly_ingested = Vec::new();
         self.awaited_ingest_ids.retain(|id| {
@@ -3778,6 +3801,9 @@ pub(crate) struct RevocationCatchupTracker {
     peers: HashMap<[u8; 32], PeerCatchupState>,
     order: std::collections::BTreeMap<u64, [u8; 32]>,
     next_lru_seq: u64,
+    processed_cert_events: HashMap<(u8, [u8; 32]), u64>,
+    processed_cert_order: std::collections::BTreeMap<u64, (u8, [u8; 32])>,
+    next_cert_event_seq: u64,
 }
 
 impl RevocationCatchupTracker {
@@ -3841,23 +3867,100 @@ impl RevocationCatchupTracker {
         }
     }
 
-    /// Allow previously uninsertable records to be re-fetched once after new
-    /// local certificate evidence arrives.
-    pub(crate) fn note_certificate_evidence_changed(&mut self) {
+    /// Unpark any fetched-but-uninserted records that were waiting on a certificate
+    /// binding `subject` to `issuer`, deduplicated per `(source_tag, cert_digest)`.
+    pub(crate) fn note_certificate_stored(
+        &mut self,
+        source_tag: u8,
+        subject: AgentId,
+        issuer: UserId,
+        cert_digest: [u8; 32],
+    ) -> bool {
+        let event_key = (source_tag, cert_digest);
+        if self.processed_cert_events.contains_key(&event_key) {
+            return false;
+        }
+        while self.processed_cert_events.len() >= MAX_TRACKED_CERT_EVENTS {
+            let Some((_, oldest)) = self.processed_cert_order.pop_first() else {
+                break;
+            };
+            self.processed_cert_events.remove(&oldest);
+        }
+        let seq = self.next_cert_event_seq;
+        self.next_cert_event_seq = self.next_cert_event_seq.wrapping_add(1);
+        self.processed_cert_events.insert(event_key, seq);
+        self.processed_cert_order.insert(seq, event_key);
+
+        let target_auth = Some((subject, issuer));
+        let mut any_unparked = false;
         for state in self.peers.values_mut() {
-            if !state.uninserted_fetched.is_empty()
-                && state.pull_target_digest.is_some()
-                && state.converged_remote_digest != state.pull_target_digest
+            if state.pull_target_digest.is_none()
+                || state.converged_remote_digest == state.pull_target_digest
             {
-                state.clear_uninserted_fetched();
-                if !state.has_in_flight_wire_pull() {
+                continue;
+            }
+            let mut matched_ids: Vec<[u8; 32]> = state
+                .uninserted_fetched
+                .iter()
+                .filter_map(|(id, entry)| (entry.cert_authority == target_auth).then_some(*id))
+                .collect();
+            if matched_ids.is_empty() {
+                continue;
+            }
+            matched_ids.sort_unstable();
+            any_unparked = true;
+            for id in matched_ids {
+                state.forget_uninserted_fetched(&id);
+                if state.requested_ids.len() < MAX_PENDING_REQUESTED_IDS_PER_PEER {
+                    if state.requested_ids.insert(id) {
+                        state.awaited_ingest_ids.insert(id);
+                        state.cert_ready_refetch_ids.push_back(id);
+                    }
+                } else if state.paused_next_offset.is_none() && state.expected_offset.is_none() {
                     state.pages_queried = 0;
                     state.highest_page_offset_seen = None;
                     state.pull_truncated = false;
                     state.paused_next_offset = Some(0);
-                    state.pull_retry_count = 0;
                 }
             }
+            state.pull_retry_count = 0;
+        }
+        any_unparked
+    }
+
+    /// Fallback when a certificate broadcast receiver reports `Lagged`: unpark
+    /// only records that actually require a subject certificate.
+    pub(crate) fn note_certificate_events_lagged(&mut self) {
+        for state in self.peers.values_mut() {
+            if state.pull_target_digest.is_none()
+                || state.converged_remote_digest == state.pull_target_digest
+            {
+                continue;
+            }
+            let mut cert_ids: Vec<[u8; 32]> = state
+                .uninserted_fetched
+                .iter()
+                .filter_map(|(id, entry)| entry.cert_authority.is_some().then_some(*id))
+                .collect();
+            if cert_ids.is_empty() {
+                continue;
+            }
+            cert_ids.sort_unstable();
+            for id in cert_ids {
+                state.forget_uninserted_fetched(&id);
+                if state.requested_ids.len() < MAX_PENDING_REQUESTED_IDS_PER_PEER {
+                    if state.requested_ids.insert(id) {
+                        state.awaited_ingest_ids.insert(id);
+                        state.cert_ready_refetch_ids.push_back(id);
+                    }
+                } else if state.paused_next_offset.is_none() && state.expected_offset.is_none() {
+                    state.pages_queried = 0;
+                    state.highest_page_offset_seen = None;
+                    state.pull_truncated = false;
+                    state.paused_next_offset = Some(0);
+                }
+            }
+            state.pull_retry_count = 0;
         }
     }
 
@@ -3950,6 +4053,24 @@ impl RevocationCatchupTracker {
             state.prune_ingested(set, Some(now_ms));
             if let Some(ack) = state.take_completed_pull_ack(set, Some(now_ms)) {
                 outbound.push(ack);
+            } else if !state.cert_ready_refetch_ids.is_empty() {
+                let take_count = state
+                    .cert_ready_refetch_ids
+                    .len()
+                    .min(MAX_RETRY_FETCH_IDS_PER_TICK);
+                let ready: Vec<[u8; 32]> =
+                    state.cert_ready_refetch_ids.drain(..take_count).collect();
+                for chunk in ready.chunks(MAX_CATCHUP_FETCH_IDS) {
+                    outbound.push(RevocationCatchupMessage::FetchRecords {
+                        ids: chunk.to_vec(),
+                    });
+                }
+                state.last_pull_progress_at_ms = Some(now_ms);
+                if !state.cert_ready_refetch_ids.is_empty() {
+                    update_wait(CATCHUP_REPLY_DIGEST_DEBOUNCE_MS);
+                } else if state.pull_retry_count < MAX_PULL_RETRIES {
+                    update_wait(retry_backoff_ms(state.pull_retry_count));
+                }
             } else if state.requested_ids.len() <= PULL_RESUME_WATERMARK
                 && state.expected_offset.is_none()
                 && state.paused_next_offset.is_some()
@@ -4092,6 +4213,7 @@ impl RevocationCatchupTracker {
                     state.pull_truncated = false;
                     state.requested_ids.clear();
                     state.awaited_ingest_ids.clear();
+                    state.cert_ready_refetch_ids.clear();
                     state.clear_uninserted_fetched();
                     state.pull_retry_count = 0;
                 } else if state.converged_remote_digest == Some(remote.digest) {
@@ -4116,6 +4238,7 @@ impl RevocationCatchupTracker {
                     state.pull_truncated = false;
                     state.requested_ids.clear();
                     state.awaited_ingest_ids.clear();
+                    state.cert_ready_refetch_ids.clear();
                     state.clear_uninserted_fetched();
                     state.pull_retry_count = 0;
                     state.last_pull_progress_at_ms = Some(now_ms);
@@ -4328,7 +4451,10 @@ impl RevocationCatchupTracker {
                             // Only admit records whose hash was requested from this peer.
                             if state.requested_ids.remove(&hash) {
                                 if !set.contains_hash(&hash) {
-                                    state.remember_uninserted_fetched(hash);
+                                    let cert_authority = record
+                                        .needs_certificate_authority()
+                                        .zip(record.issuer_user_id());
+                                    state.remember_uninserted_fetched(hash, cert_authority);
                                 }
                                 accepted.push(record);
                             }
@@ -10298,8 +10424,30 @@ mod tests {
             }
             assert!(!b.is_agent_revoked(&agent.agent_id()));
 
-            // Certificate arrives locally; tracker re-queries once and converges.
-            tb.note_certificate_evidence_changed();
+            // Wrong-owner or unrelated-agent certificates must NOT unpark the record.
+            let wrong_owner = crate::identity::UserKeypair::generate().unwrap();
+            let other_agent = crate::identity::AgentKeypair::generate().unwrap();
+            assert!(!tb.note_certificate_stored(
+                0,
+                agent.agent_id(),
+                wrong_owner.user_id(),
+                [0xAA; 32],
+            ));
+            assert!(!tb.note_certificate_stored(
+                0,
+                other_agent.agent_id(),
+                owner.user_id(),
+                [0xBB; 32],
+            ));
+            assert!(tb.poll_peer_outbound(ia, 1, &db, &b, 250).0.is_empty());
+
+            // Matching (subject, issuer) certificate unparks once and converges.
+            let cert_digest = crate::identity_authority::certificate_digest(&cert);
+            assert!(tb.note_certificate_stored(0, agent.agent_id(), owner.user_id(), cert_digest));
+            assert!(
+                !tb.note_certificate_stored(0, agent.agent_id(), owner.user_id(), cert_digest),
+                "duplicate cert event from same source must be deduplicated"
+            );
             let mut converged = false;
             for m in tb.poll_peer_outbound(ia, 1, &db, &b, 500).0 {
                 q.push_back((false, m));
