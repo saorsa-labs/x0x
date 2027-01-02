@@ -27100,6 +27100,7 @@ impl Agent {
         self.spawn_tracked(async move {
             let mut tracker = revocation::RevocationCatchupTracker::new();
             let worker_epoch = tokio::time::Instant::now();
+            let mut last_cert_evidence_stamp: Option<[u8; 32]> = None;
             loop {
                 if shutdown_token.is_cancelled() {
                     break;
@@ -27116,6 +27117,29 @@ impl Agent {
                 let next_retry_ms: Option<u64> = if is_disabled {
                     None
                 } else {
+                    let cert_stamp = {
+                        let blob_stats = announce_blob_cache.snapshot();
+                        let mut stamp = [0u8; 32];
+                        stamp[..8].copy_from_slice(&blob_stats.blob_fetches_ok.to_le_bytes());
+                        stamp[8..16].copy_from_slice(&blob_stats.blob_cache_hits.to_le_bytes());
+                        let discovery = cache.read().await;
+                        for entry in discovery.values() {
+                            if let Some(cert) = entry.agent_certificate.as_ref() {
+                                let d = identity_authority::certificate_digest(cert);
+                                for (dst, src) in stamp.iter_mut().zip(d.iter()) {
+                                    *dst ^= *src;
+                                }
+                            }
+                        }
+                        stamp
+                    };
+                    if let Some(prev) = last_cert_evidence_stamp {
+                        if prev != cert_stamp {
+                            tracker.note_certificate_evidence_changed();
+                        }
+                    }
+                    last_cert_evidence_stamp = Some(cert_stamp);
+
                     let _ = mark_seen_revocation_subjects(&revocation_set, &revocation_seen).await;
                     let plane_peers = network.gossip_plane_peers().await;
                     let sweep_deadline =
@@ -27123,7 +27147,11 @@ impl Agent {
                     let mut earliest_wait_ms: Option<u64> = None;
                     if !plane_peers.is_empty() {
                         let local_digest = revocation_set.read().await.catchup_digest();
-                        for peer in &plane_peers {
+                        'peer_sweep: for peer in &plane_peers {
+                            if tokio::time::Instant::now() >= sweep_deadline {
+                                earliest_wait_ms = Some(earliest_wait_ms.unwrap_or(250).min(250));
+                                break;
+                            }
                             let Some(conn_gen) =
                                 network.try_connection_generation(peer).ok().flatten()
                             else {
@@ -27150,8 +27178,14 @@ impl Agent {
                             for msg in outbound {
                                 let now_inst = tokio::time::Instant::now();
                                 if now_inst >= sweep_deadline {
-                                    earliest_wait_ms = Some(earliest_wait_ms.unwrap_or(250).min(250));
-                                    break;
+                                    let fail_ms = u64::try_from(worker_epoch.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX);
+                                    tracker.note_outbound_digest_send_failed(
+                                        &peer.0, conn_gen, fail_ms,
+                                    );
+                                    earliest_wait_ms =
+                                        Some(earliest_wait_ms.unwrap_or(250).min(250));
+                                    break 'peer_sweep;
                                 }
                                 let Some(encoded) = revocation::encode_catchup_message(&msg) else {
                                     continue;
@@ -60064,6 +60098,77 @@ mod tests {
         for agent in [&alice, &bob, &carol] {
             let _ = agent.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn sim_revocation_catchup_uninsertable_missing_cert_fetches_once_without_loop() {
+        let plane = "revocation-catchup-uninsertable-once";
+        let fabric = network::sim::SimFabric::new(314_006);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 46, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 46, 2, empty).await;
+
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        let agent = identity::AgentKeypair::generate().expect("agent");
+        let owner = identity::UserKeypair::generate().expect("owner");
+        let cert = identity::AgentCertificate::issue(&owner, &agent).expect("cert");
+        let owner_rec = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(agent.agent_id()),
+            owner.public_key(),
+            owner.secret_key(),
+            Agent::unix_timestamp_secs(),
+            None,
+        )
+        .expect("sign");
+        {
+            let mut set = alice.revocation_set.write().await;
+            assert!(set.verify_and_insert(owner_rec, Some(&cert)).expect("ins"));
+            set.mark_seen([revocation::SeenSubject::Agent(agent.agent_id())]);
+        }
+        // Keep snapshot bucket empty during the probe window so only 0x21 runs.
+        if let Ok(mut gate) = alice.revocation_snapshot_gate.lock() {
+            gate.boot_grace_until = None;
+            gate.tokens = 0;
+            gate.last_refill = std::time::Instant::now();
+        }
+
+        alice
+            .network()
+            .expect("alice net")
+            .connect_addr(std::net::SocketAddr::from(([198, 18, 46, 2], 5483)))
+            .await
+            .expect("connect");
+
+        // Wait across multiple 1 s / 2 s retry windows; Bob has no certificate for `agent`
+        // and must fetch the uninsertable record only once without looping.
+        tokio::time::sleep(std::time::Duration::from_millis(3_500)).await;
+        assert_eq!(
+            bob.revocation_catchup_records_received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "uninsertable missing-cert record must be fetched once, not re-downloaded every second"
+        );
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let conn_gen = alice
+            .network()
+            .expect("alice net")
+            .try_connection_generation(&bob_peer)
+            .expect("gen");
+        assert!(
+            !alice
+                .revocation_snapshot_gate
+                .lock()
+                .expect("alice gate")
+                .is_digest_capable_on(&bob.machine_id().0, conn_gen),
+            "unconverged peer must keep fallback snapshot eligibility"
+        );
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
     }
 
     /// #1868 review: machine subjects. A machine on a Known contact is

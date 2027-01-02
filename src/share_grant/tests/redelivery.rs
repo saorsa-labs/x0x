@@ -1164,7 +1164,17 @@ async fn share_grant_revocation_from_a_legacy_carrier_survives_restart() {
     // applies it. The helpers own the v3 write.
     let track = rust_fn_body(lib, "fn track_cert_recovery(");
     assert!(
-        track.contains("spawn_cert_recovery_task("),
+        track.contains("track_cert_recovery_with_catchup_wake("),
+        "track_cert_recovery must delegate to track_cert_recovery_with_catchup_wake"
+    );
+    let track_catchup = rust_fn_body(lib, "fn track_cert_recovery_from_catchup(");
+    assert!(
+        track_catchup.contains("track_cert_recovery_with_catchup_wake("),
+        "track_cert_recovery_from_catchup must delegate to track_cert_recovery_with_catchup_wake"
+    );
+    let track_inner = rust_fn_body(lib, "fn track_cert_recovery_with_catchup_wake(");
+    assert!(
+        track_inner.contains("spawn_cert_recovery_task("),
         "tracked recovery must start the batch that applies records"
     );
     let spawned = rust_fn_body(lib, "fn spawn_cert_recovery_task(");
