@@ -2334,6 +2334,7 @@ pub(crate) struct PeerReannounceGate {
     last_announce: Option<std::time::Instant>,
     last_topology_reset: Option<std::time::Instant>,
     pending: bool,
+    previous_interval: std::time::Duration,
 }
 
 impl PeerReannounceGate {
@@ -2350,6 +2351,7 @@ impl PeerReannounceGate {
             last_announce: None,
             last_topology_reset: None,
             pending: false,
+            previous_interval: min_interval,
         }
     }
 
@@ -2362,6 +2364,7 @@ impl PeerReannounceGate {
     }
 
     fn advance_backoff(&mut self) {
+        self.previous_interval = self.current_interval;
         self.current_interval = self
             .current_interval
             .saturating_mul(2)
@@ -2443,6 +2446,14 @@ impl PeerReannounceGate {
     pub(crate) fn note_announced(&mut self, now: std::time::Instant) {
         self.last_announce = Some(now);
         self.pending = false;
+    }
+
+    /// The announce this gate just allowed was suppressed as unchanged.
+    /// Nothing was flooded, so undo its back-off step: otherwise connects
+    /// with unchanged content would delay a later real change by up to
+    /// `max_interval`.
+    pub(crate) fn note_suppressed(&mut self) {
+        self.current_interval = self.previous_interval;
     }
 
     pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
@@ -7825,7 +7836,8 @@ pub struct AgentBuilder {
 /// Orders the builders of this agent's own identity announce: the explicit
 /// announce (`Agent::publish_identity_announcement`) and every heartbeat-style
 /// beat (`HeartbeatContext::announce`). One builder holds the lock from its
-/// `announced_at` read to its discovery self-write.
+/// `announced_at` read to its discovery self-write and its last announce
+/// frame. The lock also guards the record of the last broadcast.
 ///
 /// `upsert_discovered_agent` accepts an equal `announced_at`, so of two own
 /// announces in one clock second the later arrival wins. Without this order a
@@ -7833,7 +7845,70 @@ pub struct AgentBuilder {
 /// after the announce of that rename. The old name then stayed, locally and
 /// on peers, until the next heartbeat. With it, the announce that starts last
 /// reads the newest name and is also published and written last.
-type OwnAnnounceOrder = std::sync::Arc<tokio::sync::Mutex<()>>;
+type OwnAnnounceOrder = std::sync::Arc<tokio::sync::Mutex<OwnAnnounceState>>;
+
+/// What the mesh last received of this agent's own announce.
+#[derive(Debug, Default)]
+struct OwnAnnounceState {
+    /// `None` unless every V3 frame of the latest announce reached at least one
+    /// eager peer, so a solo start, a failed publish or a cancelled one never
+    /// suppresses the next connect announce.
+    last_broadcast: Option<OwnBroadcast>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OwnBroadcast {
+    content: [u8; 32],
+    at: tokio::time::Instant,
+}
+
+impl OwnAnnounceState {
+    /// Whether the mesh already holds `content` from less than `max_age` ago.
+    fn is_current(
+        &self,
+        content: [u8; 32],
+        now: tokio::time::Instant,
+        max_age: std::time::Duration,
+    ) -> bool {
+        self.last_broadcast.is_some_and(|last| {
+            last.content == content && now.saturating_duration_since(last.at) < max_age
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnnounceMode {
+    Always,
+    /// Skip the broadcast when the mesh already holds the same content from
+    /// within one heartbeat interval.
+    IfChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnnounceOutcome {
+    Published,
+    Suppressed,
+}
+
+/// Digest of everything the own identity and machine announces tell a peer,
+/// without `announced_at` and the signatures. Address and hint lists are
+/// compared as sets, because their collection order is not stable. `None`
+/// (an encoding failure) means "publish".
+fn own_announce_content_digest(
+    unsigned: &IdentityAnnouncementUnsigned,
+    self_name: Option<&str>,
+    machine_kem_public: Option<&[u8]>,
+    placement_digests: &[(identity::AgentId, [u8; 32])],
+) -> Option<[u8; 32]> {
+    let mut content = unsigned.clone();
+    content.announced_at = 0;
+    content.addresses.sort_unstable();
+    content.reachable_via.sort_unstable_by_key(|id| id.0);
+    content.relay_candidates.sort_unstable_by_key(|id| id.0);
+    let body =
+        bincode::serialize(&(content, self_name, machine_kem_public, placement_digests)).ok()?;
+    Some(*blake3::hash(&body).as_bytes())
+}
 
 /// Time between unconditional republishes of the revocation set and of the
 /// move activation bundles: the backstop for a node that joined or recovered
@@ -8808,15 +8883,58 @@ impl HeartbeatContext {
         &self,
         trigger: bandwidth_stats::IdentityPublishTrigger,
     ) -> error::Result<()> {
-        self.announce_with_options(true, trigger).await
+        self.announce_with_options(true, trigger, AnnounceMode::Always)
+            .await
+            .map(|_| ())
     }
 
     async fn announce_with_options(
         &self,
         include_control_carriers: bool,
         trigger: bandwidth_stats::IdentityPublishTrigger,
-    ) -> error::Result<()> {
-        let own_announce_guard = self.own_announce_order.lock().await;
+        mode: AnnounceMode,
+    ) -> error::Result<AnnounceOutcome> {
+        let outcome = self.publish_own_announce(trigger, mode).await?;
+        // The carriers have their own change gates, and the move-activation
+        // gate serves newly connected peers, so a suppressed announce does
+        // not skip them.
+        if include_control_carriers {
+            self.publish_control_carriers().await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Publish one announce frame; `true` if it reached an eager peer.
+    async fn publish_announce_frame(
+        &self,
+        topic: &str,
+        payload: Vec<u8>,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
+        label: &str,
+    ) -> bool {
+        match self
+            .runtime
+            .pubsub()
+            .publish_with_fanout(topic.to_string(), payload.into())
+            .await
+        {
+            Ok(fan_out) => {
+                bandwidth_stats::stats().record_identity_publish(trigger);
+                fan_out > 0
+            }
+            Err(e) => {
+                tracing::debug!("heartbeat: {label} publish failed: {e}");
+                false
+            }
+        }
+    }
+
+    async fn publish_own_announce(
+        &self,
+        trigger: bandwidth_stats::IdentityPublishTrigger,
+        mode: AnnounceMode,
+    ) -> error::Result<AnnounceOutcome> {
+        let mut own_announce = self.own_announce_order.lock().await;
         let machine_public_key = self
             .identity
             .machine_keypair()
@@ -8931,6 +9049,37 @@ impl HeartbeatContext {
             reachable_via: reachable_via.clone(),
             relay_candidates: relay_candidates.clone(),
         };
+        let self_name = self.current_self_name();
+        let placement_digests = {
+            let state = self.move_state.read().await;
+            state
+                .placement(&unsigned.agent_id)
+                .map(|record| vec![(unsigned.agent_id, record.digest())])
+                .unwrap_or_default()
+        };
+        let content = own_announce_content_digest(
+            &unsigned,
+            self_name.as_deref(),
+            self.machine_kem_public.as_deref(),
+            &placement_digests,
+        );
+        if mode == AnnounceMode::IfChanged
+            && content.is_some_and(|content| {
+                own_announce.is_current(
+                    content,
+                    tokio::time::Instant::now(),
+                    std::time::Duration::from_secs(self.interval_secs),
+                )
+            })
+        {
+            tracing::debug!(
+                target: "x0x::discovery",
+                ?trigger,
+                "own announcement unchanged since the last broadcast; not re-flooded"
+            );
+            return Ok(AnnounceOutcome::Suppressed);
+        }
+        own_announce.last_broadcast = None;
         let unsigned_bytes = bincode::serialize(&unsigned).map_err(|e| {
             error::IdentityError::Serialization(format!(
                 "heartbeat: failed to serialize announcement: {e}"
@@ -8956,7 +9105,7 @@ impl HeartbeatContext {
             .as_bytes()
             .to_vec();
         let announcement = IdentityAnnouncement {
-            self_name: self.current_self_name(),
+            self_name,
             agent_id: unsigned.agent_id,
             machine_id: unsigned.machine_id,
             user_id: unsigned.user_id,
@@ -9089,6 +9238,8 @@ impl HeartbeatContext {
         } else {
             0
         };
+        let mut frames = 1_u32;
+        let mut frames_delivered = 0_u32;
         match announce_v3::IdentityAnnouncementV3::build_from_v2(
             &announcement,
             self.identity.machine_keypair().secret_key(),
@@ -9097,19 +9248,15 @@ impl HeartbeatContext {
             Ok(mut v3) => {
                 match announce_v3::serialize_v3(&v3) {
                     Ok(v3_encoded) => {
-                        if let Err(e) = self
-                            .runtime
-                            .pubsub()
-                            .publish(
-                                IDENTITY_ANNOUNCE_TOPIC.to_string(),
-                                bytes::Bytes::from(v3_encoded),
+                        frames_delivered += u32::from(
+                            self.publish_announce_frame(
+                                IDENTITY_ANNOUNCE_TOPIC,
+                                v3_encoded,
+                                trigger,
+                                "v3",
                             )
-                            .await
-                        {
-                            tracing::debug!("heartbeat: v3 publish failed: {e}");
-                        } else {
-                            bandwidth_stats::stats().record_identity_publish(trigger);
-                        }
+                            .await,
+                        );
                     }
                     Err(e) => tracing::debug!("heartbeat: v3 serialize failed: {e}"),
                 }
@@ -9118,24 +9265,21 @@ impl HeartbeatContext {
                         .self_name_ever_set
                         .load(std::sync::atomic::Ordering::Acquire);
                 if publish_v31 {
+                    frames += 1;
                     if let Err(e) = v3.sign_v3_1(self.identity.machine_keypair().secret_key()) {
                         tracing::debug!("heartbeat: v3.1 resign failed: {e}");
                     } else {
                         match announce_v3::serialize_v3_1(&v3) {
                             Ok(v31_encoded) => {
-                                if let Err(e) = self
-                                    .runtime
-                                    .pubsub()
-                                    .publish(
-                                        IDENTITY_ANNOUNCE_TOPIC.to_string(),
-                                        bytes::Bytes::from(v31_encoded),
+                                frames_delivered += u32::from(
+                                    self.publish_announce_frame(
+                                        IDENTITY_ANNOUNCE_TOPIC,
+                                        v31_encoded,
+                                        trigger,
+                                        "v3.1",
                                     )
-                                    .await
-                                {
-                                    tracing::debug!("heartbeat: v3.1 publish failed: {e}");
-                                } else {
-                                    bandwidth_stats::stats().record_identity_publish(trigger);
-                                }
+                                    .await,
+                                );
                             }
                             Err(e) => tracing::debug!("heartbeat: v3.1 serialize failed: {e}"),
                         }
@@ -9192,7 +9336,6 @@ impl HeartbeatContext {
             discovered_agent,
         )
         .await;
-        drop(own_announce_guard);
 
         // ADR-0043 §2.1: publish the V3 machine announcement (enrollment
         // KEM key + placement digests + capability advert) on its own
@@ -9201,14 +9344,7 @@ impl HeartbeatContext {
         // digests advertise the owner-verified record per resident agent
         // so peers can fetch-on-miss via blob v2.
         if self.machine_kem_public.is_some() {
-            let placement_digests = {
-                let state = self.move_state.read().await;
-                let local_agent = unsigned.agent_id;
-                state
-                    .placement(&local_agent)
-                    .map(|record| vec![(local_agent, record.digest())])
-                    .unwrap_or_default()
-            };
+            frames += 1;
             let unsigned_v3 = MachineAnnouncementV3Unsigned {
                 base: machine_announcement.to_unsigned(),
                 machine_kem_public_key: self.machine_kem_public.clone().unwrap_or_default(),
@@ -9232,21 +9368,15 @@ impl HeartbeatContext {
                             };
                             match bincode::serialize(&v3) {
                                 Ok(bytes) => {
-                                    if let Err(e) = self
-                                        .runtime
-                                        .pubsub()
-                                        .publish(
-                                            MACHINE_ANNOUNCE_V3_TOPIC.to_string(),
-                                            bytes::Bytes::from(bytes),
+                                    frames_delivered += u32::from(
+                                        self.publish_announce_frame(
+                                            MACHINE_ANNOUNCE_V3_TOPIC,
+                                            bytes,
+                                            trigger,
+                                            "V3 machine",
                                         )
-                                        .await
-                                    {
-                                        tracing::debug!(
-                                            "heartbeat: V3 machine publish failed: {e}"
-                                        );
-                                    } else {
-                                        bandwidth_stats::stats().record_identity_publish(trigger);
-                                    }
+                                        .await,
+                                    );
                                 }
                                 Err(e) => {
                                     tracing::debug!("heartbeat: V3 machine encode failed: {e}")
@@ -9264,10 +9394,16 @@ impl HeartbeatContext {
             }
         }
 
-        if !include_control_carriers {
-            return Ok(());
+        if frames_delivered == frames {
+            own_announce.last_broadcast = content.map(|content| OwnBroadcast {
+                content,
+                at: tokio::time::Instant::now(),
+            });
         }
+        Ok(AnnounceOutcome::Published)
+    }
 
+    async fn publish_control_carriers(&self) -> error::Result<()> {
         // One announce at a time: an off-cycle announce that overlaps a beat
         // must see what that beat published.
         let mut carriers = self.carriers.lock().await;
@@ -19928,7 +20064,11 @@ impl Agent {
         self.start_identity_listener().await?;
         // Held to the end of this function: the `announced_at` and self-name
         // reads, every publish and the discovery self-write.
-        let _own_announce_guard = self.own_announce_order.lock().await;
+        let mut own_announce = self.own_announce_order.lock().await;
+        // This path may disclose other content than a beat does and sends no
+        // V3 machine announce, so the next connect announce must not be
+        // suppressed.
+        own_announce.last_broadcast = None;
 
         let network_status = if let Some(network) = self.network.as_ref() {
             network.node_status().await
@@ -28224,14 +28364,15 @@ impl Agent {
         ))
     }
 
-    /// Publish a fresh identity announcement now, off the heartbeat cycle
-    /// (#1040: an enrolled owner machine just connected and may have
-    /// restarted with an empty discovery cache). The caller rate-limits.
-    /// A no-op without a gossip runtime and network.
+    /// Publish an identity announcement now, off the heartbeat cycle (#1040:
+    /// an enrolled owner machine just connected), unless the mesh already
+    /// holds the same content from within one heartbeat interval. The caller
+    /// rate-limits. A no-op without a gossip runtime and network.
     pub(crate) async fn reannounce_identity(&self) -> error::Result<()> {
         self.reannounce_identity_with_options(
             true,
             bandwidth_stats::IdentityPublishTrigger::OnConnect,
+            AnnounceMode::IfChanged,
         )
         .await
     }
@@ -28244,6 +28385,7 @@ impl Agent {
         self.reannounce_identity_with_options(
             false,
             bandwidth_stats::IdentityPublishTrigger::OnChange,
+            AnnounceMode::Always,
         )
         .await
     }
@@ -28252,6 +28394,7 @@ impl Agent {
         &self,
         include_control_carriers: bool,
         trigger: bandwidth_stats::IdentityPublishTrigger,
+        mode: AnnounceMode,
     ) -> error::Result<()> {
         let (Some(runtime), Some(network)) = (&self.gossip_runtime, &self.network) else {
             return Ok(());
@@ -28278,8 +28421,9 @@ impl Agent {
             own_announce_order: std::sync::Arc::clone(&self.own_announce_order),
             revocation_seen: self.revocation_seen_sources(),
         };
-        ctx.announce_with_options(include_control_carriers, trigger)
+        ctx.announce_with_options(include_control_carriers, trigger, mode)
             .await
+            .map(|_| ())
     }
 
     /// Outbound identity gate shared by every lane a peer connection can
@@ -30049,11 +30193,18 @@ impl Agent {
                     }
                 };
                 if let Some(trigger) = announce_trigger {
-                    if let Err(e) = ctx
-                        .announce_with_options(include_control_carriers, trigger)
+                    let mode = if trigger == bandwidth_stats::IdentityPublishTrigger::OnConnect {
+                        AnnounceMode::IfChanged
+                    } else {
+                        AnnounceMode::Always
+                    };
+                    match ctx
+                        .announce_with_options(include_control_carriers, trigger, mode)
                         .await
                     {
-                        tracing::warn!("identity heartbeat announce failed: {e}");
+                        Ok(AnnounceOutcome::Published) => {}
+                        Ok(AnnounceOutcome::Suppressed) => peer_gate.note_suppressed(),
+                        Err(e) => tracing::warn!("identity heartbeat announce failed: {e}"),
                     }
                 }
             }
@@ -71489,6 +71640,8 @@ mod issue1239_send_deadline_tests;
 
 #[cfg(test)]
 mod announce_rename_order_tests;
+#[cfg(test)]
+mod announce_suppression_tests;
 #[cfg(test)]
 #[path = "identity_user_consent_persist_tests.rs"]
 mod identity_user_consent_persist_tests;
