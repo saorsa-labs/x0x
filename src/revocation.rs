@@ -1408,6 +1408,60 @@ pub(crate) fn encode_empty_set_statement() -> Result<Vec<u8>, bincode::Error> {
     encode_revocation_batch(&[round_marker_record(&empty_set_statement_marker())])
 }
 
+fn delta_marker_record() -> RevocationRecord {
+    RevocationRecord {
+        subject: RevokedSubject::Machine(MachineId([0u8; 32])),
+        issuer_public_key: ROUND_MARKER_ISSUER.to_vec(),
+        revoked_at: 0,
+        reason: Some("x0x-revocation-delta-v1".to_string()),
+        signature: Vec::new(),
+    }
+}
+
+/// Encode newly verified revocation records as non-snapshot delta batches.
+///
+/// Each batch ends with [`delta_marker_record`], which [`decode_revocation_batch`]
+/// strips before ingest while `#1116` quarantined waiters classify it as
+/// [`BatchRound::Invalid`] so a partial delta never masquerades as the sender's
+/// full carrier set.
+pub(crate) fn encode_revocation_delta_batches(
+    records: &[RevocationRecord],
+) -> Result<Vec<Vec<u8>>, bincode::Error> {
+    let mut ordered: Vec<(&RevocationRecord, [u8; 32])> = records
+        .iter()
+        .filter(|record| !is_round_marker(record))
+        .map(|record| (record, record.record_hash()))
+        .collect();
+    ordered.sort_by_key(|(_, hash)| *hash);
+    ordered.dedup_by_key(|(_, hash)| *hash);
+
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut current: Vec<RevocationRecord> = Vec::new();
+    let mut current_bytes = 0usize;
+    for (record, _) in ordered {
+        let size = usize::try_from(bincode::serialized_size(record)?)
+            .unwrap_or(usize::MAX)
+            .saturating_add(16);
+        if size.saturating_add(ROUND_MARKER_MAX_BYTES) > MAX_REVOCATION_PAYLOAD_BYTES {
+            continue;
+        }
+        if !current.is_empty() && current_bytes.saturating_add(size) > REVOCATION_BATCH_TARGET_BYTES
+        {
+            current.push(delta_marker_record());
+            out.push(encode_revocation_batch(&current)?);
+            current.clear();
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(size);
+        current.push(record.clone());
+    }
+    if !current.is_empty() {
+        current.push(delta_marker_record());
+        out.push(encode_revocation_batch(&current)?);
+    }
+    Ok(out)
+}
+
 /// Record one remote carrier snapshot (#1116).
 ///
 /// A topic that is not a revocation carrier is ignored. A carrier that is
@@ -3343,8 +3397,19 @@ pub(crate) const MAX_PENDING_REQUESTED_IDS_PER_PEER: usize = 2_048;
 pub(crate) const MAX_TRACKED_CATCHUP_PEERS: usize = 1_024;
 
 const CATCHUP_RATE_WINDOW_SECS: u64 = 60;
+const MAX_INBOUND_DIGESTS_PER_WINDOW: u32 = 16;
 const MAX_INBOUND_QUERY_IDS_PER_WINDOW: u32 = 64;
 const MAX_INBOUND_FETCH_RECORDS_PER_WINDOW: u32 = 256;
+const MAX_INBOUND_CONVERGED_PER_WINDOW: u32 = 32;
+
+const CATCHUP_INITIAL_RETRY_MS: u64 = 1_000;
+const CATCHUP_MAX_RETRY_MS: u64 = 8_000;
+const CATCHUP_REPLY_DIGEST_DEBOUNCE_MS: u64 = 250;
+const MAX_UNSPOKEN_DIGEST_RETRIES: u8 = 3;
+const MAX_SPOKEN_DIGEST_RETRIES: u8 = 8;
+const MAX_PULL_RETRIES: u8 = 16;
+const MAX_RETRY_FETCH_IDS_PER_TICK: usize = 64;
+const PULL_RESUME_WATERMARK: usize = MAX_PENDING_REQUESTED_IDS_PER_PEER / 2;
 
 /// Compact BLAKE3 set-digest advertised on connect to reconcile revocations
 /// without flooding multi-carrier gossip snapshots when sets already match.
@@ -3374,6 +3439,10 @@ pub(crate) enum RevocationCatchupMessage {
     },
     RecordsBatch {
         records: Vec<Vec<u8>>,
+    },
+    Converged {
+        digest: [u8; 32],
+        needs_authority_snapshot: bool,
     },
 }
 
@@ -3444,50 +3513,188 @@ struct CatchupWindowAllowance {
 
 impl CatchupWindowAllowance {
     fn take(&mut self, now_unix: u64, limit: u32) -> bool {
+        self.take_n(now_unix, 1, limit)
+    }
+
+    fn take_n(&mut self, now_unix: u64, amount: u32, limit: u32) -> bool {
+        if amount == 0 || amount > limit {
+            return false;
+        }
         if self.used == 0
             || now_unix.saturating_sub(self.window_started) >= CATCHUP_RATE_WINDOW_SECS
         {
             self.window_started = now_unix;
             self.used = 0;
         }
-        if self.used >= limit {
+        if self.used.saturating_add(amount) > limit {
             return false;
         }
-        self.used += 1;
+        self.used = self.used.saturating_add(amount);
         true
     }
+}
+
+fn retry_backoff_ms(attempt: u8) -> u64 {
+    let factor = 1u64 << u32::from(attempt.min(3));
+    CATCHUP_INITIAL_RETRY_MS
+        .saturating_mul(factor)
+        .min(CATCHUP_MAX_RETRY_MS)
 }
 
 #[derive(Debug)]
 struct PeerCatchupState {
     generation: u64,
-    digest_sent: bool,
-    last_remote_digest: Option<[u8; 32]>,
+    lru_seq: u64,
+    peer_spoke_catchup: bool,
+    remote_needs_authority_snapshot: Option<bool>,
+    last_sent_local_digest: Option<[u8; 32]>,
+    last_digest_sent_at_ms: Option<u64>,
+    digest_retry_count: u8,
+    peer_converged_local_digest: Option<[u8; 32]>,
+    pull_target_digest: Option<[u8; 32]>,
+    converged_remote_digest: Option<[u8; 32]>,
+    converged_ack_sent_for: Option<[u8; 32]>,
+    last_converged_ack_at_ms: Option<u64>,
     expected_offset: Option<u32>,
+    paused_next_offset: Option<u32>,
     pages_queried: u32,
     requested_ids: HashSet<[u8; 32]>,
+    awaited_ingest_ids: HashSet<[u8; 32]>,
+    last_pull_progress_at_ms: Option<u64>,
+    pull_retry_count: u8,
+    digest_allowance: CatchupWindowAllowance,
     query_allowance: CatchupWindowAllowance,
     fetch_allowance: CatchupWindowAllowance,
+    converged_allowance: CatchupWindowAllowance,
 }
 
 impl PeerCatchupState {
-    fn new(generation: u64) -> Self {
+    fn new(generation: u64, lru_seq: u64) -> Self {
         Self {
             generation,
-            digest_sent: false,
-            last_remote_digest: None,
+            lru_seq,
+            peer_spoke_catchup: false,
+            remote_needs_authority_snapshot: None,
+            last_sent_local_digest: None,
+            last_digest_sent_at_ms: None,
+            digest_retry_count: 0,
+            peer_converged_local_digest: None,
+            pull_target_digest: None,
+            converged_remote_digest: None,
+            converged_ack_sent_for: None,
+            last_converged_ack_at_ms: None,
             expected_offset: None,
+            paused_next_offset: None,
             pages_queried: 0,
             requested_ids: HashSet::new(),
+            awaited_ingest_ids: HashSet::new(),
+            last_pull_progress_at_ms: None,
+            pull_retry_count: 0,
+            digest_allowance: CatchupWindowAllowance::default(),
             query_allowance: CatchupWindowAllowance::default(),
             fetch_allowance: CatchupWindowAllowance::default(),
+            converged_allowance: CatchupWindowAllowance::default(),
         }
     }
 
     fn reset_for_generation(&mut self, generation: u64) {
         if self.generation != generation {
-            *self = Self::new(generation);
+            self.generation = generation;
+            self.peer_spoke_catchup = false;
+            self.remote_needs_authority_snapshot = None;
+            self.last_sent_local_digest = None;
+            self.last_digest_sent_at_ms = None;
+            self.digest_retry_count = 0;
+            self.peer_converged_local_digest = None;
+            self.pull_target_digest = None;
+            self.converged_remote_digest = None;
+            self.converged_ack_sent_for = None;
+            self.last_converged_ack_at_ms = None;
+            self.expected_offset = None;
+            self.paused_next_offset = None;
+            self.pages_queried = 0;
+            self.requested_ids.clear();
+            self.awaited_ingest_ids.clear();
+            self.last_pull_progress_at_ms = None;
+            self.pull_retry_count = 0;
         }
+    }
+
+    fn nudge_stalled_pull(
+        &mut self,
+        set: &RevocationSet,
+        now_ms: u64,
+        out: &mut Vec<RevocationCatchupMessage>,
+    ) -> bool {
+        self.requested_ids.retain(|id| !set.contains_hash(id));
+        self.awaited_ingest_ids.retain(|id| !set.contains_hash(id));
+        if !self.requested_ids.is_empty() {
+            let mut retry_ids: Vec<[u8; 32]> = self.requested_ids.iter().copied().collect();
+            retry_ids.sort_unstable();
+            retry_ids.truncate(MAX_RETRY_FETCH_IDS_PER_TICK);
+            for chunk in retry_ids.chunks(MAX_CATCHUP_FETCH_IDS) {
+                out.push(RevocationCatchupMessage::FetchRecords {
+                    ids: chunk.to_vec(),
+                });
+            }
+            self.last_pull_progress_at_ms = Some(now_ms);
+            return true;
+        }
+        if let Some(off) = self.expected_offset {
+            out.push(RevocationCatchupMessage::QueryIds { offset: off });
+            self.last_pull_progress_at_ms = Some(now_ms);
+            return true;
+        }
+        if let Some(resume_off) = self.paused_next_offset {
+            if self.pages_queried < MAX_CATCHUP_ID_PAGES {
+                self.paused_next_offset = None;
+                self.pages_queried = self.pages_queried.saturating_add(1);
+                self.expected_offset = Some(resume_off);
+                self.last_pull_progress_at_ms = Some(now_ms);
+                out.push(RevocationCatchupMessage::QueryIds { offset: resume_off });
+                return true;
+            }
+            self.paused_next_offset = None;
+        }
+        if !self.awaited_ingest_ids.is_empty() {
+            self.awaited_ingest_ids.clear();
+            self.pages_queried = 1;
+            self.expected_offset = Some(0);
+            self.last_pull_progress_at_ms = Some(now_ms);
+            out.push(RevocationCatchupMessage::QueryIds { offset: 0 });
+            return true;
+        }
+        false
+    }
+
+    fn take_completed_pull_ack(
+        &mut self,
+        set: &RevocationSet,
+        now_ms: Option<u64>,
+    ) -> Option<RevocationCatchupMessage> {
+        self.requested_ids.retain(|id| !set.contains_hash(id));
+        self.awaited_ingest_ids.retain(|id| !set.contains_hash(id));
+        let target = self.pull_target_digest?;
+        if self.expected_offset.is_some()
+            || self.paused_next_offset.is_some()
+            || !self.requested_ids.is_empty()
+            || !self.awaited_ingest_ids.is_empty()
+        {
+            return None;
+        }
+        self.converged_remote_digest = Some(target);
+        self.pull_retry_count = 0;
+        if self.converged_ack_sent_for == Some(target) {
+            return None;
+        }
+        self.converged_ack_sent_for = Some(target);
+        if let Some(ms) = now_ms {
+            self.last_converged_ack_at_ms = Some(ms);
+        }
+        Some(RevocationCatchupMessage::Converged {
+            digest: target,
+            needs_authority_snapshot: set.revocation_resync_required(),
+        })
     }
 }
 
@@ -3496,14 +3703,16 @@ pub(crate) struct RevocationCatchupOutcome {
     pub(crate) replies: Vec<RevocationCatchupMessage>,
     pub(crate) records_to_ingest: Vec<RevocationRecord>,
     pub(crate) remote_digest: Option<RevocationSetDigest>,
+    pub(crate) peer_converged_with_local: bool,
 }
 
 /// Bounded per-peer state machine driving on-connect revocation set-digest
-/// comparison and missing-record pull.
+/// comparison, missing-record pull, convergence confirmation, and retries.
 #[derive(Debug, Default)]
 pub(crate) struct RevocationCatchupTracker {
     peers: HashMap<[u8; 32], PeerCatchupState>,
-    order: std::collections::VecDeque<[u8; 32]>,
+    order: std::collections::BTreeMap<u64, [u8; 32]>,
+    next_lru_seq: u64,
 }
 
 impl RevocationCatchupTracker {
@@ -3513,34 +3722,61 @@ impl RevocationCatchupTracker {
     }
 
     fn peer_state(&mut self, peer: [u8; 32], generation: u64) -> &mut PeerCatchupState {
+        let seq = self.next_lru_seq;
+        self.next_lru_seq = self.next_lru_seq.wrapping_add(1);
         if !self.peers.contains_key(&peer) {
             while self.peers.len() >= MAX_TRACKED_CATCHUP_PEERS {
-                let Some(oldest) = self.order.pop_front() else {
+                let Some((_, oldest)) = self.order.pop_first() else {
                     break;
                 };
                 self.peers.remove(&oldest);
             }
-            self.order.push_back(peer);
-            self.peers.insert(peer, PeerCatchupState::new(generation));
         }
-        let state = self
-            .peers
-            .entry(peer)
-            .or_insert_with(|| PeerCatchupState::new(generation));
-        state.reset_for_generation(generation);
+        let state = match self.peers.entry(peer) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let held = entry.into_mut();
+                self.order.remove(&held.lru_seq);
+                held.lru_seq = seq;
+                held.reset_for_generation(generation);
+                held
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(PeerCatchupState::new(generation, seq))
+            }
+        };
+        self.order.insert(seq, peer);
         state
     }
 
+    #[cfg(test)]
     pub(crate) fn has_sent_digest(&self, peer: &[u8; 32], generation: u64) -> bool {
-        self.peers
-            .get(peer)
-            .is_some_and(|state| state.generation == generation && state.digest_sent)
+        self.peers.get(peer).is_some_and(|state| {
+            state.generation == generation && state.last_sent_local_digest.is_some()
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn clear_peer(&mut self, peer: &[u8; 32]) {
-        self.peers.remove(peer);
+        if let Some(removed) = self.peers.remove(peer) {
+            self.order.remove(&removed.lru_seq);
+        }
     }
 
+    /// Record a failed outbound digest send without clearing rate-limit windows.
+    pub(crate) fn note_outbound_digest_send_failed(
+        &mut self,
+        peer: &[u8; 32],
+        generation: u64,
+        now_ms: u64,
+    ) {
+        if let Some(state) = self.peers.get_mut(peer) {
+            if state.generation == generation {
+                state.last_digest_sent_at_ms = Some(now_ms);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn prepare_connect_digest(
         &mut self,
         peer: [u8; 32],
@@ -3549,13 +3785,142 @@ impl RevocationCatchupTracker {
     ) -> Option<RevocationCatchupMessage> {
         let digest = set.catchup_digest();
         let state = self.peer_state(peer, generation);
-        if state.digest_sent {
+        if state.last_sent_local_digest == Some(digest.digest) {
             return None;
         }
-        state.digest_sent = true;
+        state.last_sent_local_digest = Some(digest.digest);
+        state.digest_retry_count = 0;
         Some(RevocationCatchupMessage::Digest(digest))
     }
 
+    /// Poll outbound messages (initial/updated `Digest`, completed-pull `Converged`,
+    /// and bounded backoff retries) for one plane-admitted peer, returning any
+    /// frames to transmit now plus the delay in ms until the next scheduled retry.
+    pub(crate) fn poll_peer_outbound(
+        &mut self,
+        peer: [u8; 32],
+        generation: u64,
+        local: &RevocationSetDigest,
+        set: &RevocationSet,
+        now_ms: u64,
+    ) -> (Vec<RevocationCatchupMessage>, Option<u64>) {
+        let state = self.peer_state(peer, generation);
+        let mut outbound = Vec::new();
+        let mut next_wait_ms: Option<u64> = None;
+        let mut update_wait = |candidate: u64| {
+            next_wait_ms = Some(match next_wait_ms {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
+        };
+
+        if let Some(ack) = state.take_completed_pull_ack(set, Some(now_ms)) {
+            outbound.push(ack);
+        }
+
+        if state.peer_spoke_catchup
+            && state.remote_needs_authority_snapshot == Some(false)
+            && local.record_count == 0
+        {
+            state.peer_converged_local_digest = Some(local.digest);
+        }
+
+        let needs_digest_convergence = (local.record_count > 0
+            && state.peer_converged_local_digest != Some(local.digest)
+            && state.remote_needs_authority_snapshot != Some(true))
+            || !state.peer_spoke_catchup;
+        let max_digest_retries = if state.peer_spoke_catchup {
+            MAX_SPOKEN_DIGEST_RETRIES
+        } else {
+            MAX_UNSPOKEN_DIGEST_RETRIES
+        };
+
+        if state.last_sent_local_digest != Some(local.digest) {
+            state.last_sent_local_digest = Some(local.digest);
+            state.last_digest_sent_at_ms = Some(now_ms);
+            state.digest_retry_count = 0;
+            outbound.push(RevocationCatchupMessage::Digest(*local));
+            if needs_digest_convergence && state.digest_retry_count < max_digest_retries {
+                update_wait(retry_backoff_ms(0));
+            }
+        } else if needs_digest_convergence && state.digest_retry_count < max_digest_retries {
+            let last_sent = *state.last_digest_sent_at_ms.get_or_insert(now_ms);
+            let interval = retry_backoff_ms(state.digest_retry_count);
+            let elapsed = now_ms.saturating_sub(last_sent);
+            if elapsed >= interval {
+                state.digest_retry_count = state.digest_retry_count.saturating_add(1);
+                state.last_digest_sent_at_ms = Some(now_ms);
+                outbound.push(RevocationCatchupMessage::Digest(*local));
+                if state.digest_retry_count < max_digest_retries {
+                    update_wait(retry_backoff_ms(state.digest_retry_count));
+                }
+            } else {
+                update_wait(interval - elapsed);
+            }
+        }
+
+        if state.pull_target_digest.is_some()
+            && state.converged_remote_digest != state.pull_target_digest
+        {
+            state.requested_ids.retain(|id| !set.contains_hash(id));
+            state.awaited_ingest_ids.retain(|id| !set.contains_hash(id));
+            if let Some(ack) = state.take_completed_pull_ack(set, Some(now_ms)) {
+                outbound.push(ack);
+            } else if state.requested_ids.len() <= PULL_RESUME_WATERMARK
+                && state.expected_offset.is_none()
+                && state.paused_next_offset.is_some()
+            {
+                if let Some(resume_off) = state.paused_next_offset.take() {
+                    if state.pages_queried < MAX_CATCHUP_ID_PAGES {
+                        state.pages_queried = state.pages_queried.saturating_add(1);
+                        state.expected_offset = Some(resume_off);
+                        state.last_pull_progress_at_ms = Some(now_ms);
+                        outbound.push(RevocationCatchupMessage::QueryIds { offset: resume_off });
+                    }
+                }
+                if state.pull_retry_count < MAX_PULL_RETRIES {
+                    update_wait(retry_backoff_ms(state.pull_retry_count));
+                }
+            } else if (state.expected_offset.is_some()
+                || !state.requested_ids.is_empty()
+                || !state.awaited_ingest_ids.is_empty())
+                && state.pull_retry_count < MAX_PULL_RETRIES
+            {
+                let last_prog = *state.last_pull_progress_at_ms.get_or_insert(now_ms);
+                let interval = retry_backoff_ms(state.pull_retry_count);
+                let elapsed = now_ms.saturating_sub(last_prog);
+                if elapsed >= interval {
+                    if state.nudge_stalled_pull(set, now_ms, &mut outbound) {
+                        state.pull_retry_count = state.pull_retry_count.saturating_add(1);
+                        if state.pull_retry_count < MAX_PULL_RETRIES {
+                            update_wait(retry_backoff_ms(state.pull_retry_count));
+                        }
+                    }
+                } else {
+                    update_wait(interval - elapsed);
+                }
+            }
+        }
+
+        (outbound, next_wait_ms)
+    }
+
+    /// Check whether a peer's pull finished after newly received records were
+    /// verified and inserted into `set`, returning a `Converged` frame if ready.
+    pub(crate) fn note_ingest_complete(
+        &mut self,
+        peer: [u8; 32],
+        generation: u64,
+        set: &RevocationSet,
+    ) -> Option<RevocationCatchupMessage> {
+        let state = self.peers.get_mut(&peer)?;
+        if state.generation != generation {
+            return None;
+        }
+        state.take_completed_pull_ack(set, None)
+    }
+
+    #[cfg(test)]
     pub(crate) fn handle_message(
         &mut self,
         peer: [u8; 32],
@@ -3564,35 +3929,127 @@ impl RevocationCatchupTracker {
         set: &RevocationSet,
         now_unix: u64,
     ) -> RevocationCatchupOutcome {
+        self.handle_message_at_ms(
+            peer,
+            generation,
+            msg,
+            set,
+            now_unix,
+            now_unix.saturating_mul(1_000),
+        )
+    }
+
+    pub(crate) fn handle_message_at_ms(
+        &mut self,
+        peer: [u8; 32],
+        generation: u64,
+        msg: RevocationCatchupMessage,
+        set: &RevocationSet,
+        now_unix: u64,
+        now_ms: u64,
+    ) -> RevocationCatchupOutcome {
         let mut outcome = RevocationCatchupOutcome::default();
         match msg {
             RevocationCatchupMessage::Digest(remote) => {
+                let allowed = self
+                    .peer_state(peer, generation)
+                    .digest_allowance
+                    .take(now_unix, MAX_INBOUND_DIGESTS_PER_WINDOW);
+                if !allowed {
+                    return outcome;
+                }
                 let local = set.catchup_digest();
                 let state = self.peer_state(peer, generation);
+                state.peer_spoke_catchup = true;
+                state.remote_needs_authority_snapshot = Some(remote.needs_authority_snapshot);
                 outcome.remote_digest = Some(remote);
-                if !state.digest_sent {
-                    state.digest_sent = true;
+
+                let remote_matches_local = remote.digest == local.digest
+                    && remote.open_carriers == local.open_carriers
+                    && remote.record_count == local.record_count;
+
+                if state.last_sent_local_digest != Some(local.digest) {
+                    state.last_sent_local_digest = Some(local.digest);
+                    state.last_digest_sent_at_ms = Some(now_ms);
+                    state.digest_retry_count = 0;
                     outcome
                         .replies
                         .push(RevocationCatchupMessage::Digest(local));
+                } else {
+                    let last_sent = *state.last_digest_sent_at_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(last_sent) >= CATCHUP_REPLY_DIGEST_DEBOUNCE_MS
+                        && ((local.record_count > 0
+                            && state.peer_converged_local_digest != Some(local.digest))
+                            || remote_matches_local)
+                    {
+                        state.last_digest_sent_at_ms = Some(now_ms);
+                        outcome
+                            .replies
+                            .push(RevocationCatchupMessage::Digest(local));
+                    }
                 }
-                if remote.record_count == 0 || remote.digest == local.digest {
-                    state.last_remote_digest = Some(remote.digest);
+
+                if !remote.needs_authority_snapshot
+                    && (local.record_count == 0 || remote_matches_local)
+                {
+                    state.peer_converged_local_digest = Some(local.digest);
+                    outcome.peer_converged_with_local = true;
+                }
+
+                state.requested_ids.retain(|id| !set.contains_hash(id));
+                state.awaited_ingest_ids.retain(|id| !set.contains_hash(id));
+
+                if remote.record_count == 0 || remote_matches_local {
+                    state.pull_target_digest = Some(remote.digest);
+                    state.converged_remote_digest = Some(remote.digest);
+                    state.converged_ack_sent_for = Some(remote.digest);
                     state.expected_offset = None;
-                } else if state.last_remote_digest != Some(remote.digest) {
-                    state.last_remote_digest = Some(remote.digest);
+                    state.paused_next_offset = None;
+                    state.requested_ids.clear();
+                    state.awaited_ingest_ids.clear();
+                    state.pull_retry_count = 0;
+                } else if state.converged_remote_digest == Some(remote.digest) {
+                    let last_ack = *state.last_converged_ack_at_ms.get_or_insert(now_ms);
+                    if state.converged_ack_sent_for != Some(remote.digest)
+                        || now_ms.saturating_sub(last_ack) >= CATCHUP_REPLY_DIGEST_DEBOUNCE_MS
+                    {
+                        state.converged_ack_sent_for = Some(remote.digest);
+                        state.last_converged_ack_at_ms = Some(now_ms);
+                        outcome.replies.push(RevocationCatchupMessage::Converged {
+                            digest: remote.digest,
+                            needs_authority_snapshot: local.needs_authority_snapshot,
+                        });
+                    }
+                } else if state.pull_target_digest != Some(remote.digest) {
+                    state.pull_target_digest = Some(remote.digest);
+                    state.converged_remote_digest = None;
                     state.pages_queried = 1;
                     state.expected_offset = Some(0);
+                    state.paused_next_offset = None;
+                    state.requested_ids.clear();
+                    state.awaited_ingest_ids.clear();
+                    state.pull_retry_count = 0;
+                    state.last_pull_progress_at_ms = Some(now_ms);
                     outcome
                         .replies
                         .push(RevocationCatchupMessage::QueryIds { offset: 0 });
+                } else if let Some(ack) = state.take_completed_pull_ack(set, Some(now_ms)) {
+                    outcome.replies.push(ack);
+                } else {
+                    let last_prog = *state.last_pull_progress_at_ms.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(last_prog) >= CATCHUP_INITIAL_RETRY_MS {
+                        let _ = state.nudge_stalled_pull(set, now_ms, &mut outcome.replies);
+                    }
                 }
             }
             RevocationCatchupMessage::QueryIds { offset } => {
-                let allowed = self
-                    .peer_state(peer, generation)
-                    .query_allowance
-                    .take(now_unix, MAX_INBOUND_QUERY_IDS_PER_WINDOW);
+                let allowed = {
+                    let state = self.peer_state(peer, generation);
+                    state.peer_spoke_catchup = true;
+                    state
+                        .query_allowance
+                        .take(now_unix, MAX_INBOUND_QUERY_IDS_PER_WINDOW)
+                };
                 if !allowed {
                     return outcome;
                 }
@@ -3628,15 +4085,26 @@ impl RevocationCatchupTracker {
                 if state.expected_offset != Some(offset) {
                     return outcome;
                 }
+                state.peer_spoke_catchup = true;
+                state.pull_retry_count = 0;
+                state.last_pull_progress_at_ms = Some(now_ms);
+                state.requested_ids.retain(|id| !set.contains_hash(id));
+                state.awaited_ingest_ids.retain(|id| !set.contains_hash(id));
+
                 let mut missing = Vec::new();
-                for id in ids {
-                    if !set.contains_hash(&id)
-                        && !state.requested_ids.contains(&id)
-                        && state.requested_ids.len() < MAX_PENDING_REQUESTED_IDS_PER_PEER
-                    {
-                        state.requested_ids.insert(id);
-                        missing.push(id);
+                let mut paused_mid_page: Option<u32> = None;
+                for (idx, id) in ids.iter().copied().enumerate() {
+                    if set.contains_hash(&id) || state.requested_ids.contains(&id) {
+                        continue;
                     }
+                    if state.requested_ids.len() >= MAX_PENDING_REQUESTED_IDS_PER_PEER {
+                        paused_mid_page =
+                            Some(offset.saturating_add(u32::try_from(idx).unwrap_or(0)));
+                        break;
+                    }
+                    state.requested_ids.insert(id);
+                    state.awaited_ingest_ids.insert(id);
+                    missing.push(id);
                 }
                 for chunk in missing.chunks(MAX_CATCHUP_FETCH_IDS) {
                     outcome
@@ -3645,20 +4113,33 @@ impl RevocationCatchupTracker {
                             ids: chunk.to_vec(),
                         });
                 }
-                match next_offset {
-                    Some(next)
-                        if next > offset
-                            && state.pages_queried < MAX_CATCHUP_ID_PAGES
-                            && state.requested_ids.len() < MAX_PENDING_REQUESTED_IDS_PER_PEER =>
-                    {
-                        state.pages_queried = state.pages_queried.saturating_add(1);
-                        state.expected_offset = Some(next);
-                        outcome
-                            .replies
-                            .push(RevocationCatchupMessage::QueryIds { offset: next });
-                    }
-                    _ => {
-                        state.expected_offset = None;
+                if let Some(resume_at) = paused_mid_page {
+                    state.expected_offset = None;
+                    state.paused_next_offset = Some(resume_at);
+                } else {
+                    match next_offset {
+                        Some(next)
+                            if next > offset && state.pages_queried < MAX_CATCHUP_ID_PAGES =>
+                        {
+                            if state.requested_ids.len() < MAX_PENDING_REQUESTED_IDS_PER_PEER {
+                                state.pages_queried = state.pages_queried.saturating_add(1);
+                                state.expected_offset = Some(next);
+                                state.paused_next_offset = None;
+                                outcome
+                                    .replies
+                                    .push(RevocationCatchupMessage::QueryIds { offset: next });
+                            } else {
+                                state.expected_offset = None;
+                                state.paused_next_offset = Some(next);
+                            }
+                        }
+                        _ => {
+                            state.expected_offset = None;
+                            state.paused_next_offset = None;
+                            if let Some(ack) = state.take_completed_pull_ack(set, Some(now_ms)) {
+                                outcome.replies.push(ack);
+                            }
+                        }
                     }
                 }
             }
@@ -3666,10 +4147,16 @@ impl RevocationCatchupTracker {
                 if ids.is_empty() || ids.len() > MAX_CATCHUP_FETCH_IDS {
                     return outcome;
                 }
-                let allowed = self
-                    .peer_state(peer, generation)
-                    .fetch_allowance
-                    .take(now_unix, MAX_INBOUND_FETCH_RECORDS_PER_WINDOW);
+                let requested_count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+                let allowed = {
+                    let state = self.peer_state(peer, generation);
+                    state.peer_spoke_catchup = true;
+                    state.fetch_allowance.take_n(
+                        now_unix,
+                        requested_count,
+                        MAX_INBOUND_FETCH_RECORDS_PER_WINDOW,
+                    )
+                };
                 if !allowed {
                     return outcome;
                 }
@@ -3738,7 +4225,46 @@ impl RevocationCatchupTracker {
                         Err(_) => return RevocationCatchupOutcome::default(),
                     }
                 }
+                if !accepted.is_empty() {
+                    state.peer_spoke_catchup = true;
+                    state.pull_retry_count = 0;
+                    state.last_pull_progress_at_ms = Some(now_ms);
+                    if state.requested_ids.len() <= PULL_RESUME_WATERMARK
+                        && state.expected_offset.is_none()
+                    {
+                        if let Some(resume_off) = state.paused_next_offset.take() {
+                            if state.pages_queried < MAX_CATCHUP_ID_PAGES {
+                                state.pages_queried = state.pages_queried.saturating_add(1);
+                                state.expected_offset = Some(resume_off);
+                                outcome.replies.push(RevocationCatchupMessage::QueryIds {
+                                    offset: resume_off,
+                                });
+                            }
+                        }
+                    }
+                }
                 outcome.records_to_ingest = accepted;
+            }
+            RevocationCatchupMessage::Converged {
+                digest,
+                needs_authority_snapshot,
+            } => {
+                let allowed = self
+                    .peer_state(peer, generation)
+                    .converged_allowance
+                    .take(now_unix, MAX_INBOUND_CONVERGED_PER_WINDOW);
+                if !allowed {
+                    return outcome;
+                }
+                let local = set.catchup_digest();
+                let state = self.peer_state(peer, generation);
+                state.peer_spoke_catchup = true;
+                state.remote_needs_authority_snapshot = Some(needs_authority_snapshot);
+                if !needs_authority_snapshot && (local.record_count == 0 || digest == local.digest)
+                {
+                    state.peer_converged_local_digest = Some(local.digest);
+                    outcome.peer_converged_with_local = true;
+                }
             }
         }
         outcome
@@ -8967,11 +9493,13 @@ mod tests {
         ));
 
         let mut transferred_hashes = Vec::new();
+        let mut online_confirmed_offline_converged = false;
         while let Some((from_online, msg)) = queue.pop_front() {
             let wire = encode_catchup_message(&msg).expect("encode within cap");
             let decoded = decode_catchup_message(&wire).expect("decode clean");
             if from_online {
                 let out = t_offline.handle_message(id_online, 1, decoded, &offline, 1_200);
+                let ingested_any = !out.records_to_ingest.is_empty();
                 for rec in out.records_to_ingest {
                     transferred_hashes.push(rec.record_hash());
                     let c = rec.needs_certificate_authority().map(|_| &cert);
@@ -8980,18 +9508,35 @@ mod tests {
                 for reply in out.replies {
                     queue.push_back((false, reply));
                 }
+                if ingested_any {
+                    if let Some(ack) = t_offline.note_ingest_complete(id_online, 1, &offline) {
+                        queue.push_back((false, ack));
+                    }
+                }
             } else {
                 let out = t_online.handle_message(id_offline, 1, decoded, &online, 1_200);
                 assert!(
                     out.records_to_ingest.is_empty(),
                     "superset node must transfer zero records in reverse"
                 );
+                if out.peer_converged_with_local {
+                    assert_eq!(
+                        transferred_hashes.len(),
+                        4,
+                        "online must not mark offline converged before all 4 missing records are ingested"
+                    );
+                    online_confirmed_offline_converged = true;
+                }
                 for reply in out.replies {
                     queue.push_back((true, reply));
                 }
             }
         }
 
+        assert!(
+            online_confirmed_offline_converged,
+            "online must receive Converged proof once offline finishes ingesting"
+        );
         assert_eq!(transferred_hashes.len(), 4);
         assert!(!transferred_hashes.contains(&shared_rec.record_hash()));
         assert!(!transferred_hashes.contains(&stranger_self.record_hash()));
@@ -9000,5 +9545,479 @@ mod tests {
         assert!(offline.is_binding_revoked(&missed_agent.agent_id(), &missed_machine.machine_id()));
         assert!(offline.is_share_grant_revoked(&[0x77; 32], &owner.user_id()));
         assert!(!offline.is_agent_revoked(&stranger_agent.agent_id()));
+    }
+
+    #[test]
+    fn catchup_tracker_churn_keeps_order_bounded_and_preserves_reinserted_peer() {
+        let set = RevocationSet::new();
+        let mut tracker = RevocationCatchupTracker::new();
+        let hot_peer = [0xEE; 32];
+
+        for gen_idx in 1..=5_000u64 {
+            assert!(tracker
+                .prepare_connect_digest(hot_peer, gen_idx, &set)
+                .is_some());
+            tracker.clear_peer(&hot_peer);
+        }
+        assert_eq!(tracker.peers.len(), 0);
+        assert_eq!(tracker.order.len(), 0);
+
+        let peer_from_u32 = |n: u32| {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            id
+        };
+        assert!(tracker.prepare_connect_digest(hot_peer, 1, &set).is_some());
+        for i in 1..(MAX_TRACKED_CATCHUP_PEERS as u32) {
+            assert!(tracker
+                .prepare_connect_digest(peer_from_u32(i), 1, &set)
+                .is_some());
+        }
+        assert_eq!(tracker.peers.len(), MAX_TRACKED_CATCHUP_PEERS);
+        assert_eq!(tracker.order.len(), MAX_TRACKED_CATCHUP_PEERS);
+
+        // Touch `hot_peer` so its LRU sequence refreshes, then insert one new peer at cap.
+        assert!(tracker.prepare_connect_digest(hot_peer, 1, &set).is_none());
+        assert!(tracker
+            .prepare_connect_digest(peer_from_u32(99_999), 1, &set)
+            .is_some());
+        assert_eq!(tracker.peers.len(), MAX_TRACKED_CATCHUP_PEERS);
+        assert_eq!(tracker.order.len(), MAX_TRACKED_CATCHUP_PEERS);
+        assert!(
+            tracker.has_sent_digest(&hot_peer, 1),
+            "recently touched peer must not be prematurely evicted"
+        );
+        assert!(!tracker.has_sent_digest(&peer_from_u32(1), 1));
+    }
+
+    #[test]
+    fn catchup_fetch_records_rate_limit_charges_per_requested_id() {
+        let owner = crate::identity::UserKeypair::generate().unwrap();
+        let rec = RevocationRecord::sign(
+            RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id: [0x44; 32],
+                owner: owner.user_id(),
+                grant_expiry: 9_999_999,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        let rec_hash = rec.record_hash();
+        let mut set = RevocationSet::new();
+        assert!(set.verify_and_insert(rec, None).unwrap());
+
+        let mut tracker = RevocationCatchupTracker::new();
+        let peer = [0xC1; 32];
+        let mut batch_ids = vec![rec_hash];
+        for idx in 1..MAX_CATCHUP_FETCH_IDS {
+            batch_ids.push([idx as u8; 32]);
+        }
+        let frames_per_window =
+            MAX_INBOUND_FETCH_RECORDS_PER_WINDOW / (MAX_CATCHUP_FETCH_IDS as u32);
+        assert_eq!(
+            frames_per_window * (MAX_CATCHUP_FETCH_IDS as u32),
+            MAX_INBOUND_FETCH_RECORDS_PER_WINDOW
+        );
+
+        for _ in 0..frames_per_window {
+            let out = tracker.handle_message(
+                peer,
+                1,
+                RevocationCatchupMessage::FetchRecords {
+                    ids: batch_ids.clone(),
+                },
+                &set,
+                2_000,
+            );
+            assert_eq!(out.replies.len(), 1);
+        }
+
+        // Record #257 in the same 60 s window must be refused, even after a generation bump.
+        let over = tracker.handle_message(
+            peer,
+            2,
+            RevocationCatchupMessage::FetchRecords {
+                ids: vec![rec_hash],
+            },
+            &set,
+            2_030,
+        );
+        assert!(over.replies.is_empty());
+
+        let after_window = tracker.handle_message(
+            peer,
+            2,
+            RevocationCatchupMessage::FetchRecords {
+                ids: vec![rec_hash],
+            },
+            &set,
+            2_000 + CATCHUP_RATE_WINDOW_SECS,
+        );
+        assert_eq!(after_window.replies.len(), 1);
+    }
+
+    #[test]
+    fn encode_revocation_delta_batches_strips_marker_and_never_opens_closed_carrier() {
+        let authority = crate::identity::AgentKeypair::generate().unwrap();
+        let old_subject = crate::identity::AgentKeypair::generate().unwrap();
+        let new_subject = crate::identity::AgentKeypair::generate().unwrap();
+        let r_old = RevocationRecord::sign(
+            RevokedSubject::Agent(old_subject.agent_id()),
+            old_subject.public_key(),
+            old_subject.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+        let r_new = RevocationRecord::sign(
+            RevokedSubject::Agent(new_subject.agent_id()),
+            new_subject.public_key(),
+            new_subject.secret_key(),
+            1_100,
+            None,
+        )
+        .unwrap();
+
+        let delta_batches = encode_revocation_delta_batches(std::slice::from_ref(&r_new)).unwrap();
+        assert_eq!(delta_batches.len(), 1);
+        let (decoded, round) = decode_revocation_batch_with_round(&delta_batches[0]).unwrap();
+        assert_eq!(decoded, vec![r_new.clone()]);
+        assert_eq!(round, BatchRound::Invalid);
+
+        let mut quarantined = RevocationSet::quarantined_carrier(REVOCATION_CARRIER_V1);
+        assert!(quarantined.verify_and_insert(r_old, None).unwrap());
+        assert!(quarantined.verify_and_insert(r_new.clone(), None).unwrap());
+        assert!(quarantined.carrier_closed(REVOCATION_CARRIER_V1));
+        quarantined.observe_remote_carrier_batch(
+            REVOCATION_CARRIER_V1,
+            &authority.agent_id(),
+            &decoded,
+            round,
+            true,
+        );
+        assert!(
+            quarantined.carrier_closed(REVOCATION_CARRIER_V1),
+            "partial catch-up delta must never open a #1116 closed carrier as a full snapshot"
+        );
+    }
+
+    #[test]
+    fn catchup_inbound_digest_frames_are_rate_limited_per_peer() {
+        let mut tracker = RevocationCatchupTracker::new();
+        let set = RevocationSet::new();
+        let peer = [0xD2; 32];
+        let make_digest = |n: u32| {
+            RevocationCatchupMessage::Digest(RevocationSetDigest {
+                open_carriers: 7,
+                needs_authority_snapshot: false,
+                record_count: 100,
+                digest: *blake3::hash(&n.to_le_bytes()).as_bytes(),
+            })
+        };
+
+        let mut query_replies = 0usize;
+        for n in 1..=5_000u32 {
+            let out = tracker.handle_message(peer, 1, make_digest(n), &set, 1_000);
+            query_replies += out
+                .replies
+                .iter()
+                .filter(|m| matches!(m, RevocationCatchupMessage::QueryIds { .. }))
+                .count();
+        }
+        assert_eq!(
+            query_replies, MAX_INBOUND_DIGESTS_PER_WINDOW as usize,
+            "5,000 distinct Digest frames in 1 s must be capped to MAX_INBOUND_DIGESTS_PER_WINDOW"
+        );
+
+        // Generation churn within the same 60 s window must not reset the Digest allowance.
+        let same_window = tracker.handle_message(peer, 2, make_digest(9_999), &set, 1_030);
+        assert!(same_window.replies.is_empty());
+
+        // After the 60 s rate window rolls over, a new Digest is accepted again.
+        let next_window = tracker.handle_message(
+            peer,
+            2,
+            make_digest(10_000),
+            &set,
+            1_000 + CATCHUP_RATE_WINDOW_SECS,
+        );
+        assert!(next_window
+            .replies
+            .iter()
+            .any(|m| matches!(m, RevocationCatchupMessage::QueryIds { offset: 0 })));
+    }
+
+    #[test]
+    fn catchup_large_gap_over_2048_missing_records_resumes_paging_and_converges() {
+        let owner = crate::identity::UserKeypair::generate().unwrap();
+        let template = RevocationRecord::sign(
+            RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id: [0u8; 32],
+                owner: owner.user_id(),
+                grant_expiry: 9_999_999,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+
+        let total_records = 3_000usize;
+        let mut records_by_id = HashMap::with_capacity(total_records);
+        let mut all_ids = Vec::with_capacity(total_records);
+        for idx in 0..total_records {
+            let mut rec = template.clone();
+            let mut grant_id = [0u8; 32];
+            grant_id[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+            rec.subject = RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id,
+                owner: owner.user_id(),
+                grant_expiry: 9_999_999,
+            });
+            let id = rec.record_hash();
+            all_ids.push(id);
+            records_by_id.insert(id, bincode::serialize(&rec).unwrap());
+        }
+        all_ids.sort_unstable();
+
+        let remote_digest = *blake3::hash(b"three-thousand-records").as_bytes();
+        let mut requester = RevocationCatchupTracker::new();
+        let local_set = RevocationSet::new();
+        let peer = [0xA9; 32];
+
+        let init = requester.handle_message(
+            peer,
+            1,
+            RevocationCatchupMessage::Digest(RevocationSetDigest {
+                open_carriers: 7,
+                needs_authority_snapshot: false,
+                record_count: total_records as u32,
+                digest: remote_digest,
+            }),
+            &local_set,
+            1_000,
+        );
+        assert!(init
+            .replies
+            .contains(&RevocationCatchupMessage::QueryIds { offset: 0 }));
+
+        let mut pending_queries = std::collections::VecDeque::from([0u32]);
+        let mut pending_fetches: std::collections::VecDeque<Vec<[u8; 32]>> =
+            std::collections::VecDeque::new();
+        let mut ingested_ids = HashSet::with_capacity(total_records);
+
+        while pending_queries.front().is_some() || pending_fetches.front().is_some() {
+            while let Some(offset) = pending_queries.pop_front() {
+                let start = offset as usize;
+                let end = (start + MAX_CATCHUP_IDS_PER_PAGE).min(total_records);
+                let next_offset = (end < total_records).then_some(end as u32);
+                let out = requester.handle_message(
+                    peer,
+                    1,
+                    RevocationCatchupMessage::IdsPage {
+                        offset,
+                        total: total_records as u32,
+                        next_offset,
+                        ids: all_ids[start..end].to_vec(),
+                    },
+                    &local_set,
+                    1_000,
+                );
+                for reply in out.replies {
+                    match reply {
+                        RevocationCatchupMessage::QueryIds { offset: next } => {
+                            pending_queries.push_back(next);
+                        }
+                        RevocationCatchupMessage::FetchRecords { ids } => {
+                            pending_fetches.push_back(ids);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if let Some(fetch_ids) = pending_fetches.pop_front() {
+                let batch: Vec<Vec<u8>> = fetch_ids
+                    .iter()
+                    .map(|id| records_by_id.get(id).unwrap().clone())
+                    .collect();
+                let out = requester.handle_message(
+                    peer,
+                    1,
+                    RevocationCatchupMessage::RecordsBatch { records: batch },
+                    &local_set,
+                    1_000,
+                );
+                for rec in out.records_to_ingest {
+                    ingested_ids.insert(rec.record_hash());
+                }
+                for reply in out.replies {
+                    if let RevocationCatchupMessage::QueryIds { offset: next } = reply {
+                        pending_queries.push_back(next);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            ingested_ids.len(),
+            total_records,
+            "paging must resume past MAX_PENDING_REQUESTED_IDS_PER_PEER (2,048) and fetch all 3,000 records"
+        );
+    }
+
+    #[test]
+    fn catchup_recovers_every_dropped_frame_type_and_signals_convergence_only_after_ingest() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum DropKind {
+            Digest,
+            QueryIds,
+            IdsPage,
+            FetchRecords,
+            RecordsBatch,
+            Converged,
+        }
+
+        let matches_kind = |msg: &RevocationCatchupMessage, kind: DropKind| -> bool {
+            matches!(
+                (msg, kind),
+                (RevocationCatchupMessage::Digest(_), DropKind::Digest)
+                    | (
+                        RevocationCatchupMessage::QueryIds { .. },
+                        DropKind::QueryIds
+                    )
+                    | (RevocationCatchupMessage::IdsPage { .. }, DropKind::IdsPage)
+                    | (
+                        RevocationCatchupMessage::FetchRecords { .. },
+                        DropKind::FetchRecords
+                    )
+                    | (
+                        RevocationCatchupMessage::RecordsBatch { .. },
+                        DropKind::RecordsBatch
+                    )
+                    | (
+                        RevocationCatchupMessage::Converged { .. },
+                        DropKind::Converged
+                    )
+            )
+        };
+
+        let owner = crate::identity::UserKeypair::generate().unwrap();
+        let rec = RevocationRecord::sign(
+            RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id: [0x88; 32],
+                owner: owner.user_id(),
+                grant_expiry: 9_999_999,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            1_000,
+            None,
+        )
+        .unwrap();
+
+        for drop_kind in [
+            DropKind::Digest,
+            DropKind::QueryIds,
+            DropKind::IdsPage,
+            DropKind::FetchRecords,
+            DropKind::RecordsBatch,
+            DropKind::Converged,
+        ] {
+            let mut alice_set = RevocationSet::new();
+            assert!(alice_set.verify_and_insert(rec.clone(), None).unwrap());
+            let mut bob_set = RevocationSet::new();
+
+            let mut alice_tracker = RevocationCatchupTracker::new();
+            let mut bob_tracker = RevocationCatchupTracker::new();
+            let alice_id = [0xA1; 32];
+            let bob_id = [0xB2; 32];
+
+            let mut dropped_once = false;
+            let mut alice_confirmed_bob_converged = false;
+            let mut queue: std::collections::VecDeque<(bool, RevocationCatchupMessage)> =
+                std::collections::VecDeque::new();
+
+            for step in 0..10u64 {
+                let now_unix = 1_000 + step;
+                let now_ms = now_unix * 1_000;
+                let alice_local = alice_set.catchup_digest();
+                let bob_local = bob_set.catchup_digest();
+                let (a_out, _) =
+                    alice_tracker.poll_peer_outbound(bob_id, 1, &alice_local, &alice_set, now_ms);
+                for msg in a_out {
+                    queue.push_back((true, msg));
+                }
+                let (b_out, _) =
+                    bob_tracker.poll_peer_outbound(alice_id, 1, &bob_local, &bob_set, now_ms);
+                for msg in b_out {
+                    queue.push_back((false, msg));
+                }
+
+                while let Some((from_alice, msg)) = queue.pop_front() {
+                    // Drop the first relevant frame of `drop_kind` on the critical path.
+                    let on_critical_direction = match drop_kind {
+                        DropKind::Digest | DropKind::IdsPage | DropKind::RecordsBatch => from_alice,
+                        DropKind::QueryIds | DropKind::FetchRecords | DropKind::Converged => {
+                            !from_alice
+                        }
+                    };
+                    if !dropped_once && on_critical_direction && matches_kind(&msg, drop_kind) {
+                        dropped_once = true;
+                        continue;
+                    }
+
+                    if from_alice {
+                        let out = bob_tracker
+                            .handle_message_at_ms(alice_id, 1, msg, &bob_set, now_unix, now_ms);
+                        let had_ingest = !out.records_to_ingest.is_empty();
+                        for r in out.records_to_ingest {
+                            let _ = bob_set.verify_and_insert_at(r, None, now_unix).unwrap();
+                        }
+                        for reply in out.replies {
+                            queue.push_back((false, reply));
+                        }
+                        if had_ingest {
+                            if let Some(ack) =
+                                bob_tracker.note_ingest_complete(alice_id, 1, &bob_set)
+                            {
+                                queue.push_back((false, ack));
+                            }
+                        }
+                    } else {
+                        let out = alice_tracker
+                            .handle_message_at_ms(bob_id, 1, msg, &alice_set, now_unix, now_ms);
+                        if out.peer_converged_with_local {
+                            assert!(
+                                bob_set.is_share_grant_revoked(&[0x88; 32], &owner.user_id()),
+                                "alice marked bob converged before bob ingested under {drop_kind:?}"
+                            );
+                            alice_confirmed_bob_converged = true;
+                        }
+                        for reply in out.replies {
+                            queue.push_back((true, reply));
+                        }
+                    }
+                }
+
+                if alice_confirmed_bob_converged {
+                    break;
+                }
+            }
+
+            assert!(dropped_once, "must have dropped one {drop_kind:?} frame");
+            assert!(
+                bob_set.is_share_grant_revoked(&[0x88; 32], &owner.user_id()),
+                "bob must recover and ingest missing record after dropped {drop_kind:?}"
+            );
+            assert!(
+                alice_confirmed_bob_converged,
+                "alice must observe convergence proof after dropped {drop_kind:?}"
+            );
+        }
     }
 }

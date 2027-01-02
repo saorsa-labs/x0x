@@ -228,6 +228,7 @@ enum Plan {
 struct RevocationGuard {
     known_records: FifoMap<[u8; 32], ()>,
     known_pairs: FifoMap<[u8; 32], RecordRank>,
+    verified_record_bytes: FifoMap<[u8; 32], ()>,
     forwarded_record_bytes: FifoMap<[u8; 32], u64>,
     forwarded_contents: FifoMap<[u8; 32], u64>,
     author_forwarded: FifoMap<[u8; 32], ForwardedPart>,
@@ -245,6 +246,7 @@ impl Default for RevocationGuard {
         Self {
             known_records: FifoMap::new(MAX_TRACKED_RECORDS),
             known_pairs: FifoMap::new(MAX_TRACKED_RECORDS),
+            verified_record_bytes: FifoMap::new(MAX_TRACKED_RECORDS),
             forwarded_record_bytes: FifoMap::new(MAX_TRACKED_RECORDS),
             forwarded_contents: FifoMap::new(MAX_TRACKED_CONTENTS),
             author_forwarded: FifoMap::new(MAX_TRACKED_CONTENTS),
@@ -390,12 +392,15 @@ impl RevocationGuard {
                 if let Some(author) = wire.author {
                     self.forwarded_contents.insert(wire.content, now_unix);
                     if let Body::Records { facts, .. } = &wire.body {
-                        let covered_hashes: Vec<[u8; 32]> = facts
+                        let verified_hashes: Vec<[u8; 32]> = facts
                             .iter()
-                            .filter(|facts| facts.applicable && self.covers(facts))
+                            .filter(|facts| {
+                                facts.applicable
+                                    && self.verified_record_bytes.get(&facts.bytes_hash).is_some()
+                            })
                             .map(|facts| facts.bytes_hash)
                             .collect();
-                        for bytes_hash in covered_hashes {
+                        for bytes_hash in verified_hashes {
                             self.forwarded_record_bytes.insert(bytes_hash, now_unix);
                         }
                     }
@@ -462,7 +467,12 @@ impl RevocationGuard {
                 let unseen: Vec<usize> = facts
                     .iter()
                     .enumerate()
-                    .filter(|(_, facts)| facts.applicable && !self.covers(facts))
+                    .filter(|(_, facts)| {
+                        facts.applicable
+                            && (!self.covers(facts)
+                                || (self.known_records.get(&facts.hash).is_some()
+                                    && self.verified_record_bytes.get(&facts.bytes_hash).is_none()))
+                    })
                     .map(|(index, _)| index)
                     .collect();
                 if unseen.is_empty() {
@@ -500,6 +510,7 @@ impl RevocationGuard {
         if wire.author.is_some() {
             for facts in verified.iter().filter_map(|index| facts.get(*index)) {
                 self.remember(facts);
+                self.verified_record_bytes.insert(facts.bytes_hash, ());
             }
         }
         // Another thread can have forwarded or rejected the content during checks.
@@ -1669,5 +1680,45 @@ mod tests {
             relay.classify(&wire_a, NOW + RESEND_WINDOW.as_secs()),
             Verdict::Forward
         );
+    }
+
+    #[test]
+    fn mixed_valid_and_forged_same_hash_never_marks_forged_bytes_forwarded() {
+        let (author_a, author_b) = (signing_context(), signing_context());
+        let valid = sign_agent_self_revocation(NOW);
+        let mut forged = valid.clone();
+        forged.signature[0] ^= 0xFF;
+        assert_eq!(valid.record_hash(), forged.record_hash());
+        assert_ne!(valid.exact_bytes_hash(), forged.exact_bytes_hash());
+
+        let mut waiter = Relay::new(REVOCATION_TOPIC);
+        waiter.waits_for_resync = true;
+
+        let mixed = wrap_revocation_batch(
+            &author_a,
+            REVOCATION_TOPIC,
+            &[valid.clone(), forged.clone()],
+        );
+        assert_eq!(waiter.classify(&mixed, NOW), Verdict::Forward);
+        {
+            let guard = waiter.guard.lock().unwrap();
+            assert!(guard
+                .forwarded_record_bytes
+                .get(&valid.exact_bytes_hash())
+                .is_some());
+            assert!(guard
+                .forwarded_record_bytes
+                .get(&forged.exact_bytes_hash())
+                .is_none());
+            assert!(guard
+                .verified_record_bytes
+                .get(&forged.exact_bytes_hash())
+                .is_none());
+        }
+
+        // A second author replaying `[forged]` inside INNER_REPLAY_WINDOW must hit Forged -> Drop,
+        // never Repeat -> DeliverOnly on a #1116 waiter.
+        let forged_only = wrap_revocation_batch(&author_b, REVOCATION_TOPIC, &[forged]);
+        assert_eq!(waiter.classify(&forged_only, NOW + 1), Verdict::Drop);
     }
 }

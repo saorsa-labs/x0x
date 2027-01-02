@@ -9462,7 +9462,10 @@ impl NetworkNode {
                 max: MAX_REVOCATION_SYNC_FRAME_BYTES,
             });
         }
-        if self.is_reconnect_suppressed(peer_id.0) || !self.plane_gate_allows(peer_id) {
+        if self.is_reconnect_suppressed(peer_id.0)
+            || !self.plane_gate_allows(peer_id)
+            || self.seed_pin_rejected_session(peer_id).await
+        {
             return Err(NetworkError::ConnectionFailed(
                 "peer not admitted to gossip plane for revocation sync".to_string(),
             ));

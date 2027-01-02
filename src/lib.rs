@@ -4918,7 +4918,7 @@ async fn apply_legacy_revocation_records(
     >,
     authenticated_bindings: Option<&dm_inbox::AuthenticatedMachineBindings>,
 ) {
-    apply_legacy_revocation_records_notifying(
+    let _ = apply_legacy_revocation_records_notifying(
         records,
         subject_certs,
         revocation_set,
@@ -4951,7 +4951,7 @@ async fn apply_legacy_revocation_records_notifying(
     authenticated_bindings: Option<&dm_inbox::AuthenticatedMachineBindings>,
     discovery_events: Option<&tokio::sync::broadcast::Sender<DiscoveryCacheEvent>>,
     contact_name_cache: Option<&contact_names::ContactNameCache>,
-) {
+) -> Vec<revocation::RevocationRecord> {
     let owner_trust = &seen.owner_trust;
     let contact_store = &seen.contact_store;
     let mut newly_inserted = Vec::new();
@@ -5036,7 +5036,7 @@ async fn apply_legacy_revocation_records_notifying(
         if held_back {
             revocation_set.write().await.note_local_publish();
         }
-        for record in newly_inserted {
+        for record in &newly_inserted {
             match &record.subject {
                 revocation::RevokedSubject::Agent(agent_id) => {
                     let evicted = {
@@ -5118,6 +5118,7 @@ async fn apply_legacy_revocation_records_notifying(
         identity_dir.as_deref(),
     )
     .await;
+    newly_inserted
 }
 
 /// Apply one v2 revocation batch after subject certificates are known.
@@ -5131,12 +5132,13 @@ async fn apply_v2_revocation_records(
     owner_trust: &owner_trust::OwnerTrust,
     authenticated_bindings: Option<&dm_inbox::AuthenticatedMachineBindings>,
     contact_name_cache: Option<&contact_names::ContactNameCache>,
-) {
+) -> Vec<revocation::RevocationRecord> {
     let mut inserted = false;
     let mut share_grant_inserted = false;
     let mut v1_inserted = false;
     let mut newly_revoked_machines = Vec::new();
     let mut newly_inserted_subjects = Vec::new();
+    let mut newly_inserted = Vec::new();
     {
         let _share_grant_barrier = owner_trust
             .share_grant_revocation_barrier(&records, revocation_set)
@@ -5169,7 +5171,8 @@ async fn apply_v2_revocation_records(
                     if let revocation::RevokedSubject::Machine(machine_id) = hook_record.subject {
                         newly_revoked_machines.push(machine_id);
                     }
-                    newly_inserted_subjects.push(hook_record.subject);
+                    newly_inserted_subjects.push(hook_record.subject.clone());
+                    newly_inserted.push(hook_record);
                 }
                 Ok(false) => {}
                 Err(e) => {
@@ -5223,6 +5226,7 @@ async fn apply_v2_revocation_records(
         identity_dir.as_deref(),
     )
     .await;
+    newly_inserted
 }
 
 struct LegacyCertRecovery {
@@ -5285,6 +5289,7 @@ struct QueuedCertRecovery {
     shutdown: tokio_util::sync::CancellationToken,
     cache: std::sync::Arc<announce_blob::AnnounceBlobCache>,
     pubsub: Option<std::sync::Arc<crate::gossip::PubSubManager>>,
+    catchup_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
     found: std::collections::HashMap<identity::AgentId, Vec<identity::AgentCertificate>>,
     pending: Vec<(identity::AgentId, dm_inbox::AuthenticatedMachineBinding)>,
     apply: CertRecoveryApply,
@@ -5714,6 +5719,9 @@ fn coalesce_cert_recovery(into: &mut QueuedCertRecovery, extra: QueuedCertRecove
     if selection_drops_admitted(&old_records, &old_found, &old_pending, &selected) {
         return;
     }
+    if into.catchup_wake.is_none() {
+        into.catchup_wake = extra.catchup_wake;
+    }
     install_selected_recovery(into, selected.records, selected.found, selected.pending);
 }
 
@@ -5751,6 +5759,7 @@ fn spawn_cert_recovery_task(
         shutdown,
         cache,
         pubsub,
+        catchup_wake,
         found,
         pending,
         apply,
@@ -5766,10 +5775,11 @@ fn spawn_cert_recovery_task(
         }
         #[cfg(test)]
         cache.note_recovery_apply_for_testing();
-        match apply {
+        let (revocation_set, newly_inserted) = match apply {
             CertRecoveryApply::Legacy(batch) => {
                 let bindings = batch.seen.owner_trust.authenticated_bindings().clone();
-                apply_legacy_revocation_records_notifying(
+                let set = std::sync::Arc::clone(&batch.revocation_set);
+                let inserted = apply_legacy_revocation_records_notifying(
                     batch.records,
                     fetched.found,
                     &batch.revocation_set,
@@ -5783,10 +5793,12 @@ fn spawn_cert_recovery_task(
                     batch.contact_name_cache.as_deref(),
                 )
                 .await;
+                (set, inserted)
             }
             CertRecoveryApply::V2(batch) => {
                 let bindings = batch.owner_trust.authenticated_bindings().clone();
-                apply_v2_revocation_records(
+                let set = std::sync::Arc::clone(&batch.revocation_set);
+                let inserted = apply_v2_revocation_records(
                     batch.records,
                     fetched.found,
                     &batch.revocation_set,
@@ -5795,6 +5807,19 @@ fn spawn_cert_recovery_task(
                     &batch.owner_trust,
                     Some(&bindings),
                     batch.contact_name_cache.as_deref(),
+                )
+                .await;
+                (set, inserted)
+            }
+        };
+        if let Some(wake) = catchup_wake {
+            wake.notify_one();
+            if !newly_inserted.is_empty() {
+                publish_catchup_delta_records(
+                    pubsub.as_ref(),
+                    &revocation_set,
+                    &shutdown,
+                    &newly_inserted,
                 )
                 .await;
             }
@@ -5834,10 +5859,50 @@ fn track_cert_recovery(
     pending: Vec<(identity::AgentId, dm_inbox::AuthenticatedMachineBinding)>,
     apply: CertRecoveryApply,
 ) {
+    track_cert_recovery_with_catchup_wake(
+        registry, shutdown, cache, pubsub, None, found, pending, apply,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_cert_recovery_from_catchup(
+    registry: &std::sync::Arc<std::sync::Mutex<TrackedTasks>>,
+    shutdown: tokio_util::sync::CancellationToken,
+    cache: std::sync::Arc<announce_blob::AnnounceBlobCache>,
+    pubsub: Option<std::sync::Arc<crate::gossip::PubSubManager>>,
+    catchup_wake: std::sync::Arc<tokio::sync::Notify>,
+    found: std::collections::HashMap<identity::AgentId, Vec<identity::AgentCertificate>>,
+    pending: Vec<(identity::AgentId, dm_inbox::AuthenticatedMachineBinding)>,
+    apply: CertRecoveryApply,
+) {
+    track_cert_recovery_with_catchup_wake(
+        registry,
+        shutdown,
+        cache,
+        pubsub,
+        Some(catchup_wake),
+        found,
+        pending,
+        apply,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_cert_recovery_with_catchup_wake(
+    registry: &std::sync::Arc<std::sync::Mutex<TrackedTasks>>,
+    shutdown: tokio_util::sync::CancellationToken,
+    cache: std::sync::Arc<announce_blob::AnnounceBlobCache>,
+    pubsub: Option<std::sync::Arc<crate::gossip::PubSubManager>>,
+    catchup_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    found: std::collections::HashMap<identity::AgentId, Vec<identity::AgentCertificate>>,
+    pending: Vec<(identity::AgentId, dm_inbox::AuthenticatedMachineBinding)>,
+    apply: CertRecoveryApply,
+) {
     let job = QueuedCertRecovery {
         shutdown,
         cache,
         pubsub,
+        catchup_wake,
         found,
         pending,
         apply,
@@ -8067,6 +8132,12 @@ struct SnapshotPollResult {
     skipped_cooldown: Vec<[u8; 32]>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DigestCapableEntry {
+    conn_generation: u64,
+    lru_seq: u64,
+}
+
 /// Deterministic scheduler and rate-limiter for on-connect revocation snapshots (#2369).
 #[derive(Debug)]
 struct RevocationSnapshotGate {
@@ -8074,9 +8145,10 @@ struct RevocationSnapshotGate {
     boot_grace_until: Option<std::time::Instant>,
     cooldown: std::collections::HashMap<[u8; 32], SnapshotCooldownEntry>,
     cooldown_order: std::collections::BTreeMap<u64, [u8; 32]>,
-    digest_capable_generations: std::collections::HashMap<[u8; 32], u64>,
-    digest_capable_order: std::collections::VecDeque<[u8; 32]>,
+    digest_capable_generations: std::collections::HashMap<[u8; 32], DigestCapableEntry>,
+    digest_capable_order: std::collections::BTreeMap<u64, [u8; 32]>,
     next_lru_seq: u64,
+    next_digest_lru_seq: u64,
     tokens: u32,
     last_refill: std::time::Instant,
 }
@@ -8089,8 +8161,9 @@ impl RevocationSnapshotGate {
             cooldown: std::collections::HashMap::new(),
             cooldown_order: std::collections::BTreeMap::new(),
             digest_capable_generations: std::collections::HashMap::new(),
-            digest_capable_order: std::collections::VecDeque::new(),
+            digest_capable_order: std::collections::BTreeMap::new(),
             next_lru_seq: 0,
+            next_digest_lru_seq: 0,
             tokens: REVOCATION_SNAPSHOT_BUCKET_BURST,
             last_refill: now,
         }
@@ -8104,39 +8177,62 @@ impl RevocationSnapshotGate {
     ) {
         if needs_authority_snapshot {
             // A #1116 quarantined waiter still requires an AgentId-signed gossip snapshot.
-            self.digest_capable_generations.remove(&machine_id);
+            self.clear_digest_capable(&machine_id);
             return;
         }
-        if !self.digest_capable_generations.contains_key(&machine_id) {
-            while self.digest_capable_generations.len() >= REVOCATION_SNAPSHOT_LRU_CAP {
-                let Some(oldest) = self.digest_capable_order.pop_front() else {
-                    break;
-                };
-                self.digest_capable_generations.remove(&oldest);
-            }
-            self.digest_capable_order.push_back(machine_id);
+        let seq = self.next_digest_lru_seq;
+        self.next_digest_lru_seq = self.next_digest_lru_seq.wrapping_add(1);
+        if let Some(entry) = self.digest_capable_generations.get_mut(&machine_id) {
+            let old_seq = entry.lru_seq;
+            entry.conn_generation = conn_generation;
+            entry.lru_seq = seq;
+            self.digest_capable_order.remove(&old_seq);
+            self.digest_capable_order.insert(seq, machine_id);
+            self.queue.retain(|entry| entry.machine_id != machine_id);
+            return;
         }
-        self.digest_capable_generations
-            .insert(machine_id, conn_generation);
+        while self.digest_capable_generations.len() >= REVOCATION_SNAPSHOT_LRU_CAP {
+            let Some((_, oldest)) = self.digest_capable_order.pop_first() else {
+                break;
+            };
+            self.digest_capable_generations.remove(&oldest);
+        }
+        self.digest_capable_generations.insert(
+            machine_id,
+            DigestCapableEntry {
+                conn_generation,
+                lru_seq: seq,
+            },
+        );
+        self.digest_capable_order.insert(seq, machine_id);
         self.queue.retain(|entry| entry.machine_id != machine_id);
     }
 
     fn is_digest_capable_on(&self, machine_id: &[u8; 32], conn_generation: Option<u64>) -> bool {
-        conn_generation.is_some_and(|g| self.digest_capable_generations.get(machine_id) == Some(&g))
+        conn_generation.is_some_and(|g| {
+            self.digest_capable_generations
+                .get(machine_id)
+                .is_some_and(|entry| entry.conn_generation == g)
+        })
     }
 
     fn clear_digest_capable(&mut self, machine_id: &[u8; 32]) {
-        self.digest_capable_generations.remove(machine_id);
+        if let Some(removed) = self.digest_capable_generations.remove(machine_id) {
+            self.digest_capable_order.remove(&removed.lru_seq);
+        }
     }
 
-    fn prune_digest_capable_with<F>(&mut self, mut conn_gen_of: F)
+    fn prune_queued_digest_capable_with<F>(&mut self, mut conn_gen_of: F)
     where
         F: FnMut(&[u8; 32]) -> Option<u64>,
     {
         let digest_capable = &self.digest_capable_generations;
         self.queue.retain(|entry| {
-            conn_gen_of(&entry.machine_id)
-                .is_none_or(|g| digest_capable.get(&entry.machine_id) != Some(&g))
+            conn_gen_of(&entry.machine_id).is_none_or(|g| {
+                digest_capable
+                    .get(&entry.machine_id)
+                    .is_none_or(|held| held.conn_generation != g)
+            })
         });
     }
 
@@ -10120,11 +10216,27 @@ pub(crate) async fn ingest_share_grant_revocation_records(
     identity_dir: Option<&std::path::Path>,
     records: Vec<revocation::RevocationRecord>,
 ) -> bool {
+    !ingest_share_grant_revocation_records_returning_inserted(
+        owner_trust,
+        revocation_set,
+        identity_dir,
+        records,
+    )
+    .await
+    .is_empty()
+}
+
+async fn ingest_share_grant_revocation_records_returning_inserted(
+    owner_trust: &owner_trust::OwnerTrust,
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    identity_dir: Option<&std::path::Path>,
+    records: Vec<revocation::RevocationRecord>,
+) -> Vec<revocation::RevocationRecord> {
     // 6a (ADR 0080 §4 / D139): verify and insert in memory FIRST. The
     // signature verify runs before any outbox ordering, so a forged or
     // duplicate record never holds or waits on the #926 send gate, and a new
     // record is in force the moment the insert returns.
-    let mut inserted = false;
+    let mut newly_inserted = Vec::new();
     {
         let mut set = revocation_set.write().await;
         for record in records {
@@ -10135,14 +10247,14 @@ pub(crate) async fn ingest_share_grant_revocation_records(
             }
             // ADR 0110 §1: this route inserts ShareGrant subjects only, so
             // the S4 hook (Agent subjects) has nothing to schedule here.
-            match set.verify_and_insert_at(record, None, Agent::unix_timestamp_secs()) {
-                Ok(true) => inserted = true,
+            match set.verify_and_insert_at(record.clone(), None, Agent::unix_timestamp_secs()) {
+                Ok(true) => newly_inserted.push(record),
                 Ok(false) => {}
                 Err(e) => tracing::debug!("v3 share-grant revocation rejected: {e}"),
             }
         }
     }
-    if inserted {
+    if !newly_inserted.is_empty() {
         // 6b (D139): order the outbox. Take the #926 send gate exclusively
         // and release it, so a redelivery pass that was in flight when the
         // record landed finishes before this ingest counts as done — this
@@ -10154,7 +10266,7 @@ pub(crate) async fn ingest_share_grant_revocation_records(
         }
         persist_share_grant_revocations(revocation_set, identity_dir).await;
     }
-    inserted
+    newly_inserted
 }
 
 /// #1107: whether the consent record at `path` applies to `identity`.
@@ -24796,6 +24908,7 @@ impl Agent {
                 }
             }
         }
+        self.revocation_catchup_wake.notify_one();
 
         persisted
     }
@@ -26886,7 +26999,62 @@ impl Agent {
                 .is_some_and(|network| allow_local_discovery_addresses(network.config())),
         )
     }
+}
 
+const REVOCATION_CATCHUP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+const REVOCATION_CATCHUP_PEER_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn publish_catchup_delta_records(
+    pubsub: Option<&std::sync::Arc<crate::gossip::PubSubManager>>,
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    shutdown_token: &tokio_util::sync::CancellationToken,
+    newly_inserted: &[revocation::RevocationRecord],
+) {
+    let Some(pubsub) = pubsub else {
+        return;
+    };
+    if newly_inserted.is_empty() || shutdown_token.is_cancelled() {
+        return;
+    }
+    let publish_lock = revocation_set.read().await.publish_lock();
+    let lock_fut = publish_lock.lock();
+    tokio::pin!(lock_fut);
+    let _guard = tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => return,
+        () = tokio::time::sleep(REVOCATION_SNAPSHOT_BATCH_DEADLINE) => return,
+        g = &mut lock_fut => g,
+    };
+    for (carrier, topic) in [
+        (revocation::REVOCATION_CARRIER_V2, REVOCATION_V2_TOPIC),
+        (revocation::REVOCATION_CARRIER_V3, REVOCATION_V3_TOPIC),
+        (revocation::REVOCATION_CARRIER_V1, REVOCATION_TOPIC),
+    ] {
+        let carrier_records: Vec<revocation::RevocationRecord> = newly_inserted
+            .iter()
+            .filter(|rec| revocation::subject_carrier(&rec.subject) == Some(carrier))
+            .cloned()
+            .collect();
+        if carrier_records.is_empty() {
+            continue;
+        }
+        let Ok(batches) = revocation::encode_revocation_delta_batches(&carrier_records) else {
+            continue;
+        };
+        for bytes in batches.into_iter().take(REVOCATION_SNAPSHOT_MAX_BATCHES) {
+            if shutdown_token.is_cancelled() {
+                return;
+            }
+            let _ = tokio::time::timeout(
+                REVOCATION_SNAPSHOT_BATCH_DEADLINE,
+                pubsub.publish(topic.to_string(), bytes::Bytes::from(bytes)),
+            )
+            .await;
+        }
+    }
+}
+
+impl Agent {
     fn start_revocation_catchup_worker(&self) {
         if self
             .revocation_catchup_worker_started
@@ -26931,56 +27099,86 @@ impl Agent {
 
         self.spawn_tracked(async move {
             let mut tracker = revocation::RevocationCatchupTracker::new();
+            let worker_epoch = tokio::time::Instant::now();
             loop {
                 if shutdown_token.is_cancelled() {
                     break;
                 }
+                let plane_notified = plane_notify.notified();
+                tokio::pin!(plane_notified);
+                plane_notified.as_mut().enable();
+
                 #[cfg(test)]
                 let is_disabled = disabled.load(std::sync::atomic::Ordering::Acquire);
                 #[cfg(not(test))]
                 let is_disabled = false;
 
-                let has_unsent_connected = if is_disabled {
-                    false
+                let next_retry_ms: Option<u64> = if is_disabled {
+                    None
                 } else {
                     let _ = mark_seen_revocation_subjects(&revocation_set, &revocation_seen).await;
                     let plane_peers = network.gossip_plane_peers().await;
-                    for peer in &plane_peers {
-                        let Some(conn_gen) = network.try_connection_generation(peer).ok().flatten()
-                        else {
-                            continue;
-                        };
-                        if tracker.has_sent_digest(&peer.0, conn_gen) {
-                            continue;
-                        }
-                        let outbound = {
-                            let set = revocation_set.read().await;
-                            tracker.prepare_connect_digest(peer.0, conn_gen, &set)
-                        };
-                        if let Some(msg) = outbound {
-                            if let Some(encoded) = revocation::encode_catchup_message(&msg) {
+                    let sweep_deadline =
+                        tokio::time::Instant::now() + REVOCATION_CATCHUP_PEER_BUDGET;
+                    let mut earliest_wait_ms: Option<u64> = None;
+                    if !plane_peers.is_empty() {
+                        let local_digest = revocation_set.read().await.catchup_digest();
+                        for peer in &plane_peers {
+                            let Some(conn_gen) =
+                                network.try_connection_generation(peer).ok().flatten()
+                            else {
+                                continue;
+                            };
+                            let now_ms =
+                                u64::try_from(worker_epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let (outbound, peer_wait_ms) = {
+                                let set = revocation_set.read().await;
+                                tracker.poll_peer_outbound(
+                                    peer.0,
+                                    conn_gen,
+                                    &local_digest,
+                                    &set,
+                                    now_ms,
+                                )
+                            };
+                            if let Some(wait_ms) = peer_wait_ms {
+                                earliest_wait_ms = Some(match earliest_wait_ms {
+                                    Some(cur) => cur.min(wait_ms),
+                                    None => wait_ms,
+                                });
+                            }
+                            for msg in outbound {
+                                let now_inst = tokio::time::Instant::now();
+                                if now_inst >= sweep_deadline {
+                                    earliest_wait_ms = Some(earliest_wait_ms.unwrap_or(250).min(250));
+                                    break;
+                                }
+                                let Some(encoded) = revocation::encode_catchup_message(&msg) else {
+                                    continue;
+                                };
+                                let per_send =
+                                    (sweep_deadline - now_inst).min(REVOCATION_CATCHUP_SEND_TIMEOUT);
                                 let res = tokio::time::timeout(
-                                    REVOCATION_SNAPSHOT_BATCH_DEADLINE,
+                                    per_send,
                                     network.send_revocation_sync(peer, Some(conn_gen), &encoded),
                                 )
                                 .await;
                                 if !matches!(res, Ok(Ok(()))) {
-                                    tracker.clear_peer(&peer.0);
+                                    let fail_ms = u64::try_from(worker_epoch.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX);
+                                    tracker.note_outbound_digest_send_failed(
+                                        &peer.0, conn_gen, fail_ms,
+                                    );
+                                    break;
                                 }
                             }
                         }
                     }
-                    let connected = network.connected_peers().await;
-                    let live_set: std::collections::HashSet<[u8; 32]> =
-                        connected.iter().map(|p| p.0).collect();
-                    connected.iter().any(|peer| {
-                        network
-                            .try_connection_generation(peer)
-                            .ok()
-                            .flatten()
-                            .is_none_or(|g| !tracker.has_sent_digest(&peer.0, g))
-                    }) && !live_set.is_empty()
+                    earliest_wait_ms
                 };
+
+                let retry_sleep = next_retry_ms
+                    .map(|ms| std::time::Duration::from_millis(ms.max(10)));
 
                 tokio::select! {
                     biased;
@@ -26999,39 +27197,62 @@ impl Agent {
                             continue;
                         };
                         let _ = mark_seen_revocation_subjects(&revocation_set, &revocation_seen).await;
+                        let now_ms =
+                            u64::try_from(worker_epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
                         let outcome = {
                             let set = revocation_set.read().await;
-                            tracker.handle_message(
+                            tracker.handle_message_at_ms(
                                 peer_id.0,
                                 source_gen,
                                 msg,
                                 &set,
                                 Self::unix_timestamp_secs(),
+                                now_ms,
                             )
                         };
                         if let Some(remote_digest) = outcome.remote_digest {
-                            if let Ok(mut guard) = gate.lock() {
-                                guard.note_digest_capable(
-                                    peer_id.0,
-                                    source_gen,
-                                    remote_digest.needs_authority_snapshot,
-                                );
+                            if remote_digest.needs_authority_snapshot {
+                                if let Ok(mut guard) = gate.lock() {
+                                    guard.note_digest_capable(peer_id.0, source_gen, true);
+                                }
                             }
                         }
+                        if outcome.peer_converged_with_local {
+                            if let Ok(mut guard) = gate.lock() {
+                                guard.note_digest_capable(peer_id.0, source_gen, false);
+                            }
+                        }
+                        let reply_deadline =
+                            tokio::time::Instant::now() + REVOCATION_CATCHUP_PEER_BUDGET;
+                        let mut reply_send_failed = false;
                         for reply in outcome.replies {
+                            let now_inst = tokio::time::Instant::now();
+                            if now_inst >= reply_deadline {
+                                reply_send_failed = true;
+                                break;
+                            }
+                            let Some(encoded) = revocation::encode_catchup_message(&reply) else {
+                                continue;
+                            };
+                            let per_send =
+                                (reply_deadline - now_inst).min(REVOCATION_CATCHUP_SEND_TIMEOUT);
+                            let send_res = tokio::time::timeout(
+                                per_send,
+                                network.send_revocation_sync(&peer_id, Some(source_gen), &encoded),
+                            )
+                            .await;
+                            if !matches!(send_res, Ok(Ok(()))) {
+                                reply_send_failed = true;
+                                break;
+                            }
                             #[cfg(test)]
-                            if let revocation::RevocationCatchupMessage::RecordsBatch { records } = &reply {
+                            if let revocation::RevocationCatchupMessage::RecordsBatch { records } =
+                                &reply
+                            {
                                 sent_counter.fetch_add(
                                     records.len() as u64,
                                     std::sync::atomic::Ordering::Relaxed,
                                 );
-                            }
-                            if let Some(encoded) = revocation::encode_catchup_message(&reply) {
-                                let _ = tokio::time::timeout(
-                                    REVOCATION_SNAPSHOT_BATCH_DEADLINE,
-                                    network.send_revocation_sync(&peer_id, Some(source_gen), &encoded),
-                                )
-                                .await;
                             }
                         }
                         if !outcome.records_to_ingest.is_empty() {
@@ -27056,6 +27277,7 @@ impl Agent {
                             } else {
                                 Vec::new()
                             };
+                            let mut newly_inserted_all = Vec::new();
                             if !v1_records.is_empty() {
                                 let plan = {
                                     let announced = announced_machine_bindings.read().await;
@@ -27077,11 +27299,12 @@ impl Agent {
                                 let (found, pending) =
                                     partition_subject_cert_plan(plan, &announce_blob_cache).await;
                                 if revocation_batch_may_fetch(resync, pending.len()) {
-                                    track_cert_recovery(
+                                    track_cert_recovery_from_catchup(
                                         &tracked_tasks,
                                         shutdown_token.clone(),
                                         announce_blob_cache.clone(),
                                         blob_pubsub.clone(),
+                                        std::sync::Arc::clone(&wake),
                                         found,
                                         pending,
                                         CertRecoveryApply::Legacy(Box::new(LegacyCertRecovery {
@@ -27097,20 +27320,22 @@ impl Agent {
                                         })),
                                     );
                                 } else {
-                                    apply_legacy_revocation_records_notifying(
-                                        v1_records,
-                                        found,
-                                        &revocation_set,
-                                        &s4_intake,
-                                        identity_dir.clone(),
-                                        &revocation_seen,
-                                        &cache,
-                                        &machine_cache,
-                                        Some(&authenticated_machine_bindings),
-                                        Some(&discovery_events),
-                                        Some(&contact_name_cache),
-                                    )
-                                    .await;
+                                    newly_inserted_all.extend(
+                                        apply_legacy_revocation_records_notifying(
+                                            v1_records,
+                                            found,
+                                            &revocation_set,
+                                            &s4_intake,
+                                            identity_dir.clone(),
+                                            &revocation_seen,
+                                            &cache,
+                                            &machine_cache,
+                                            Some(&authenticated_machine_bindings),
+                                            Some(&discovery_events),
+                                            Some(&contact_name_cache),
+                                        )
+                                        .await,
+                                    );
                                 }
                             }
                             if !v2_records.is_empty() {
@@ -27134,11 +27359,12 @@ impl Agent {
                                 let (found, pending) =
                                     partition_subject_cert_plan(plan, &announce_blob_cache).await;
                                 if revocation_batch_may_fetch(resync, pending.len()) {
-                                    track_cert_recovery(
+                                    track_cert_recovery_from_catchup(
                                         &tracked_tasks,
                                         shutdown_token.clone(),
                                         announce_blob_cache.clone(),
                                         blob_pubsub.clone(),
+                                        std::sync::Arc::clone(&wake),
                                         found,
                                         pending,
                                         CertRecoveryApply::V2(Box::new(V2CertRecovery {
@@ -27151,27 +27377,31 @@ impl Agent {
                                         })),
                                     );
                                 } else {
-                                    apply_v2_revocation_records(
-                                        v2_records,
-                                        found,
-                                        &revocation_set,
-                                        &s4_intake,
-                                        identity_dir.clone(),
-                                        &owner_trust,
-                                        Some(&authenticated_machine_bindings),
-                                        Some(&contact_name_cache),
-                                    )
-                                    .await;
+                                    newly_inserted_all.extend(
+                                        apply_v2_revocation_records(
+                                            v2_records,
+                                            found,
+                                            &revocation_set,
+                                            &s4_intake,
+                                            identity_dir.clone(),
+                                            &owner_trust,
+                                            Some(&authenticated_machine_bindings),
+                                            Some(&contact_name_cache),
+                                        )
+                                        .await,
+                                    );
                                 }
                             }
                             if !v3_records.is_empty() {
-                                ingest_share_grant_revocation_records(
-                                    &owner_trust,
-                                    &revocation_set,
-                                    identity_dir.as_deref(),
-                                    v3_records,
-                                )
-                                .await;
+                                newly_inserted_all.extend(
+                                    ingest_share_grant_revocation_records_returning_inserted(
+                                        &owner_trust,
+                                        &revocation_set,
+                                        identity_dir.as_deref(),
+                                        v3_records,
+                                    )
+                                    .await,
+                                );
                                 persist_completed_revocation_rebuild_for_s4(
                                     &revocation_set,
                                     Some(&s4_intake),
@@ -27179,11 +27409,57 @@ impl Agent {
                                 )
                                 .await;
                             }
+                            if !reply_send_failed {
+                                let ack = {
+                                    let set = revocation_set.read().await;
+                                    tracker.note_ingest_complete(peer_id.0, source_gen, &set)
+                                };
+                                if let Some(ack_msg) = ack {
+                                    let now_inst = tokio::time::Instant::now();
+                                    if now_inst < reply_deadline {
+                                        if let Some(encoded) =
+                                            revocation::encode_catchup_message(&ack_msg)
+                                        {
+                                            let per_send = (reply_deadline - now_inst)
+                                                .min(REVOCATION_CATCHUP_SEND_TIMEOUT);
+                                            let _ = tokio::time::timeout(
+                                                per_send,
+                                                network.send_revocation_sync(
+                                                    &peer_id,
+                                                    Some(source_gen),
+                                                    &encoded,
+                                                ),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                            }
+                            if !newly_inserted_all.is_empty() {
+                                let delta_pubsub = blob_pubsub.clone();
+                                let delta_set = std::sync::Arc::clone(&revocation_set);
+                                let delta_shutdown = shutdown_token.clone();
+                                spawn_tracked_shielded_on(&tracked_tasks, async move {
+                                    publish_catchup_delta_records(
+                                        delta_pubsub.as_ref(),
+                                        &delta_set,
+                                        &delta_shutdown,
+                                        &newly_inserted_all,
+                                    )
+                                    .await;
+                                });
+                            }
                         }
                     }
                     () = wake.notified() => {}
-                    () = plane_notify.notified() => {}
-                    () = tokio::time::sleep(REVOCATION_SNAPSHOT_PLANE_POLL), if has_unsent_connected => {}
+                    () = &mut plane_notified => {}
+                    () = async {
+                        if let Some(delay) = retry_sleep {
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
                 }
             }
         });
@@ -27227,7 +27503,7 @@ impl Agent {
                     let Ok(mut guard) = gate.lock() else {
                         break;
                     };
-                    guard.prune_digest_capable_with(|peer| {
+                    guard.prune_queued_digest_capable_with(|peer| {
                         network
                             .try_connection_generation(&ant_quic::PeerId(*peer))
                             .ok()
@@ -59187,7 +59463,7 @@ mod tests {
 
         let t_reconnect = t0 + std::time::Duration::from_secs(10);
         gate.enqueue(upgraded_peer, t_reconnect);
-        gate.prune_digest_capable_with(|peer| {
+        gate.prune_queued_digest_capable_with(|peer| {
             if *peer == upgraded_peer {
                 Some(8)
             } else {
@@ -59200,6 +59476,37 @@ mod tests {
             panic!("expected legacy fallback Publish on downgraded generation");
         };
         assert_eq!(fallback_plan.target, upgraded_peer);
+
+        for gen_idx in 1..=8_000u64 {
+            gate.note_digest_capable(upgraded_peer, gen_idx, false);
+            gate.clear_digest_capable(&upgraded_peer);
+        }
+        assert_eq!(gate.digest_capable_generations.len(), 0);
+        assert_eq!(gate.digest_capable_order.len(), 0);
+
+        for _ in 0..100_000u64 {
+            gate.note_digest_capable(upgraded_peer, 1, false);
+            gate.note_digest_capable(upgraded_peer, 1, true);
+        }
+        assert_eq!(gate.digest_capable_generations.len(), 0);
+        assert_eq!(gate.digest_capable_order.len(), 0);
+
+        gate.note_digest_capable(upgraded_peer, 99, false);
+        for idx in 0..(REVOCATION_SNAPSHOT_LRU_CAP as u32 - 1) {
+            gate.note_digest_capable(test_machine_id(10_000 + idx), 1, false);
+        }
+        gate.note_digest_capable(upgraded_peer, 100, false);
+        gate.note_digest_capable(test_machine_id(99_999), 1, false);
+        assert_eq!(
+            gate.digest_capable_generations.len(),
+            REVOCATION_SNAPSHOT_LRU_CAP
+        );
+        assert_eq!(gate.digest_capable_order.len(), REVOCATION_SNAPSHOT_LRU_CAP);
+        assert!(
+            gate.is_digest_capable_on(&upgraded_peer, Some(100)),
+            "refreshed peer must not be prematurely evicted at LRU cap"
+        );
+        assert!(!gate.is_digest_capable_on(&test_machine_id(10_000), Some(1)));
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -59309,12 +59616,68 @@ mod tests {
         alice.join_network().await.expect("alice join");
         bob.join_network().await.expect("bob join");
 
-        // Bob is offline for 10 minutes (> 60 s Plumtree cache age) while Alice learns revocations,
-        // and Alice's snapshot token bucket is empty (the exact Q2 + A2 failure condition).
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let bob_addr = std::net::SocketAddr::from(([198, 18, 42, 2], 5483));
+
+        // Initial session: connect, settle plane hello, then disconnect Bob.
+        alice
+            .network()
+            .expect("alice net")
+            .connect_addr(bob_addr)
+            .await
+            .expect("initial connect");
+        for _ in 0..10 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        let _ = alice
+            .network()
+            .expect("alice net")
+            .disconnect(&bob_peer)
+            .await;
+        let _ = bob
+            .network()
+            .expect("bob net")
+            .disconnect(&alice_peer)
+            .await;
+        for _ in 0..5 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+
+        // Bob is offline for 10 minutes (> 60 s Plumtree cache age) while Alice learns
+        // V1, V2, and V3 revocations, and Alice's snapshot token bucket is empty (Q2).
         let now = Agent::unix_timestamp_secs();
         let revoked_agent = identity::AgentKeypair::generate().expect("agent");
         let revoked_machine = identity::MachineKeypair::generate().expect("machine");
+        let binding_agent = identity::AgentKeypair::generate().expect("binding agent");
+        let binding_machine = identity::MachineKeypair::generate().expect("binding machine");
         let owner = identity::UserKeypair::generate().expect("owner");
+        let binding_cert =
+            identity::AgentCertificate::issue(&owner, &binding_agent).expect("binding cert");
+        let binding_digest = identity_authority::certificate_digest(&binding_cert);
+        // Bob observed `binding_agent`'s authenticated announcement before going offline.
+        bob.announced_machine_bindings
+            .write()
+            .await
+            .record_announcement(
+                binding_agent.agent_id(),
+                binding_machine.machine_id(),
+                now,
+                Some(binding_digest),
+                binding_cert.not_after(),
+            );
+        bob.announce_blob_cache
+            .insert_verified(announce_blob::CachedBlob {
+                digest: binding_digest,
+                payload_version: 1,
+                user_id: binding_cert.user_id().ok(),
+                agent_certificate: Some(binding_cert.clone()),
+                fetched_at_unix: now,
+            })
+            .await;
+
         let rec_agent = self_revocation_at(&revoked_agent, now);
         let rec_machine = revocation::RevocationRecord::sign(
             revocation::RevokedSubject::Machine(revoked_machine.machine_id()),
@@ -59324,6 +59687,18 @@ mod tests {
             None,
         )
         .expect("sign machine");
+        let rec_binding = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::AgentMachineBinding(revocation::AgentMachineBinding {
+                agent: binding_agent.agent_id(),
+                machine: binding_machine.machine_id(),
+                move_epoch: 1,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            now,
+            None,
+        )
+        .expect("sign binding");
         let rec_grant = revocation::RevocationRecord::sign(
             revocation::RevokedSubject::ShareGrant(revocation::ShareGrantRevocation {
                 grant_id: [0x91; 32],
@@ -59342,6 +59717,9 @@ mod tests {
             assert!(set
                 .verify_and_insert(rec_machine, None)
                 .expect("ins machine"));
+            assert!(set
+                .verify_and_insert(rec_binding, Some(&binding_cert))
+                .expect("ins binding"));
             assert!(set.verify_and_insert(rec_grant, None).expect("ins grant"));
             set.mark_seen([
                 revocation::SeenSubject::Agent(revoked_agent.agent_id()),
@@ -59356,7 +59734,6 @@ mod tests {
             gate.last_refill = std::time::Instant::now();
         }
 
-        let bob_addr = std::net::SocketAddr::from(([198, 18, 42, 2], 5483));
         alice
             .network()
             .expect("alice net")
@@ -59364,12 +59741,13 @@ mod tests {
             .await
             .expect("bob reconnects");
 
-        for _ in 0..20 {
+        for _ in 0..30 {
             tokio::time::advance(std::time::Duration::from_millis(100)).await;
             tokio::task::yield_now().await;
             let set = bob.revocation_set.read().await;
             if set.is_agent_revoked(&revoked_agent.agent_id())
                 && set.is_machine_revoked(&revoked_machine.machine_id())
+                && set.is_binding_revoked(&binding_agent.agent_id(), &binding_machine.machine_id())
                 && set.is_share_grant_revoked(&[0x91; 32], &owner.user_id())
             {
                 break;
@@ -59380,12 +59758,15 @@ mod tests {
             let set = bob.revocation_set.read().await;
             assert!(set.is_agent_revoked(&revoked_agent.agent_id()));
             assert!(set.is_machine_revoked(&revoked_machine.machine_id()));
+            assert!(
+                set.is_binding_revoked(&binding_agent.agent_id(), &binding_machine.machine_id(),)
+            );
             assert!(set.is_share_grant_revoked(&[0x91; 32], &owner.user_id()));
         }
         assert_eq!(
             bob.revocation_catchup_records_received
                 .load(std::sync::atomic::Ordering::Relaxed),
-            3
+            4
         );
 
         let _ = alice.shutdown().await;
@@ -59472,6 +59853,217 @@ mod tests {
 
         let _ = alice.shutdown().await;
         let _ = legacy_bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sim_revocation_catchup_lost_first_digest_retries_and_converges() {
+        let plane = "revocation-catchup-lost-first-digest";
+        let fabric = network::sim::SimFabric::new(314_004);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 44, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 44, 2, empty).await;
+
+        // Bob drops Alice's initial 0x21 Digest frame (simulating a full inbound queue
+        // or asymmetric plane-gate timing).
+        bob.revocation_catchup_disabled
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        let revoked_agent = identity::AgentKeypair::generate().expect("agent");
+        {
+            let mut set = alice.revocation_set.write().await;
+            assert!(set
+                .verify_and_insert(
+                    self_revocation_at(&revoked_agent, Agent::unix_timestamp_secs()),
+                    None,
+                )
+                .expect("insert"));
+            set.mark_seen([revocation::SeenSubject::Agent(revoked_agent.agent_id())]);
+        }
+        for agent in [&alice, &bob] {
+            let published_generation = agent.revocation_set.read().await.local_publish_generation();
+            agent.heartbeat_carriers.lock().await.revocation = RevocationRepublishGate {
+                published_generation,
+                last_full_publish: Some(std::time::Instant::now()),
+            };
+        }
+        // Drain Alice's snapshot bucket as well so convergence must come from 0x21 retry.
+        if let Ok(mut gate) = alice.revocation_snapshot_gate.lock() {
+            gate.boot_grace_until = None;
+            gate.tokens = 0;
+            gate.last_refill = std::time::Instant::now();
+        }
+
+        let bob_addr = std::net::SocketAddr::from(([198, 18, 44, 2], 5483));
+        alice
+            .network()
+            .expect("alice net")
+            .connect_addr(bob_addr)
+            .await
+            .expect("connect");
+
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let conn_gen = alice
+            .network()
+            .expect("alice net")
+            .try_connection_generation(&bob_peer)
+            .expect("gen");
+        {
+            let guard = alice.revocation_snapshot_gate.lock().expect("alice gate");
+            assert!(
+                !guard.is_digest_capable_on(&bob.machine_id().0, conn_gen),
+                "alice must not suppress snapshot before convergence evidence arrives"
+            );
+        }
+
+        bob.revocation_catchup_disabled
+            .store(false, std::sync::atomic::Ordering::Release);
+        bob.revocation_catchup_wake.notify_one();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let mut learned = false;
+        while std::time::Instant::now() < deadline {
+            if bob
+                .revocation_set
+                .read()
+                .await
+                .is_agent_revoked(&revoked_agent.agent_id())
+            {
+                learned = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(learned, "bob must learn revocation after first Digest drop");
+
+        let ack_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < ack_deadline {
+            if alice
+                .revocation_snapshot_gate
+                .lock()
+                .expect("alice gate")
+                .is_digest_capable_on(&bob.machine_id().0, conn_gen)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            alice
+                .revocation_snapshot_gate
+                .lock()
+                .expect("alice gate")
+                .is_digest_capable_on(&bob.machine_id().0, conn_gen),
+            "alice must mark bob converged once Converged proof arrives"
+        );
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sim_revocation_catchup_propagates_across_partition_healed_bridge_to_third_node() {
+        let plane = "revocation-catchup-three-node-bridge";
+        let fabric = network::sim::SimFabric::new(314_005);
+        network::sim::register(plane, &fabric);
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let empty = std::collections::HashSet::new();
+        let alice = build_redial_sim_agent(dir.path(), "alice", plane, 45, 1, empty.clone()).await;
+        let bob = build_redial_sim_agent(dir.path(), "bob", plane, 45, 2, empty.clone()).await;
+        let carol = build_redial_sim_agent(dir.path(), "carol", plane, 45, 3, empty).await;
+
+        for agent in [&alice, &bob, &carol] {
+            agent.join_network().await.expect("join");
+            if let Ok(mut gate) = agent.revocation_snapshot_gate.lock() {
+                gate.boot_grace_until = None;
+            }
+        }
+
+        // Alice and Carol cannot communicate directly; Bob is already linked to Carol.
+        fabric.set_partitioned(
+            &ant_quic::PeerId(alice.machine_id().0),
+            &ant_quic::PeerId(carol.machine_id().0),
+            true,
+        );
+        bob.network()
+            .expect("bob net")
+            .connect_addr(std::net::SocketAddr::from(([198, 18, 45, 3], 5483)))
+            .await
+            .expect("bob->carol");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        // Seed a seen self-revocation on Alice and advance startup republish gates past initial publish.
+        let revoked_agent = identity::AgentKeypair::generate().expect("agent");
+        {
+            let mut set = alice.revocation_set.write().await;
+            assert!(set
+                .verify_and_insert(
+                    self_revocation_at(&revoked_agent, Agent::unix_timestamp_secs()),
+                    None,
+                )
+                .expect("insert"));
+            set.mark_seen([revocation::SeenSubject::Agent(revoked_agent.agent_id())]);
+        }
+        for agent in [&alice, &bob, &carol] {
+            let published_generation = agent.revocation_set.read().await.local_publish_generation();
+            agent.heartbeat_carriers.lock().await.revocation = RevocationRepublishGate {
+                published_generation,
+                last_full_publish: Some(std::time::Instant::now()),
+            };
+        }
+
+        // Alice links to Bob: Bob catches up over 0x21 and propagates to Carol.
+        alice
+            .network()
+            .expect("alice net")
+            .connect_addr(std::net::SocketAddr::from(([198, 18, 45, 2], 5483)))
+            .await
+            .expect("alice->bob");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let (mut bob_learned, mut carol_learned) = (false, false);
+        while std::time::Instant::now() < deadline {
+            if !bob_learned
+                && bob
+                    .revocation_set
+                    .read()
+                    .await
+                    .is_agent_revoked(&revoked_agent.agent_id())
+            {
+                bob_learned = true;
+            }
+            if !carol_learned
+                && carol
+                    .revocation_set
+                    .read()
+                    .await
+                    .is_agent_revoked(&revoked_agent.agent_id())
+            {
+                carol_learned = true;
+            }
+            if bob_learned && carol_learned {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            bob_learned,
+            "bridge node Bob must learn revocation via 0x21"
+        );
+        assert!(
+            carol_learned,
+            "downstream node Carol must learn revocation propagated past Bob"
+        );
+
+        for agent in [&alice, &bob, &carol] {
+            let _ = agent.shutdown().await;
+        }
     }
 
     /// #1868 review: machine subjects. A machine on a Known contact is
