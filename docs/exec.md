@@ -236,7 +236,7 @@ Reports whether exec is enabled, active session counts, denial/cap counters, rec
 - Environment is scrubbed to `PATH`, `HOME`, `LANG=C.UTF-8`, and `LC_ALL=C.UTF-8`.
 - Requester-controlled `cwd` is rejected in v1; use `default_cwd` in the ACL if needed.
 - Output caps stop forwarding but continue draining and counting child pipes, preventing child deadlock.
-- The client renews a short exec lease while waiting. If renewals stop, the remote child is terminated.
+- The client renews an exec lease every 15 s while waiting. If renewals stop for 30 s, the remote child is terminated; a closed connection ends it at once. A server that does not advertise `exec_long_lease_v1` holds the lease for 4 s, so the client renews every 2 s for it.
 - Cancellation and lease expiry send SIGTERM first, then SIGKILL after the grace window.
 - Audit events are appended to `audit_log_path` as JSONL and fsynced per entry.
 

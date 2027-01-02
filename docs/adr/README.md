@@ -85,7 +85,9 @@ This table is the live allocation table for capability bits. Allocate the next b
 | 31 | `connect_request_v1` | Takes a contact request (`x0x-connect-request-v1\0`), which it never answers, and the signed accept of one (`x0x-connect-accept-v1\0`); route-gated on both routes; not sent without a current verified advert that sets this bit | v0.69.0 contact requests (A07 and A03 amendments of 26 Dec 2026, under David's 10 Nov delegation and A15; next free bit) |
 | 32 | `typing_indicators_v1` | Takes ephemeral typing indicators (`x0x-typing-v1\0`) on a live direct connection; not sent without a current verified advert that sets this bit | #2879 (A07 amendment of 26 Dec 2026, Claude under David's 10 Nov delegation and A15) |
 | 33 | `share_grant_supersedes_v1` | Understands the `x0x-sharegrant-v3\0` typed route: the v1 grant, the optional names section of bit 14, and an owner-signed `supersedes` link to the grant it renews; route-gated; a recipient without the bit gets the same grant as v1 or v2, without the link | XX-312 G3 (A03 amendment of 30 Dec 2026, approved by David on 30 Dec 2026) |
-| 34–63 | unallocated | Must not be advertised until allocated | — |
+| 34 | `direct_durable_dm_v1` | Takes a durable `DmEnvelope` as one direct frame (`x0x-direct-durable-dm-v1\0`) and answers it with the post-commit v2 ACK; advertised only with durable history; sent only on a live connection to the machine whose current verified advert sets this bit, with the gossip inbox as the fallback | x0x efficiency plan P1.9 (A07 amendment of 1 Jan 2027) |
+| 35 | `exec_long_lease_v1` | Holds an exec session for 30 s after a lease renewal; a client renews every 15 s only toward a server whose current verified advert sets this bit, and every 2 s otherwise | x0x efficiency plan P1.10 (A07 amendment of 1 Jan 2027) |
+| 36–63 | unallocated | Must not be advertised until allocated | — |
 
 A typed payload that needs bit 30 or higher is not sent to a recipient that has
 no current verified advert (`CapabilityRegistry::without_advert` in `src/dm.rs`).

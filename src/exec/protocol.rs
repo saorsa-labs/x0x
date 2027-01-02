@@ -243,9 +243,53 @@ pub fn decode_frame_payload_quiet(payload: &[u8]) -> Result<ExecFrame, ProtocolE
     bincode::deserialize(frame_bytes).map_err(|e| ProtocolError::Decode(e.to_string()))
 }
 
+/// Whether the accepting v1 DM ACK of this exec payload can be skipped.
+///
+/// The exec sender never waits for that ACK. An early one only saves the
+/// redundant second publish, which for a small frame costs about as much as
+/// the ACK. `Request`, `Stdout` and `Stderr` can carry bulk data, where the
+/// saved publish is the larger of the two, so they keep their ACK.
+pub(crate) fn accepted_ack_is_unused(payload: &[u8]) -> bool {
+    decode_frame_payload_quiet(payload).is_ok_and(|frame| {
+        matches!(
+            frame,
+            ExecFrame::LeaseRenew { .. }
+                | ExecFrame::Started { .. }
+                | ExecFrame::Warning { .. }
+                | ExecFrame::Exit { .. }
+                | ExecFrame::Cancel { .. }
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_small_control_frames_skip_the_accepted_ack() {
+        let request_id = test_request_id();
+        let skipped = |frame: &ExecFrame| {
+            accepted_ack_is_unused(&encode_frame_payload(frame).expect("encode"))
+        };
+        assert!(skipped(&ExecFrame::LeaseRenew { request_id }));
+        assert!(skipped(&ExecFrame::Cancel { request_id }));
+        assert!(skipped(&ExecFrame::Started { request_id, pid: 7 }));
+        assert!(!skipped(&ExecFrame::Stdout {
+            request_id,
+            seq: 0,
+            data: vec![0; 16],
+        }));
+        assert!(!skipped(&ExecFrame::Request {
+            request_id,
+            argv: vec!["true".to_string()],
+            stdin: None,
+            timeout_ms: 1_000,
+            cwd: None,
+        }));
+        assert!(!accepted_ack_is_unused(b"hello"));
+        assert!(!accepted_ack_is_unused(EXEC_DM_PREFIX));
+    }
 
     fn test_request_id() -> ExecRequestId {
         ExecRequestId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])

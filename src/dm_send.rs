@@ -216,6 +216,7 @@ pub async fn send_via_gossip(
         config,
         lifecycle_hint,
         BusFallbackContext::default(),
+        None,
     )
     .await
     .map(|(receipt, _ingress)| receipt)
@@ -228,6 +229,50 @@ pub(crate) struct BusFallbackContext<'a> {
     pub peer_rtt_ms: Option<u32>,
     /// Where the bus fallback publishes are counted (`/diagnostics/dm`).
     pub diagnostics: Option<&'a crate::direct::DirectMessaging>,
+}
+
+/// A live direct connection to a recipient whose verified advert takes durable
+/// envelopes on a direct stream. Built only by `Agent::direct_durable_route`.
+pub(crate) struct DirectDurableRoute {
+    pub transport: Arc<dyn crate::dm_inbox::DirectAckHedge>,
+    /// The machine that signed the advert and owns the live connection.
+    pub machine: MachineId,
+}
+
+/// Offer the envelope on the direct stream and wait briefly for its ACK.
+///
+/// `Ok(None)` means "use gossip". A successful send is not a receipt: the
+/// recipient may have refused or dropped the frame, so only the v2 ACK that
+/// resolves `rx` completes the request.
+async fn try_direct_durable(
+    route: &DirectDurableRoute,
+    agent_public_key: &[u8],
+    wire: &[u8],
+    rx: &mut tokio::sync::oneshot::Receiver<DmAckOutcome>,
+    budget: Duration,
+    tracker: &StageTracker,
+) -> Result<Option<DmAckOutcome>, DmError> {
+    let Some(frame) = crate::direct::encode_direct_durable_dm(agent_public_key, wire) else {
+        return Ok(None);
+    };
+    let started = Instant::now();
+    let send = route
+        .transport
+        .send_to_machine(route.machine, Bytes::from(frame));
+    let sent = tokio::time::timeout(budget, send).await;
+    tracing::debug!(
+        target: "dm.trace",
+        stage = "direct_durable_offered",
+        machine_id = %hex::encode(route.machine.as_bytes()),
+        outcome = ?sent,
+    );
+    if !matches!(sent, Ok(crate::dm_inbox::DirectAckHedgeOutcome::Sent)) {
+        return Ok(None);
+    }
+    tracker.switch(StageTracker::ACK_WAIT);
+    let outcome = wait_for_ack_or_backoff(rx, budget.saturating_sub(started.elapsed())).await;
+    tracker.switch(StageTracker::PUBLISH);
+    outcome
 }
 
 /// #461: internal provenance variant. Returns the unchanged public
@@ -247,6 +292,7 @@ pub(crate) async fn send_via_gossip_with_provenance(
     config: &DmSendConfig,
     lifecycle_hint: Option<DmLifecycleHint>,
     bus_fallback: BusFallbackContext<'_>,
+    direct_durable: Option<DirectDurableRoute>,
 ) -> Result<(DmReceipt, Option<DmAckIngress>), DmError> {
     let DmSendContext {
         pubsub,
@@ -350,6 +396,10 @@ pub(crate) async fn send_via_gossip_with_provenance(
     let bus_fallback_delay =
         legacy_bus_fallback_delay(bus_fallback.peer_rtt_ms, config.timeout_per_attempt);
     let bus_diagnostics = bus_fallback.diagnostics;
+    // At most a quarter of the attempt, so a silent direct stream leaves the gossip
+    // publish most of its usual ACK wait.
+    let direct_budget = bus_fallback_delay.min(config.timeout_per_attempt / 4);
+    let mut direct_durable = direct_durable;
 
     let start = Instant::now();
     for attempt in 0..=config.max_retries {
@@ -398,7 +448,22 @@ pub(crate) async fn send_via_gossip_with_provenance(
         // their curl/user-visible deadline without returning a structured
         // `DmError::Timeout`.
         let attempt_tracker = Arc::clone(&tracker);
+        let direct_offer = direct_durable.take();
         let attempt_result = tokio::time::timeout(config.timeout_per_attempt, async {
+            if let Some(route) = &direct_offer {
+                let acked = try_direct_durable(
+                    route,
+                    &signing.public_key_bytes,
+                    &wire,
+                    &mut rx,
+                    direct_budget,
+                    &attempt_tracker,
+                )
+                .await?;
+                if acked.is_some() {
+                    return Ok(acked);
+                }
+            }
             let primary_publish = pubsub
                 .publish_topic_id_with_class(
                     topic.clone(),
@@ -1340,6 +1405,154 @@ mod tests {
                 *self.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
             }
         }
+    }
+
+    /// Answers a direct durable frame as `reply` says: `Some` resolves the
+    /// waiter as the returning ACK would, `None` is a frame that was sent and
+    /// then dropped by the recipient.
+    struct ScriptedDirect {
+        inflight: Arc<InFlightAcks>,
+        recipient: AgentId,
+        reply: Option<DmAckOutcome>,
+        offered: Mutex<Vec<[u8; 16]>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dm_inbox::DirectAckHedge for ScriptedDirect {
+        async fn hedge(&self, _: AgentId, _: Bytes) -> crate::dm_inbox::DirectAckHedgeOutcome {
+            crate::dm_inbox::DirectAckHedgeOutcome::SkippedNoDirect
+        }
+
+        async fn send_to_machine(
+            &self,
+            machine: MachineId,
+            frame: Bytes,
+        ) -> crate::dm_inbox::DirectAckHedgeOutcome {
+            let (_, wire) = crate::direct::decode_direct_durable_dm(&frame).expect("frame");
+            let envelope = crate::dm::DmEnvelope::from_wire_bytes(wire).expect("envelope");
+            self.offered
+                .lock()
+                .expect("offered")
+                .push(envelope.request_id);
+            if let Some(reply) = &self.reply {
+                self.inflight.resolve_for_ingress(
+                    &envelope.request_id,
+                    envelope.protocol_version,
+                    self.recipient,
+                    machine,
+                    reply.clone(),
+                    DmAckIngress::DirectTyped,
+                );
+            }
+            crate::dm_inbox::DirectAckHedgeOutcome::Sent
+        }
+    }
+
+    /// Runs one durable send with a live direct route. Returns the result,
+    /// the request ids offered directly, and those published on gossip.
+    async fn durable_send_with_direct(
+        reply: Option<DmAckOutcome>,
+    ) -> (
+        Result<(DmReceipt, Option<DmAckIngress>), DmError>,
+        Vec<[u8; 16]>,
+        Vec<[u8; 16]>,
+    ) {
+        let node = Arc::new(
+            crate::network::NetworkNode::new(
+                crate::network::NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..crate::network::NetworkConfig::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("loopback node"),
+        );
+        let signing = crate::gossip::pubsub::test_support::signing_context();
+        let pubsub = Arc::new(PubSubManager::new(node, Arc::clone(&signing)).expect("pubsub"));
+        pubsub.set_skip_legacy_dm_bus(true);
+        let recipient = AgentId([0x03; 32]);
+        let recipient_machine = MachineId([0x04; 32]);
+        let mut inbox = pubsub
+            .subscribe_topic_id(
+                DmInboxService::inbox_topic_name(&recipient),
+                dm_inbox_topic(&recipient),
+            )
+            .await;
+        let machine = MachineKeypair::generate().expect("machine key");
+        let kem = crate::groups::kem_envelope::AgentKemKeypair::generate().expect("kem");
+        let inflight = Arc::new(InFlightAcks::new());
+        let direct = Arc::new(ScriptedDirect {
+            inflight: Arc::clone(&inflight),
+            recipient,
+            reply,
+            offered: Mutex::new(Vec::new()),
+        });
+        let mut stages = DurableSendStages::default();
+        let config = DmSendConfig {
+            max_retries: 0,
+            timeout_per_attempt: Duration::from_millis(1_200),
+            require_durable_app_ack: true,
+            ..DmSendConfig::default()
+        };
+        let result = send_via_gossip_with_provenance(
+            DmSendContext {
+                pubsub,
+                signing: &signing,
+                self_agent_id: signing.agent_id,
+                self_machine_id: machine.machine_id(),
+                machine_keypair: &machine,
+                inflight,
+                stages: &mut stages,
+            },
+            recipient,
+            Some(recipient_machine),
+            &kem.public_bytes,
+            None,
+            None,
+            b"durable".to_vec(),
+            &config,
+            None,
+            BusFallbackContext::default(),
+            Some(DirectDurableRoute {
+                transport: Arc::clone(&direct) as Arc<dyn crate::dm_inbox::DirectAckHedge>,
+                machine: recipient_machine,
+            }),
+        )
+        .await;
+        let mut published = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(200), inbox.recv()).await
+        {
+            let envelope =
+                crate::dm::DmEnvelope::from_wire_bytes(&message.payload).expect("envelope");
+            published.push(envelope.request_id);
+        }
+        let offered = direct.offered.lock().expect("offered").clone();
+        (result, offered, published)
+    }
+
+    #[tokio::test]
+    async fn a_direct_durable_ack_completes_the_send_without_gossip() {
+        let (result, offered, published) =
+            durable_send_with_direct(Some(DmAckOutcome::Accepted)).await;
+        let (receipt, ingress) = result.expect("the v2 ACK completes the send");
+        assert_eq!(offered, [receipt.request_id]);
+        assert_eq!(ingress, Some(DmAckIngress::DirectTyped));
+        assert!(published.is_empty(), "no gossip publish is needed");
+    }
+
+    /// The transport reported the frame sent. That is not a receipt.
+    #[tokio::test]
+    async fn a_silent_direct_stream_retries_the_same_request_over_gossip() {
+        let (result, offered, published) = durable_send_with_direct(None).await;
+        assert!(matches!(result, Err(DmError::Timeout { .. })), "{result:?}");
+        assert_eq!(offered.len(), 1);
+        assert_eq!(published, offered);
     }
 
     async fn bus_fallback_publishes(
