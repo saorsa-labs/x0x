@@ -2715,6 +2715,16 @@ pub const RELAYED_DM_STREAM_TYPE: u8 = 0x11;
 /// (same pattern as [`RELAYED_DM_STREAM_TYPE`]).
 pub const PLANE_HELLO_STREAM_TYPE: u8 = 0x20;
 
+/// Stream type byte for bounded on-connect revocation set-digest catch-up.
+/// Older peers drop unknown control stream-type bytes cleanly and continue
+/// receiving targeted snapshots through `RevocationSnapshotGate`.
+pub const REVOCATION_SYNC_STREAM_TYPE: u8 = 0x21;
+
+/// Hard upper bound on a wire frame carrying [`REVOCATION_SYNC_STREAM_TYPE`].
+pub const MAX_REVOCATION_SYNC_FRAME_BYTES: usize = 64 * 1024;
+
+pub(crate) type RevocationSyncEvent = (AntPeerId, u64, Bytes);
+
 /// #1964 request 5: map a wire stream-type byte to the coarse bandwidth
 /// kind the transport edge meters it under ([`BandwidthKind`]). This is
 /// the full classification available with zero extra decoding — see the
@@ -3462,6 +3472,9 @@ pub struct NetworkNode {
     /// threshold, so steady-state volume is near zero.
     relayed_dm_tx: mpsc::Sender<RelayedDmEvent>,
     relayed_dm_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<RelayedDmEvent>>>,
+    revocation_sync_tx: mpsc::Sender<RevocationSyncEvent>,
+    revocation_sync_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<RevocationSyncEvent>>>,
+    plane_admitted_notify: Arc<tokio::sync::Notify>,
     /// Cached local peer ID (ant-quic PeerId).
     peer_id: AntPeerId,
     /// Key bound to that peer ID for signed adjacent-peer PubSub controls.
@@ -4119,6 +4132,8 @@ impl NetworkNode {
         // volume is bounded by the failure-trigger threshold + freshness
         // window per peer, so 256 is generous.
         let (relayed_dm_tx, relayed_dm_rx) = mpsc::channel(256);
+        let (revocation_sync_tx, revocation_sync_rx) = mpsc::channel(256);
+        let plane_admitted_notify = Arc::new(tokio::sync::Notify::new());
         let recv_pump_diagnostics = Arc::new(RecvPumpDiagnostics::new());
         let pool_max_connections = effective_max_connections_for(config.max_connections);
         let connection_pool = Arc::new(ConnectionPool::new(
@@ -4166,6 +4181,9 @@ impl NetworkNode {
             direct_rx: Arc::new(tokio::sync::Mutex::new(direct_rx)),
             relayed_dm_tx,
             relayed_dm_rx: Arc::new(tokio::sync::Mutex::new(relayed_dm_rx)),
+            revocation_sync_tx,
+            revocation_sync_rx: Arc::new(tokio::sync::Mutex::new(revocation_sync_rx)),
+            plane_admitted_notify,
             peer_id,
             transport_signing_key,
             bootstrap_cache,
@@ -8293,6 +8311,7 @@ impl NetworkNode {
                 )
             };
             record_plane_cleared(&self.plane_cleared_at, peer);
+            self.plane_admitted_notify.notify_waiters();
             if already_cleared && should_send_plane_hello_reply(&self.plane_hello_replied_at, peer)
             {
                 let frame = build_plane_hello_frame(our_plane);
@@ -9419,6 +9438,56 @@ impl NetworkNode {
         rx.recv().await
     }
 
+    pub(crate) fn plane_admitted_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.plane_admitted_notify)
+    }
+
+    /// Receive the next inbound bounded revocation-sync control payload.
+    pub(crate) async fn recv_revocation_sync(&self) -> Option<RevocationSyncEvent> {
+        self.revocation_sync_rx.lock().await.recv().await
+    }
+
+    /// Send a bounded revocation-sync control frame on an existing plane-admitted link.
+    /// Never dials or refreshes connection-pool idle eviction.
+    pub(crate) async fn send_revocation_sync(
+        &self,
+        peer_id: &AntPeerId,
+        generation: Option<u64>,
+        body: &[u8],
+    ) -> NetworkResult<()> {
+        let total_len = 1usize.saturating_add(body.len());
+        if body.is_empty() || total_len > MAX_REVOCATION_SYNC_FRAME_BYTES {
+            return Err(NetworkError::PayloadTooLarge {
+                size: total_len,
+                max: MAX_REVOCATION_SYNC_FRAME_BYTES,
+            });
+        }
+        if self.is_reconnect_suppressed(peer_id.0) || !self.plane_gate_allows(peer_id) {
+            return Err(NetworkError::ConnectionFailed(
+                "peer not admitted to gossip plane for revocation sync".to_string(),
+            ));
+        }
+        let mut buf = Vec::with_capacity(total_len);
+        buf.push(REVOCATION_SYNC_STREAM_TYPE);
+        buf.extend_from_slice(body);
+        let counted_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let reservation = self
+            .upload_cap
+            .acquire(UploadClass::BriefWait, counted_bytes)
+            .await;
+        let node = self.require_node().await?;
+        let send_res = match generation.filter(|g| *g != STALE_GENERATION_SENTINEL) {
+            Some(conn_gen) => node.send_on_generation(peer_id, conn_gen, &buf).await,
+            None => node.send(peer_id, &buf).await,
+        };
+        send_res
+            .map_err(|e| NetworkError::ConnectionFailed(format!("revocation sync send: {e}")))?;
+        self.bandwidth
+            .record_sent(BandwidthKind::Other, counted_bytes);
+        reservation.commit(counted_bytes);
+        Ok(())
+    }
+
     /// Test-only handle to the inbound RelayedDm channel - lets a test
     /// push a synthetic envelope as if it had arrived from the wire
     /// demuxer, exercising the [`crate::Agent`]'s relay-DM listener loop
@@ -9826,6 +9895,9 @@ impl NetworkNode {
                             continue;
                         }
 
+                        let is_plane_gated = GossipStreamType::from_byte(type_byte).is_some()
+                            || type_byte == REVOCATION_SYNC_STREAM_TYPE;
+
                         // Issue #292 invariant B + #1112: a suppressed
                         // peer's gossip frames are not answered, and a
                         // frame off a seed-pin-rejected session is not
@@ -9838,7 +9910,7 @@ impl NetworkNode {
                         // state. (DM bytes (0x10/0x11) above stay out of
                         // #206/#292 gossip-plane scope unless
                         // `require_plane_hello` is enabled for issue #2528.)
-                        if GossipStreamType::from_byte(type_byte).is_some()
+                        if is_plane_gated
                             && (plane_node.is_reconnect_suppressed(peer_id.0)
                                 || plane_node.seed_pin_rejects_frame(
                                     &guard_node,
@@ -9883,9 +9955,23 @@ impl NetworkNode {
                         // scope. When `require_plane_hello = true` (issue
                         // #2528), DM bytes are also gated until cleared (see
                         // docs/trust-and-connectivity.md).
-                        if GossipStreamType::from_byte(type_byte).is_some()
-                            && !plane_node.plane_gate_allows(&peer_id)
-                        {
+                        if is_plane_gated && !plane_node.plane_gate_allows(&peer_id) {
+                            continue;
+                        }
+
+                        if type_byte == REVOCATION_SYNC_STREAM_TYPE {
+                            if source_generation == STALE_GENERATION_SENTINEL
+                                || data.len() <= 1
+                                || data.len() > MAX_REVOCATION_SYNC_FRAME_BYTES
+                            {
+                                continue;
+                            }
+                            let body = Bytes::copy_from_slice(&data[1..]);
+                            let _ = plane_node.revocation_sync_tx.try_send((
+                                peer_id,
+                                source_generation,
+                                body,
+                            ));
                             continue;
                         }
 

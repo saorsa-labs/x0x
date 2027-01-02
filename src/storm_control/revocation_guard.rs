@@ -55,6 +55,7 @@ const MAX_TRACKED_UNSIGNED: usize = 1_024;
 
 const AUTHOR_CONTENT_KEY_TAG: &[u8] = b"x0x-storm-revocation-author-content-v1";
 const AUTHOR_ROUND_KEY_TAG: &[u8] = b"x0x-storm-revocation-author-round-v1";
+const BATCH_CONTENT_KEY_TAG: &[u8] = b"x0x-storm-revocation-batch-content-v1";
 const UNSIGNED_CONTENT_KEY_TAG: &[u8] = b"x0x-storm-revocation-unsigned-content-v1";
 
 /// Whether this daemon waits for a resync of a revocation carrier.
@@ -168,6 +169,7 @@ enum Lane {
 /// What this relay needs from one record, computed outside the lock.
 struct RecordFacts {
     hash: [u8; 32],
+    bytes_hash: [u8; 32],
     pair: Option<[u8; 32]>,
     rank: RecordRank,
     /// The record's subject belongs to this carrier topic.
@@ -226,6 +228,7 @@ enum Plan {
 struct RevocationGuard {
     known_records: FifoMap<[u8; 32], ()>,
     known_pairs: FifoMap<[u8; 32], RecordRank>,
+    forwarded_record_bytes: FifoMap<[u8; 32], u64>,
     forwarded_contents: FifoMap<[u8; 32], u64>,
     author_forwarded: FifoMap<[u8; 32], ForwardedPart>,
     author_rounds: FifoMap<[u8; 32], RoundWindow>,
@@ -242,6 +245,7 @@ impl Default for RevocationGuard {
         Self {
             known_records: FifoMap::new(MAX_TRACKED_RECORDS),
             known_pairs: FifoMap::new(MAX_TRACKED_RECORDS),
+            forwarded_record_bytes: FifoMap::new(MAX_TRACKED_RECORDS),
             forwarded_contents: FifoMap::new(MAX_TRACKED_CONTENTS),
             author_forwarded: FifoMap::new(MAX_TRACKED_CONTENTS),
             author_rounds: FifoMap::new(MAX_TRACKED_CONTENTS),
@@ -262,6 +266,27 @@ impl RevocationGuard {
             .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW))
     }
 
+    fn all_whole_record_bytes_recently_forwarded(
+        &self,
+        wire: &RevocationWire,
+        now_unix: u64,
+    ) -> bool {
+        if wire.author_round.is_some() {
+            return false;
+        }
+        let Body::Records { facts, .. } = &wire.body else {
+            return false;
+        };
+        !facts.is_empty()
+            && facts.iter().all(|facts| {
+                facts.applicable
+                    && self
+                        .forwarded_record_bytes
+                        .get(&facts.bytes_hash)
+                        .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW))
+            })
+    }
+
     fn is_repeat(&self, wire: &RevocationWire, now_unix: u64) -> bool {
         if wire.author.is_none() {
             return self
@@ -273,6 +298,7 @@ impl RevocationGuard {
             .forwarded_contents
             .get(&wire.content)
             .is_some_and(|at| within(*at, now_unix, INNER_REPLAY_WINDOW))
+            || self.all_whole_record_bytes_recently_forwarded(wire, now_unix)
         {
             return true;
         }
@@ -363,6 +389,16 @@ impl RevocationGuard {
             Outcome::Forward => {
                 if let Some(author) = wire.author {
                     self.forwarded_contents.insert(wire.content, now_unix);
+                    if let Body::Records { facts, .. } = &wire.body {
+                        let covered_hashes: Vec<[u8; 32]> = facts
+                            .iter()
+                            .filter(|facts| facts.applicable && self.covers(facts))
+                            .map(|facts| facts.bytes_hash)
+                            .collect();
+                        for bytes_hash in covered_hashes {
+                            self.forwarded_record_bytes.insert(bytes_hash, now_unix);
+                        }
+                    }
                     self.authors.get_or_default(author).last_forward = Some(now_unix);
                     let round_seq = wire.author_round.map(|round_key| {
                         if let Some(existing) = self.author_rounds.get(&round_key).copied() {
@@ -482,6 +518,37 @@ impl RevocationGuard {
     }
 }
 
+/// Canonical batch content digest over exact record bytes and round framing,
+/// so peers relaying identical revocation records in different order or batch
+/// framing merge across authors without collapsing multi-batch round parts.
+fn canonical_records_content_key(round: BatchRound, facts: &[RecordFacts]) -> [u8; 32] {
+    let mut exact_hashes: Vec<[u8; 32]> = facts.iter().map(|f| f.bytes_hash).collect();
+    exact_hashes.sort_unstable();
+    exact_hashes.dedup();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(BATCH_CONTENT_KEY_TAG);
+    match round {
+        BatchRound::Whole => {
+            hasher.update(&[0u8]);
+        }
+        BatchRound::Part(marker) => {
+            hasher.update(&[1u8]);
+            hasher.update(&marker.batches.to_le_bytes());
+            hasher.update(&marker.index.to_le_bytes());
+            hasher.update(&marker.set);
+        }
+        BatchRound::Invalid => {
+            hasher.update(&[2u8]);
+        }
+    }
+    hasher.update(&(exact_hashes.len() as u64).to_le_bytes());
+    for hash in &exact_hashes {
+        hasher.update(hash);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// `None` for an envelope that is unverified or signed for another topic
 /// (#1877). It must change no table.
 fn read_wire(topic: &str, payload: &[u8], now_unix: u64) -> Option<RevocationWire> {
@@ -491,11 +558,14 @@ fn read_wire(topic: &str, payload: &[u8], now_unix: u64) -> Option<RevocationWir
         AnnounceEnvelope::Bare => (None, payload),
         AnnounceEnvelope::Signed(msg) => (msg.sender.map(|agent| agent.0), msg.payload.as_ref()),
     };
-    let (body, round_set) = read_body(topic, inner, now_unix);
+    let (body, batch_round, round_set) = read_body(topic, inner, now_unix);
     let (content, author_content) = match author {
         Some(author) => {
-            let statement = matches!(body, Body::EmptySetStatement).then_some(inner);
-            let content = broadcast_replay_key(Some(author), inner, statement);
+            let content = match &body {
+                Body::Records { facts, .. } => canonical_records_content_key(batch_round, facts),
+                Body::EmptySetStatement => broadcast_replay_key(Some(author), inner, Some(inner)),
+                Body::Opaque | Body::Inert => broadcast_replay_key(Some(author), inner, None),
+            };
             let mut hasher = blake3::Hasher::new();
             hasher.update(AUTHOR_CONTENT_KEY_TAG);
             hasher.update(&author);
@@ -526,15 +596,15 @@ fn read_wire(topic: &str, payload: &[u8], now_unix: u64) -> Option<RevocationWir
     })
 }
 
-fn read_body(topic: &str, inner: &[u8], now_unix: u64) -> (Body, Option<[u8; 32]>) {
+fn read_body(topic: &str, inner: &[u8], now_unix: u64) -> (Body, BatchRound, Option<[u8; 32]>) {
     if inner.len() > crate::revocation::MAX_REVOCATION_PAYLOAD_BYTES {
-        return (Body::Inert, None);
+        return (Body::Inert, BatchRound::Whole, None);
     }
     let Ok(batch) = crate::revocation::decode_revocation_batch_for_relay(inner) else {
-        return (Body::Opaque, None);
+        return (Body::Opaque, BatchRound::Whole, None);
     };
     if batch.has_unknown_variant {
-        return (Body::Opaque, None);
+        return (Body::Opaque, batch.round, None);
     }
     if batch.records.is_empty() {
         let statement = BatchRound::Part(crate::revocation::empty_set_statement_marker());
@@ -543,7 +613,7 @@ fn read_body(topic: &str, inner: &[u8], now_unix: u64) -> (Body, Option<[u8; 32]
         } else {
             Body::Inert
         };
-        return (body, None);
+        return (body, batch.round, None);
     }
     let round_set = match batch.round {
         BatchRound::Part(marker) if marker.batches > 1 => Some(marker.set),
@@ -557,6 +627,7 @@ fn read_body(topic: &str, inner: &[u8], now_unix: u64) -> (Body, Option<[u8; 32]
             let same_carrier = crate::revocation::subject_carrier(&record.subject) == carrier;
             RecordFacts {
                 hash: record.record_hash(),
+                bytes_hash: record.exact_bytes_hash(),
                 pair: record.pair_key(),
                 rank: record.rank_at(now_unix),
                 same_carrier,
@@ -574,6 +645,7 @@ fn read_body(topic: &str, inner: &[u8], now_unix: u64) -> (Body, Option<[u8; 32]
             records: batch.records,
             facts,
         },
+        batch.round,
         round_set,
     )
 }
@@ -1043,6 +1115,7 @@ mod tests {
         assert_eq!(relay.classify(&earlier, NOW), Verdict::Forward);
         let facts = |record: RevocationRecord| RecordFacts {
             hash: record.record_hash(),
+            bytes_hash: record.exact_bytes_hash(),
             pair: record.pair_key(),
             rank: record.rank_at(NOW),
             same_carrier: true,
@@ -1462,7 +1535,7 @@ mod tests {
     #[test]
     fn signature_checks_per_batch_are_bounded() {
         let checked = |records: &[RevocationRecord]| {
-            let (Body::Records { records, facts }, _) = read_body(
+            let (Body::Records { records, facts }, _, _) = read_body(
                 REVOCATION_TOPIC,
                 &crate::revocation::encode_revocation_batch(records).unwrap(),
                 NOW,
@@ -1527,5 +1600,74 @@ mod tests {
             );
             assert_eq!(fanout.verdict_for_test(&id, &copy), ValidationAction::Drop);
         }
+    }
+
+    #[test]
+    fn cross_author_duplicate_record_bytes_merge_preserving_window_semantics() {
+        let (author_a, author_b, author_c, author_d, author_e) = (
+            signing_context(),
+            signing_context(),
+            signing_context(),
+            signing_context(),
+            signing_context(),
+        );
+        let r1 = sign_agent_self_revocation(NOW - 20);
+        let r2 = sign_machine_self_revocation(NOW - 10);
+
+        let relay = Relay::new(REVOCATION_TOPIC);
+
+        let wire_a = wrap_revocation_batch(&author_a, REVOCATION_TOPIC, &[r1.clone(), r2.clone()]);
+        assert_eq!(relay.classify(&wire_a, NOW), Verdict::Forward);
+
+        let wire_b_permuted =
+            wrap_revocation_batch(&author_b, REVOCATION_TOPIC, &[r2.clone(), r1.clone()]);
+        assert_eq!(relay.classify(&wire_b_permuted, NOW + 5), Verdict::Drop);
+
+        let mut framed_inner = crate::revocation::REVOCATION_BATCH_FRAMED_MAGIC.to_vec();
+        let framed_vecs = vec![
+            bincode::serialize(&r2).unwrap(),
+            bincode::serialize(&r1).unwrap(),
+        ];
+        framed_inner.extend_from_slice(&bincode::serialize(&framed_vecs).unwrap());
+        let wire_c_framed =
+            signed_inner_v2(&author_c, REVOCATION_TOPIC, &Bytes::from(framed_inner));
+        assert_eq!(relay.classify(&wire_c_framed, NOW + 10), Verdict::Drop);
+
+        let wire_d_subset =
+            wrap_revocation_batch(&author_d, REVOCATION_TOPIC, std::slice::from_ref(&r1));
+        assert_eq!(relay.classify(&wire_d_subset, NOW + 15), Verdict::Drop);
+
+        // A #1116 resync waiter must still receive cross-author duplicates locally.
+        let mut waiter = Relay::new(REVOCATION_TOPIC);
+        waiter.waits_for_resync = true;
+        assert_eq!(waiter.classify(&wire_a, NOW), Verdict::Forward);
+        assert_eq!(
+            waiter.classify(&wire_b_permuted, NOW + 5),
+            Verdict::DeliverOnly
+        );
+        assert_eq!(
+            waiter.classify(&wire_d_subset, NOW + 10),
+            Verdict::DeliverOnly
+        );
+
+        let r3 = sign_agent_self_revocation(NOW);
+        let wire_e_r3 =
+            wrap_revocation_batch(&author_e, REVOCATION_TOPIC, std::slice::from_ref(&r3));
+        assert_eq!(relay.classify(&wire_e_r3, NOW + 20), Verdict::Forward);
+        let wire_b_union =
+            wrap_revocation_batch(&author_b, REVOCATION_TOPIC, &[r1.clone(), r3.clone()]);
+        assert_eq!(relay.classify(&wire_b_union, NOW + 25), Verdict::Drop);
+
+        // Past INNER_REPLAY_WINDOW, another author's copy crosses for #1116 waiters while the
+        // first author stays in its 3,600 s cooldown.
+        assert_eq!(relay.classify(&wire_a, NOW + 600), Verdict::Drop);
+        assert_eq!(
+            relay.classify(&wire_b_permuted, NOW + 600),
+            Verdict::Forward
+        );
+        assert_eq!(
+            relay.classify(&wire_a, NOW + RESEND_WINDOW.as_secs()),
+            Verdict::Forward
+        );
     }
 }
